@@ -9,7 +9,7 @@
 
   <ItemGroup>
     <!-- The app's own SQLite provider (MIT; SQLitePCLRaw is Apache-2.0, SQLite is public domain). The client adds none. -->
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>
 
   <ItemGroup>
