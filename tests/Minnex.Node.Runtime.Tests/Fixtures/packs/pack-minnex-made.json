@@ -1,0 +1,56 @@
+{
+  "format": "minnex.pack/1",
+  "id": "caloriek",
+  "version": "1.0.0-minnex.1",
+  "title": "CalorieK (food estimate, ONNX export)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": ["food.recognize"],
+  "origin": "minnex",
+  "derivedFrom": {
+    "url": "https://huggingface.co/example/caloriek",
+    "revision": "606efb57ec080a3985d2c01d1dc443e5f1b3bc46",
+    "license": "MIT",
+    "notice": "Minnex exported the PyTorch weights to ONNX. The weights are not changed."
+  },
+  "source": {
+    "publisher": "Minnex",
+    "homepage": "https://github.com/minnexapp/model-packs",
+    "revision": "caloriek-1.0.0-minnex.1"
+  },
+  "license": {
+    "spdx": "MIT",
+    "url": "https://huggingface.co/example/caloriek",
+    "file": "LICENSE",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "CalorieK, MIT License; ONNX export by Minnex",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "LICENSE",
+      "bytes": 45,
+      "sha256": "90c2dde676311e66d07ff9b0d0586ec838de6b0dcbd53b0875d01239480ac306",
+      "url": "https://github.com/minnexapp/model-packs/releases/download/caloriek-1.0.0-minnex.1/LICENSE"
+    },
+    {
+      "path": "caloriek.onnx",
+      "bytes": 3221225472,
+      "sha256": "d924142ac2d48f047bd642e82572af66a4aeef96d9d33af405fefc008fe1b0f6",
+      "url": "https://github.com/minnexapp/model-packs/releases/download/caloriek-1.0.0-minnex.1/caloriek.onnx",
+      "parts": [
+        {
+          "url": "https://github.com/minnexapp/model-packs/releases/download/caloriek-1.0.0-minnex.1/caloriek.onnx.part1",
+          "bytes": 2000000000,
+          "sha256": "59e0a3cc7a0c45f96735bf1f06325db90b4bb742f257df12b6b18df3d2126499"
+        },
+        {
+          "url": "https://github.com/minnexapp/model-packs/releases/download/caloriek-1.0.0-minnex.1/caloriek.onnx.part2",
+          "bytes": 1221225472,
+          "sha256": "474d3c9a0b52b768b7c54affb2c386a921a6b33007109c70be7b536eba176bb4"
+        }
+      ]
+    }
+  ]
+}

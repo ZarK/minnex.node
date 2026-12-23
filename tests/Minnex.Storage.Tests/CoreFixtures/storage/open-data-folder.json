@@ -1,0 +1,77 @@
+{
+  "format": "minnex.storage.fixtures/1",
+  "description": "openDataFolder() cases: default and minnex-home create cleanly even after deletion or with a legacy data-folders.json; missing custom sources throw missing; files throw not-a-folder.",
+  "cases": [
+    {
+      "name": "default missing creates folder",
+      "app": "photos",
+      "source": "default",
+      "initial": "missing",
+      "expected": { "created": true, "exists": true }
+    },
+    {
+      "name": "default missing ignores legacy data-folders.json and recreates folder",
+      "app": "photos",
+      "source": "default",
+      "initial": "missing",
+      "legacyDataFolders": true,
+      "expected": { "created": true, "exists": true }
+    },
+    {
+      "name": "minnex-home missing creates folder",
+      "app": "photos",
+      "source": "minnex-home",
+      "initial": "missing",
+      "expected": { "created": true, "exists": true }
+    },
+    {
+      "name": "default existing opens without recreating",
+      "app": "photos",
+      "source": "default",
+      "initial": "directory",
+      "expected": { "created": false, "exists": true }
+    },
+    {
+      "name": "locations missing throws missing",
+      "app": "photos",
+      "source": "locations",
+      "initial": "missing",
+      "error": "missing"
+    },
+    {
+      "name": "flag missing throws missing",
+      "app": "photos",
+      "source": "flag",
+      "initial": "missing",
+      "error": "missing"
+    },
+    {
+      "name": "variable missing throws missing",
+      "app": "photos",
+      "source": "variable",
+      "initial": "missing",
+      "error": "missing"
+    },
+    {
+      "name": "locations existing opens cleanly",
+      "app": "photos",
+      "source": "locations",
+      "initial": "directory",
+      "expected": { "created": false, "exists": true }
+    },
+    {
+      "name": "default regular file throws not-a-folder",
+      "app": "photos",
+      "source": "default",
+      "initial": "file",
+      "error": "not-a-folder"
+    },
+    {
+      "name": "locations regular file throws not-a-folder",
+      "app": "photos",
+      "source": "locations",
+      "initial": "file",
+      "error": "not-a-folder"
+    }
+  ]
+}

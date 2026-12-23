@@ -1,0 +1,47 @@
+{
+  "format": "minnex.pack/1",
+  "id": "caloriek",
+  "version": "1.0.0-minnex.1",
+  "title": "CalorieK (food estimate, ONNX export)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "food.recognize"
+  ],
+  "origin": "minnex",
+  "derivedFrom": {
+    "url": "https://huggingface.co/Dralkh/CalorieK",
+    "revision": "9049a8f95e55334bcbecbc0de82d04cb21668a39",
+    "license": "MIT",
+    "notice": "Minnex exported the PyTorch weights to ONNX. The weights are not changed.",
+    "trainingData": [
+      { "name": "Nutrition5k", "license": null, "url": "https://github.com/google-research-datasets/Nutrition5k" },
+      { "name": "pinkieseb/nutrition_dataset", "license": null, "url": "https://huggingface.co/datasets/pinkieseb/nutrition_dataset" },
+      { "name": "aryachakraborty/Food_Calorie_Dataset", "license": null, "url": "https://huggingface.co/datasets/aryachakraborty/Food_Calorie_Dataset" }
+    ]
+  },
+  "source": {
+    "publisher": "Minnex",
+    "homepage": "https://github.com/minnexapp/model-packs",
+    "revision": "caloriek-1.0.0-minnex.1"
+  },
+  "license": {
+    "spdx": "MIT",
+    "url": "https://huggingface.co/Dralkh/CalorieK",
+    "commercial": "allowed",
+    "limits": [
+      "Training data as the model card names it; the owner accepts it for own use, and the license review records it."
+    ],
+    "attribution": "CalorieK, MIT License; ONNX export by Minnex",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "caloriek.onnx",
+      "bytes": 376080700,
+      "sha256": "fe129aebe99cee68207c794af3b9039f6c7b18dc79066f1158d5f2f6d00c384b",
+      "url": "https://github.com/minnexapp/model-packs/releases/download/caloriek-1.0.0-minnex.1/caloriek.onnx",
+      "role": "model"
+    }
+  ]
+}

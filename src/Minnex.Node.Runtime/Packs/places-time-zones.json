@@ -1,0 +1,33 @@
+{
+  "format": "minnex.pack/1",
+  "id": "places-time-zones",
+  "version": "2026d",
+  "title": "Time-zone outlines",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "places.time-zones"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "timezone-boundary-builder",
+    "homepage": "https://github.com/evansiroky/timezone-boundary-builder",
+    "revision": "2026d"
+  },
+  "license": {
+    "spdx": "ODbL-1.0",
+    "url": "https://github.com/evansiroky/timezone-boundary-builder",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Time zones: timezone-boundary-builder, \u00a9 OpenStreetMap contributors, ODbL",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "timezones.geojson.zip",
+      "bytes": 51716657,
+      "sha256": "f72a40a0d00ef4464ad5f6dee85e0bf727e3fbe5ade360d8830f5a1db7d5f44b",
+      "url": "https://github.com/evansiroky/timezone-boundary-builder/releases/download/2026d/timezones.geojson.zip"
+    }
+  ]
+}

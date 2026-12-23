@@ -1,0 +1,26 @@
+{
+  "job": {
+    "id": "jb_8f02c4",
+    "app": "photos",
+    "function": "photos.food-reading",
+    "lane": "background",
+    "model": null,
+    "batchKey": "import-2026-11-16",
+    "state": "failed",
+    "wait": null,
+    "progress": { "done": 0, "total": 1, "unit": "items" },
+    "createdAt": "2026-11-16T21:04:00Z",
+    "startedAt": "2026-11-16T21:04:01Z",
+    "finishedAt": "2026-11-16T21:04:02Z",
+    "result": null,
+    "outputs": [],
+    "record": null,
+    "error": {
+      "error": {
+        "code": "function_unavailable",
+        "message": "The route of photos.food-reading names the model gemma-4-31b-it. Studio GPU does not list that model and refused a call for it.",
+        "hint": "Choose a model that the backend lists in the Node settings, or make the model available on the backend."
+      }
+    }
+  }
+}

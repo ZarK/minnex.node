@@ -1,0 +1,130 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Minnex.Node.Host.Transports;
+
+namespace Minnex.Node.Host;
+
+/// <summary>The app record <c>&lt;apps&gt;/node.json</c> (minnex.app/1, surfaces contract).</summary>
+public sealed record AppRecord(
+    string Format,
+    string App,
+    string Name,
+    string Kind,
+    string Version,
+    string Executable,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] AppRecordRunning? Running)
+{
+    public const string FormatId = "minnex.app/1";
+}
+
+public sealed record AppRecordRunning(int Pid, DateTime StartedAt, string? Url = null, string? TokenFile = null, string? Socket = null);
+
+/// <summary>
+/// Writes the app record. Every write is a full replace through a temporary file in the same folder.
+/// On Windows the replace fails while a reader has the record open without delete sharing (as
+/// <c>File.ReadAllText</c> does), so the writer tries again for <see cref="RetryFor"/>.
+/// </summary>
+public sealed class AppRecordWriter(string appsDir, string version, string executable)
+{
+    public static readonly TimeSpan DefaultRetryFor = TimeSpan.FromSeconds(2);
+
+    public TimeSpan RetryFor { get; init; } = DefaultRetryFor;
+
+    public string RecordPath { get; } = Path.Combine(appsDir, $"{NodePaths.AppId}.json");
+
+    public AppRecord Record(AppRecordRunning? running) =>
+        new(AppRecord.FormatId, NodePaths.AppId, "Minnex Node", "service", version, executable, running);
+
+    public void WriteRunning(NodeEndpoint endpoint, DateTime startedAt) =>
+        Write(Record(new AppRecordRunning(Environment.ProcessId, startedAt, endpoint.Url, endpoint.TokenFile, endpoint.Socket)));
+
+    public void WriteStopped() => Write(Record(null));
+
+    void Write(AppRecord record)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(RecordPath)!);
+        var temp = $"{RecordPath}.{Environment.ProcessId}.tmp";
+        WritePrivate(temp, JsonSerializer.Serialize(record, NodeJson.Indented) + "\n");
+        var until = DateTime.UtcNow + RetryFor;
+        var wait = TimeSpan.FromMilliseconds(20);
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    File.Move(temp, RecordPath, overwrite: true);
+                    return;
+                }
+                catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && DateTime.UtcNow + wait < until)
+                {
+                    Thread.Sleep(wait);
+                    wait = TimeSpan.FromMilliseconds(Math.Min(wait.TotalMilliseconds * 2, 250));
+                }
+            }
+        }
+        catch
+        {
+            try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Writes a new file that only the current account can read (node-api.md, Transport): on Windows an access
+    /// list with one allow entry for the account and nothing inherited, elsewhere mode 0600. The rename over
+    /// the record keeps it.
+    /// </summary>
+    internal static void WritePrivate(string path, string text)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var user = identity.User ?? throw new InvalidOperationException("The current account has no SID.");
+            var security = new System.Security.AccessControl.FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.SetOwner(user);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                user, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+            // A leftover file of the same name (from a process with the same id that stopped mid-write) would keep
+            // its own access list under FileMode.Create, so it is removed and the file is made new.
+            if (File.Exists(path)) File.Delete(path);
+            using var file = new FileInfo(path).Create(FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.FullControl,
+                FileShare.None, 4096, FileOptions.None, security);
+            file.Write(bytes);
+        }
+        else
+        {
+            if (File.Exists(path)) File.Delete(path);
+            using var file = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+            });
+            file.Write(bytes);
+        }
+    }
+}
+
+/// <summary>Reads the app record of Node, for a second start that points at the first.</summary>
+public static class AppRecordReader
+{
+    /// <summary>The <c>running.pid</c> of the record, or null when the record is missing, stopped, or unreadable.</summary>
+    public static int? RunningPid(string recordPath)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(recordPath));
+            return doc.RootElement.TryGetProperty("running", out var running)
+                && running.ValueKind == JsonValueKind.Object
+                && running.TryGetProperty("pid", out var pid)
+                && pid.TryGetInt32(out var value) ? value : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+}

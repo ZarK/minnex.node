@@ -1,0 +1,7 @@
+{
+  "name": "minnex-node-electron-transport",
+  "private": true,
+  "description": "Spike W1.7 (a) in Electron: the transport spike in the main process and in a utility process.",
+  "type": "module",
+  "main": "main.mjs"
+}

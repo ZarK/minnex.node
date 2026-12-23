@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Tjalve.Minnex.Storage</AssemblyName>
+    <RootNamespace>Tjalve.Minnex.Storage</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>true</IsPackable>
+    <PackageId>Tjalve.Minnex.Storage</PackageId>
+    <Title>Tjalve.Minnex.Storage</Title>
+    <Description>Where Minnex apps keep their files (the storage contract of minnex.core), folder listing and scanning without downloads (the folder-scan contract), and finding and calling other Minnex apps through their app records (the surfaces contract). No native dependencies.</Description>
+    <PackageTags>minnex;storage;folders;sync;app-record</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Minnex.Storage.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

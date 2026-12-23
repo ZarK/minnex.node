@@ -1,0 +1,25 @@
+{
+  "repository": "ZarK/minnex.core",
+  "commit": "1e905c69788bee0e03a1fe07e83068ba4459f435",
+  "source": "contracts/fixtures",
+  "files": {
+    "storage/electron.json": "5991c15f9ab25b40c6ce8349453c6aeb0851986aaf089be370759b3a2dc62b38",
+    "storage/location.json": "41ce0a65df981419b0e5ba0331fb716192759873eb3ad7b660b0de40dbf8134d",
+    "storage/locations-file.json": "a867f581930491226a37a0f1a4765abd2270274df0457791cbba5de47edb2284",
+    "storage/open-data-folder.json": "be4238841c02380bf19131f678037adeb39aa536bc6b624423631cc7df19103e",
+    "storage/paths.json": "46c4e92de5848d7dcdb86588b6c7d6b643c45e9309521ceac61b87e4b5caae9b",
+    "storage/sync.json": "8b6a27c29f301f2548e398be72dbba2231a97ce003c475dc098c557fa9843678",
+    "storage/warning-text.json": "fde7b73ad5869234dc78bf16915717f0440d91bc8017c81724e33cc2e063d1f8",
+    "folder-scan/listing.json": "f3f8f967658aff1d9c10b069254213725f0aa5cf0b5dabf9a6927ca12808a486",
+    "folder-scan/plan.json": "2c062896cd358777a0f3dc54bd63dc2a94daec7b3ec7c92276af47ae1774c84e",
+    "folder-scan/scan.json": "89b819a27cdb1098d2c5f0848adf438c33bd83ce002bb2b303a527190bf16bc6",
+    "folder-scan/stable.json": "4380635c46574a689e502db1b4d5e29f93946783b477af72763008222264a9c4",
+    "surfaces/app-contacts-stopped.json": "50ae198e489c2842703ce461b9673536dd03d77e9bc98b95cefc38e2bd3e5124",
+    "surfaces/app-node-windows.json": "21466648a307e613b5ecd2b7cb168fcec3362d5b32801d4b2e38d1a1d6697bb5",
+    "surfaces/app-node.json": "71f558b01d3ec6c35ee50c47abe3bb28327ec12c1776c59d9f38c9c0664ddc1a",
+    "surfaces/app-photos.json": "c98c71f909dfa49646cb2a5559978613584cfbdc5c6a01e2d45d5ef1d14274ee",
+    "surfaces/app-user-args.json": "684fd75bcce58084ad785dc6ceb9bd5aa367a5ae767e801018c275b60ff02ac5",
+    "surfaces/error.json": "a24dc9800ced307563c79ca85fdb6dab168b3f13acd98e4f8cc2fedf5917fbd6",
+    "surfaces/index.json": "71ba2130c015610dffeec5cba29cec26a0340e2cc14b62fb99b0e652f3be270c"
+  }
+}

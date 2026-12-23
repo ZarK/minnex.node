@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Version>0.9.0</Version>
+    <Authors>Tjalve Aarflot</Authors>
+    <Copyright>Copyright (c) 2026 Tjalve Aarflot</Copyright>
+    <!-- Each project's packages.lock.json pins every package with its content hash. In CI a restore that does not
+         match the lock file fails instead of updating it. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+  </PropertyGroup>
+</Project>

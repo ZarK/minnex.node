@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "yolox-s-2022nov",
+  "version": "2022nov",
+  "title": "YOLOX-S object detector, 2022nov (cats and dogs)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "animals"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "OpenCV",
+    "homepage": "https://huggingface.co/opencv/object_detection_yolox",
+    "revision": "78c368f74ce73ee28fc7a1be418a598c71b58b52"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/opencv/object_detection_yolox/blob/78c368f74ce73ee28fc7a1be418a598c71b58b52/LICENSE",
+    "file": "LICENSE",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "YOLOX by Megvii from the OpenCV Zoo, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "object_detection_yolox_2022nov.onnx",
+      "bytes": 35858002,
+      "sha256": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+      "url": "https://huggingface.co/opencv/object_detection_yolox/resolve/78c368f74ce73ee28fc7a1be418a598c71b58b52/object_detection_yolox_2022nov.onnx",
+      "role": "model"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 11371,
+      "sha256": "0ec3668d3274bcf29e8a29e9576d5a2cd96fc78d3c5bec4387355a796e5d9088",
+      "url": "https://huggingface.co/opencv/object_detection_yolox/resolve/78c368f74ce73ee28fc7a1be418a598c71b58b52/LICENSE",
+      "role": "license"
+    }
+  ]
+}

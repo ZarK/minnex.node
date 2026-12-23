@@ -1,0 +1,490 @@
+{
+  "format": "minnex.storage.fixtures/1",
+  "description": "minnexPaths() cases. Each case has an input and either the expected folders or the expected error code. 'source', when present, is the expected dataSource() for the same input.",
+  "cases": [
+    {
+      "name": "windows defaults",
+      "input": { "app": "photos", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local" } },
+      "expected": {
+        "data": "C:\\Users\\ada\\Minnex\\Photos",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "C:\\Users\\ada\\Minnex\\Archive"
+      }
+    },
+    {
+      "name": "windows without LOCALAPPDATA",
+      "input": { "app": "finance", "platform": "win32", "home": "C:\\Users\\ada", "env": {} },
+      "expected": {
+        "data": "C:\\Users\\ada\\Minnex\\Finance",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Finance\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Finance\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Finance\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "C:\\Users\\ada\\Minnex\\Archive"
+      }
+    },
+    {
+      "name": "windows development folder with forward slashes",
+      "input": {
+        "app": "codesessions", "platform": "win32", "home": "C:\\Users\\ada",
+        "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_HOME": "F:/minnex-dev", "MINNEX_PACKS_DIR": "F:/minnex-dev/packs", "MINNEX_APPS_DIR": "F:/minnex-dev/apps/" }
+      },
+      "expected": {
+        "data": "F:\\minnex-dev\\CodeSessions",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\CodeSessions\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\CodeSessions\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\CodeSessions\\State",
+        "packs": "F:\\minnex-dev\\packs",
+        "apps": "F:\\minnex-dev\\apps",
+        "archive": "F:\\minnex-dev\\Archive"
+      }
+    },
+    {
+      "name": "app variable beats MINNEX_HOME",
+      "input": { "app": "health", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_HOME": "F:\\dev", "MINNEX_HEALTH_HOME": "D:\\Health\\" } },
+      "expected": {
+        "data": "D:\\Health",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Health\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Health\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Health\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "F:\\dev\\Archive"
+      }
+    },
+    {
+      "name": "flag beats the app variable",
+      "input": { "app": "study", "platform": "win32", "home": "C:\\Users\\ada", "flag": "E:\\Study Library", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_STUDY_HOME": "D:\\s", "MINNEX_HOME": "F:\\dev" } },
+      "expected": {
+        "data": "E:\\Study Library",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "F:\\dev\\Archive"
+      }
+    },
+    {
+      "name": "archive variable for a collector",
+      "input": { "app": "capture", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_ARCHIVE_HOME": "P:\\Proton Drive\\Minnex Archive" } },
+      "expected": {
+        "data": "C:\\Users\\ada\\Minnex\\Capture",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Capture\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Capture\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Capture\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "P:\\Proton Drive\\Minnex Archive"
+      }
+    },
+    {
+      "name": "flag of the archive app sets the archive",
+      "input": { "app": "archive", "platform": "win32", "home": "C:\\Users\\ada", "flag": "G:\\Arch", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_ARCHIVE_HOME": "P:\\x" } },
+      "expected": {
+        "data": "G:\\Arch",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Archive\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Archive\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Archive\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "G:\\Arch"
+      }
+    },
+    {
+      "name": "macos defaults",
+      "input": { "app": "node", "platform": "darwin", "home": "/Users/ada", "env": {} },
+      "expected": {
+        "data": "/Users/ada/Minnex/Node",
+        "cache": "/Users/ada/Library/Caches/Minnex/Node",
+        "logs": "/Users/ada/Library/Logs/Minnex/Node",
+        "state": "/Users/ada/Library/Application Support/Minnex/Node",
+        "packs": "/Users/ada/Library/Application Support/Minnex/Packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/Users/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "macos MINNEX_HOME; XDG variables do not apply",
+      "input": { "app": "conversations", "platform": "darwin", "home": "/Users/ada", "env": { "MINNEX_HOME": "/tmp/mx", "XDG_CACHE_HOME": "/tmp/cache" } },
+      "expected": {
+        "data": "/tmp/mx/Conversations",
+        "cache": "/Users/ada/Library/Caches/Minnex/Conversations",
+        "logs": "/Users/ada/Library/Logs/Minnex/Conversations",
+        "state": "/Users/ada/Library/Application Support/Minnex/Conversations",
+        "packs": "/Users/ada/Library/Application Support/Minnex/Packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/tmp/mx/Archive"
+      }
+    },
+    {
+      "name": "linux defaults",
+      "input": { "app": "home", "platform": "linux", "home": "/home/ada", "env": {} },
+      "expected": {
+        "data": "/home/ada/Minnex/Home",
+        "cache": "/home/ada/.cache/minnex/home",
+        "logs": "/home/ada/.local/state/minnex/home/logs",
+        "state": "/home/ada/.local/state/minnex/home/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "home app variable override",
+      "input": { "app": "home", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_HOME_APP_HOME": "D:\\HomeData" } },
+      "source": "variable",
+      "expected": {
+        "data": "D:\\HomeData",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Home\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Home\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Home\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "C:\\Users\\ada\\Minnex\\Archive"
+      }
+    },
+    {
+      "name": "linux XDG variables; a relative one is ignored",
+      "input": { "app": "user", "platform": "linux", "home": "/home/ada", "env": { "XDG_CACHE_HOME": "/var/cache/ada", "XDG_STATE_HOME": "/srv/state/", "XDG_DATA_HOME": "share" } },
+      "expected": {
+        "data": "/home/ada/Minnex/User",
+        "cache": "/var/cache/ada/minnex/user",
+        "logs": "/srv/state/minnex/user/logs",
+        "state": "/srv/state/minnex/user/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "empty variables count as unset",
+      "input": { "app": "calendar", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_HOME": "", "MINNEX_CALENDAR_HOME": "", "MINNEX_PACKS_DIR": "" } },
+      "expected": {
+        "data": "/home/ada/Minnex/Calendar",
+        "cache": "/home/ada/.cache/minnex/calendar",
+        "logs": "/home/ada/.local/state/minnex/calendar/logs",
+        "state": "/home/ada/.local/state/minnex/calendar/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "other platforms use the linux column",
+      "input": { "app": "contacts", "platform": "freebsd", "home": "/home/ada", "env": { "MINNEX_CONTACTS_HOME": "/data/contacts/" } },
+      "expected": {
+        "data": "/data/contacts",
+        "cache": "/home/ada/.cache/minnex/contacts",
+        "logs": "/home/ada/.local/state/minnex/contacts/logs",
+        "state": "/home/ada/.local/state/minnex/contacts/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "studio on linux",
+      "input": { "app": "studio", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_STUDIO_HOME": "/mnt/nas/studio", "MINNEX_APPS_DIR": "/opt/minnex/apps" } },
+      "expected": {
+        "data": "/mnt/nas/studio",
+        "cache": "/home/ada/.cache/minnex/studio",
+        "logs": "/home/ada/.local/state/minnex/studio/logs",
+        "state": "/home/ada/.local/state/minnex/studio/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/opt/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "unknown app id",
+      "input": { "app": "dashboard", "platform": "linux", "home": "/home/ada", "env": {} },
+      "error": "unknown-app"
+    },
+    {
+      "name": "retired workspace app id is rejected",
+      "input": { "app": "workspace", "platform": "linux", "home": "/home/ada", "env": {} },
+      "error": "unknown-app"
+    },
+    {
+      "name": "relative MINNEX_HOME_APP_HOME",
+      "input": { "app": "home", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_HOME_APP_HOME": "home-data" } },
+      "error": "relative-path"
+    },
+    {
+      "name": "relative MINNEX_HOME",
+      "input": { "app": "photos", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_HOME": "minnex" } },
+      "error": "relative-path"
+    },
+    {
+      "name": "drive-relative windows path",
+      "input": { "app": "finance", "platform": "win32", "home": "C:\\Users\\ada", "env": { "MINNEX_FINANCE_HOME": "D:finance" } },
+      "error": "relative-path"
+    },
+    {
+      "name": "relative flag",
+      "input": { "app": "photos", "platform": "darwin", "home": "/Users/ada", "flag": "./library", "env": {} },
+      "error": "relative-path"
+    },
+    {
+      "name": "relative home",
+      "input": { "app": "photos", "platform": "linux", "home": "ada", "env": {} },
+      "error": "relative-path"
+    },
+    {
+      "name": "windows chosen data and cache folders from locations.json",
+      "input": {
+        "app": "photos", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local" },
+        "locations": { "format": "minnex.locations/1", "apps": { "photos": { "data": "D:/Minnex/Photos/", "cache": "E:\\Cache\\Photos" }, "archive": { "data": "P:\\Proton Drive\\Minnex Archive" } } }
+      },
+      "source": "locations",
+      "expected": {
+        "data": "D:\\Minnex\\Photos",
+        "cache": "E:\\Cache\\Photos",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "P:\\Proton Drive\\Minnex Archive"
+      }
+    },
+    {
+      "name": "the variable comes before locations.json",
+      "input": {
+        "app": "finance", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_FINANCE_HOME": "/srv/finance" },
+        "locations": { "format": "minnex.locations/1", "apps": { "finance": { "data": "/media/ada/disk/Finance" } } }
+      },
+      "source": "variable",
+      "expected": {
+        "data": "/srv/finance",
+        "cache": "/home/ada/.cache/minnex/finance",
+        "logs": "/home/ada/.local/state/minnex/finance/logs",
+        "state": "/home/ada/.local/state/minnex/finance/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "MINNEX_HOME ignores locations.json, also the chosen cache and archive",
+      "input": {
+        "app": "study", "platform": "darwin", "home": "/Users/ada", "env": { "MINNEX_HOME": "/tmp/run" },
+        "locations": { "format": "minnex.locations/1", "apps": { "study": { "data": "/Volumes/Disk/Study", "cache": "/Volumes/Disk/cache" }, "archive": { "data": "/Volumes/Disk/Archive" } } }
+      },
+      "source": "minnex-home",
+      "expected": {
+        "data": "/tmp/run/Study",
+        "cache": "/Users/ada/Library/Caches/Minnex/Study",
+        "logs": "/Users/ada/Library/Logs/Minnex/Study",
+        "state": "/Users/ada/Library/Application Support/Minnex/Study",
+        "packs": "/Users/ada/Library/Application Support/Minnex/Packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/tmp/run/Archive"
+      }
+    },
+    {
+      "name": "the archive app reads its own entry in locations.json",
+      "input": {
+        "app": "archive", "platform": "linux", "home": "/home/ada", "env": {},
+        "locations": { "format": "minnex.locations/1", "apps": { "archive": { "data": "/home/ada/Sync/Archive" } } }
+      },
+      "source": "locations",
+      "expected": {
+        "data": "/home/ada/Sync/Archive",
+        "cache": "/home/ada/.cache/minnex/archive",
+        "logs": "/home/ada/.local/state/minnex/archive/logs",
+        "state": "/home/ada/.local/state/minnex/archive/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Sync/Archive"
+      }
+    },
+    {
+      "name": "MINNEX_ARCHIVE_HOME comes before the archive entry in locations.json",
+      "input": {
+        "app": "contacts", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_ARCHIVE_HOME": "/srv/archive" },
+        "locations": { "format": "minnex.locations/1", "apps": { "archive": { "data": "/home/ada/Sync/Archive" } } }
+      },
+      "source": "default",
+      "expected": {
+        "data": "/home/ada/Minnex/Contacts",
+        "cache": "/home/ada/.cache/minnex/contacts",
+        "logs": "/home/ada/.local/state/minnex/contacts/logs",
+        "state": "/home/ada/.local/state/minnex/contacts/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/srv/archive"
+      }
+    },
+    {
+      "name": "the flag comes first",
+      "input": {
+        "app": "photos", "platform": "linux", "home": "/home/ada", "env": {}, "flag": "/data/photos",
+        "locations": { "format": "minnex.locations/1", "apps": { "photos": { "data": "/media/ada/disk/Photos" } } }
+      },
+      "source": "flag",
+      "expected": {
+        "data": "/data/photos",
+        "cache": "/home/ada/.cache/minnex/photos",
+        "logs": "/home/ada/.local/state/minnex/photos/logs",
+        "state": "/home/ada/.local/state/minnex/photos/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "relative folder in locations.json",
+      "input": {
+        "app": "photos", "platform": "win32", "home": "C:\\Users\\ada", "env": {},
+        "locations": { "format": "minnex.locations/1", "apps": { "photos": { "data": "Photos" } } }
+      },
+      "error": "relative-path"
+    },
+    {
+      "name": "windows pack store moved by Minnex.Node (top-level packs in locations.json)",
+      "input": {
+        "app": "photos", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local" },
+        "locations": { "format": "minnex.locations/1", "apps": {}, "packs": "E:/Minnex Packs/" }
+      },
+      "source": "default",
+      "packsSource": "locations",
+      "expected": {
+        "data": "C:\\Users\\ada\\Minnex\\Photos",
+        "cache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\Cache",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\Logs",
+        "state": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Photos\\State",
+        "packs": "E:\\Minnex Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "C:\\Users\\ada\\Minnex\\Archive"
+      }
+    },
+    {
+      "name": "linux pack store moved, with the chosen folders of an app beside it",
+      "input": {
+        "app": "study", "platform": "linux", "home": "/home/ada", "env": {},
+        "locations": { "format": "minnex.locations/1", "apps": { "study": { "data": "/media/ada/disk/Study" } }, "packs": "/media/ada/disk/packs" }
+      },
+      "source": "locations",
+      "packsSource": "locations",
+      "expected": {
+        "data": "/media/ada/disk/Study",
+        "cache": "/home/ada/.cache/minnex/study",
+        "logs": "/home/ada/.local/state/minnex/study/logs",
+        "state": "/home/ada/.local/state/minnex/study/state",
+        "packs": "/media/ada/disk/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "MINNEX_PACKS_DIR comes before the moved pack store",
+      "input": {
+        "app": "node", "platform": "darwin", "home": "/Users/ada", "env": { "MINNEX_PACKS_DIR": "/Volumes/Fast/packs" },
+        "locations": { "format": "minnex.locations/1", "apps": {}, "packs": "/Volumes/Disk/packs" }
+      },
+      "source": "default",
+      "packsSource": "variable",
+      "expected": {
+        "data": "/Users/ada/Minnex/Node",
+        "cache": "/Users/ada/Library/Caches/Minnex/Node",
+        "logs": "/Users/ada/Library/Logs/Minnex/Node",
+        "state": "/Users/ada/Library/Application Support/Minnex/Node",
+        "packs": "/Volumes/Fast/packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/Users/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "MINNEX_HOME ignores the moved pack store",
+      "input": {
+        "app": "photos", "platform": "darwin", "home": "/Users/ada", "env": { "MINNEX_HOME": "/tmp/run" },
+        "locations": { "format": "minnex.locations/1", "apps": {}, "packs": "/Volumes/Disk/packs" }
+      },
+      "source": "minnex-home",
+      "packsSource": "default",
+      "expected": {
+        "data": "/tmp/run/Photos",
+        "cache": "/Users/ada/Library/Caches/Minnex/Photos",
+        "logs": "/Users/ada/Library/Logs/Minnex/Photos",
+        "state": "/Users/ada/Library/Application Support/Minnex/Photos",
+        "packs": "/Users/ada/Library/Application Support/Minnex/Packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/tmp/run/Archive"
+      }
+    },
+    {
+      "name": "relative pack store in locations.json",
+      "input": {
+        "app": "photos", "platform": "linux", "home": "/home/ada", "env": {},
+        "locations": { "format": "minnex.locations/1", "apps": {}, "packs": "packs" }
+      },
+      "error": "relative-path"
+    },
+    {
+      "name": "windows: MINNEX_LOCAL_ROOT moves cache, logs and state, and nothing else",
+      "input": { "app": "contacts", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local", "MINNEX_HOME": "D:\\Run\\home", "MINNEX_LOCAL_ROOT": "D:\\Run\\local" } },
+      "expected": {
+        "data": "D:\\Run\\home\\Contacts",
+        "cache": "D:\\Run\\local\\Contacts\\Cache",
+        "logs": "D:\\Run\\local\\Contacts\\Logs",
+        "state": "D:\\Run\\local\\Contacts\\State",
+        "packs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Packs",
+        "apps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Apps",
+        "archive": "D:\\Run\\home\\Archive"
+      }
+    },
+    {
+      "name": "linux: MINNEX_LOCAL_ROOT beats the XDG folders and uses the folder name",
+      "input": { "app": "codesessions", "platform": "linux", "home": "/home/ada", "env": { "XDG_STATE_HOME": "/xdg/state", "XDG_CACHE_HOME": "/xdg/cache", "MINNEX_LOCAL_ROOT": "/tmp/run/local/" } },
+      "expected": {
+        "data": "/home/ada/Minnex/CodeSessions",
+        "cache": "/tmp/run/local/CodeSessions/Cache",
+        "logs": "/tmp/run/local/CodeSessions/Logs",
+        "state": "/tmp/run/local/CodeSessions/State",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "macOS: a folder chosen in locations.json for the cache comes before MINNEX_LOCAL_ROOT",
+      "input": {
+        "app": "photos", "platform": "darwin", "home": "/Users/ada", "env": { "MINNEX_LOCAL_ROOT": "/tmp/run/local" },
+        "locations": { "format": "minnex.locations/1", "apps": { "photos": { "cache": "/mnt/fast/photos" } } }
+      },
+      "expected": {
+        "data": "/Users/ada/Minnex/Photos",
+        "cache": "/mnt/fast/photos",
+        "logs": "/tmp/run/local/Photos/Logs",
+        "state": "/tmp/run/local/Photos/State",
+        "packs": "/Users/ada/Library/Application Support/Minnex/Packs",
+        "apps": "/Users/ada/Library/Application Support/Minnex/Apps",
+        "archive": "/Users/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "an empty MINNEX_LOCAL_ROOT counts as unset",
+      "input": { "app": "finance", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_LOCAL_ROOT": "" } },
+      "expected": {
+        "data": "/home/ada/Minnex/Finance",
+        "cache": "/home/ada/.cache/minnex/finance",
+        "logs": "/home/ada/.local/state/minnex/finance/logs",
+        "state": "/home/ada/.local/state/minnex/finance/state",
+        "packs": "/home/ada/.local/share/minnex/packs",
+        "apps": "/home/ada/.local/share/minnex/apps",
+        "archive": "/home/ada/Minnex/Archive"
+      }
+    },
+    {
+      "name": "relative MINNEX_LOCAL_ROOT",
+      "input": { "app": "photos", "platform": "linux", "home": "/home/ada", "env": { "MINNEX_LOCAL_ROOT": "local" } },
+      "error": "relative-path"
+    }
+  ]
+}

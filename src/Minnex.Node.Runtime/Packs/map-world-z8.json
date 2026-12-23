@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "map-world-z8",
+  "version": "latest",
+  "title": "World map, to zoom 8",
+  "kind": "map",
+  "engine": "files",
+  "capabilities": [
+    "map.tiles"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Protomaps",
+    "homepage": "https://docs.protomaps.com/basemaps/downloads",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "ODbL-1.0",
+    "url": "https://www.openstreetmap.org/copyright",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "\u00a9 OpenStreetMap contributors, map data from Protomaps",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "world-z8.pmtiles",
+      "bytes": 560000000,
+      "url": "https://build.protomaps.com/20260101.pmtiles"
+    }
+  ],
+  "recipe": {
+    "from": "https://build.protomaps.com/{date}.pmtiles",
+    "bbox": [
+      -180,
+      -85,
+      180,
+      85
+    ],
+    "maxZoom": 8
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "format": "minnex.app/1",
+  "app": "photos",
+  "name": "Minnex Photos",
+  "kind": "app",
+  "version": "1.0.0",
+  "executable": "C:\\Users\\alex\\AppData\\Local\\Programs\\Minnex Photos\\Minnex Photos.exe",
+  "mcp": { "command": "minnex-photos", "args": ["mcp"] },
+  "running": {
+    "pid": 4242,
+    "startedAt": "2026-11-10T08:00:00Z",
+    "url": "http://127.0.0.1:53124",
+    "tokenFile": "C:\\Users\\alex\\AppData\\Local\\Minnex\\Photos\\State\\token"
+  }
+}

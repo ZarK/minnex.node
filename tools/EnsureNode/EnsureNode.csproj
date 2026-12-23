@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>ensure-node</AssemblyName>
+    <RootNamespace>Minnex.Node.Tools.EnsureNode</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Minnex.Node.Client\Minnex.Node.Client.csproj" />
+  </ItemGroup>
+
+</Project>

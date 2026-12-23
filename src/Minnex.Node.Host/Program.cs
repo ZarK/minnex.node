@@ -1,0 +1,141 @@
+using Microsoft.AspNetCore.Connections;
+using Minnex.Node.Host;
+using Minnex.Node.Host.Dashboard;
+using Minnex.Node.Host.Network;
+using Minnex.Node.Host.Packs;
+using Minnex.Node.Host.Transports;
+
+// Use Apple Network.framework on macOS so .NET 10 supports full TLS 1.3 (SecureTransport maxes out at TLS 1.2).
+TlsDefaults.ConfigurePlatformTls();
+
+// Exit codes as for the Minnex CLIs: 0 success, 1 failure, 2 usage error.
+if (args.Length > 0 && args[0] == "open")
+{
+    return await OpenCommand.Run(args[1..]);
+}
+if (args.Length > 0 && args[0] == "packs")
+{
+    return await PacksCommand.Run(args[1..]);
+}
+if (args.Length > 0 && args[0] == "pair")
+{
+    return await PairCommand.Run(args[1..]);
+}
+if (args.Length > 0 && args[0] == "serve")
+{
+    args = args[1..];
+}
+
+// AppKit needs the main thread, so on macOS the main thread runs the menu-bar loop and the Node runs on a worker thread.
+if (OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("MINNEX_DISABLE_TRAY") != "1" && !args.Any(a => a is "--help" or "-h" or "--version"))
+{
+    var serveArgs = args;
+    var exitCode = 0;
+    var loopEnded = false;
+    var worker = Task.Run(async () =>
+    {
+        try { exitCode = await ServeAsync(serveArgs); }
+        finally
+        {
+            // A stop before the loop runs is lost, so the stop repeats until the loop has ended.
+            while (!Volatile.Read(ref loopEnded))
+            {
+                Minnex.Node.Host.Tray.MacOs.MacOsMainLoop.Stop();
+                await Task.Delay(100);
+            }
+        }
+    });
+    Minnex.Node.Host.Tray.MacOs.MacOsMainLoop.Run();
+    Volatile.Write(ref loopEnded, true);
+    worker.GetAwaiter().GetResult();
+    return exitCode;
+}
+
+return await ServeAsync(args);
+
+async Task<int> ServeAsync(string[] args)
+{
+    NodeOptions options;
+    try
+    {
+        options = NodeOptions.Parse(args);
+    }
+    catch (ArgumentException e)
+    {
+        Console.Error.WriteLine(e.Message);
+        Console.Error.WriteLine(NodeOptions.Usage);
+        return 2;
+    }
+    if (options.Help)
+    {
+        Console.WriteLine(NodeOptions.Usage);
+        return 0;
+    }
+    if (options.Version)
+    {
+        Console.WriteLine(NodeHost.Version);
+        return 0;
+    }
+
+    NodePaths paths;
+    NodeSettings settings;
+    try
+    {
+        paths = NodePaths.Resolve(options.Data);
+        paths.EnsureCreated();
+        settings = NodeSettings.Load(paths.Data);
+    }
+    catch (Exception e) when (e is NodePathException or NodeSettingsException)
+    {
+        Console.Error.WriteLine(e.Message);
+        return 1;
+    }
+    options = options.WithSettings(settings);
+
+    using var instance = SingleInstanceLock.TryAcquire(paths.State, options.Socket);
+    if (instance is null)
+    {
+        // ensureNode (W1.17) may start Node while one runs; that is not a failure.
+        var record = Path.Combine(paths.Apps, $"{NodePaths.AppId}.json");
+        var pid = AppRecordReader.RunningPid(record);
+        Console.WriteLine(pid is { } p
+            ? $"Minnex Node already runs for this user (process {p}). Clients find it through {record}."
+            : $"Minnex Node already runs for this user. Clients find it through {record}.");
+        return 0;
+    }
+
+    using var appStarter = new AppOnDemandStarter(paths.Apps);
+    NodeLauncher.Started started;
+    try
+    {
+        started = await NodeLauncher.StartAsync(
+            () => NodeTransports.Create(options, paths),
+            // A drain (POST /v1/drain) gives up the lock, so the newer copy that takes over can start.
+            transport => NodeHost.Build(
+                options,
+                paths,
+                transport,
+                settings,
+                releaseInstance: instance.Dispose,
+                startAppOnDemand: appStarter.StartAsync),
+            // A fixed name (--socket) or a Unix socket path gives the same address again.
+            canRetry: OperatingSystem.IsWindows() && !options.DevLoopback && options.Socket is null,
+            log: Console.Error.WriteLine);
+    }
+    catch (AddressInUseException e)
+    {
+        Console.Error.WriteLine($"Minnex Node cannot listen: {e.Message}");
+        return 1;
+    }
+    catch (NodePathException e)
+    {
+        Console.Error.WriteLine($"Minnex Node cannot listen: {e.Message}");
+        return 1;
+    }
+    var app = started.App;
+    var run = app.Services.GetRequiredService<NodeHost.NodeRun>();
+    // Waits for the stop (idle exit, Ctrl+C, a failed record) and then stops the host, which sets running to null.
+    await app.WaitForShutdownAsync();
+    await app.DisposeAsync();
+    return run.Failed ? 1 : 0;
+}

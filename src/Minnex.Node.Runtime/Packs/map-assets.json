@@ -1,0 +1,35 @@
+{
+  "format": "minnex.pack/1",
+  "id": "map-assets",
+  "version": "latest",
+  "title": "Map fonts and icons",
+  "kind": "map",
+  "engine": "files",
+  "capabilities": [
+    "map.assets"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Protomaps",
+    "homepage": "https://github.com/protomaps/basemaps-assets",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "OFL-1.1 AND MIT",
+    "url": "https://github.com/protomaps/basemaps-assets",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Noto Sans, SIL Open Font License 1.1; map icons from Mapzen tangrams/icons, MIT",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "basemaps-assets.zip",
+      "bytes": 12000000,
+      "url": "https://github.com/protomaps/basemaps-assets/archive/028c18f713baecad011301ff7a69acc39bcc2ae7.zip"
+    }
+  ],
+  "recipe": {
+    "from": "https://github.com/protomaps/basemaps-assets/archive/028c18f713baecad011301ff7a69acc39bcc2ae7.zip"
+  }
+}

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Minnex.User.Client</AssemblyName>
+    <RootNamespace>Minnex.User.Client</RootNamespace>
+    <PackageId>Tjalve.Minnex.User.Client</PackageId>
+    <Description>The Minnex.User and Minnex.Contacts client for .NET: the two facts hubs' APIs generated from their OpenAPI files, EnsureUserAsync, the durable outbox of corrections in the app's own SQLite database, and the change feed reader that keeps a local copy without overwriting edits that wait.</Description>
+    <!-- Clients and contracts are MIT (decision 42). -->
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Minnex.User.Client.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The service launcher and the app record. The outbox uses ADO.NET (System.Data.Common) on the app's own
+         connection, so the app chooses its SQLite provider; this package adds none. -->
+    <ProjectReference Include="..\Minnex.Node.Client\Minnex.Node.Client.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

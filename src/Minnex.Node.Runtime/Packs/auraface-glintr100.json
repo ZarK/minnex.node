@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "auraface-glintr100",
+  "version": "v1",
+  "title": "AuraFace glintr100 face embeddings",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "faces"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "fal",
+    "homepage": "https://huggingface.co/fal/AuraFace-v1",
+    "revision": "af6d057c9b0ec4071d4c49c80e3539258798b609"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/fal/AuraFace-v1/blob/af6d057c9b0ec4071d4c49c80e3539258798b609/LICENSE.md",
+    "file": "LICENSE.md",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "AuraFace by fal, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "glintr100.onnx",
+      "bytes": 260694151,
+      "sha256": "a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60",
+      "url": "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx",
+      "role": "model"
+    },
+    {
+      "path": "LICENSE.md",
+      "bytes": 12624,
+      "sha256": "609e2cb599f84aaa41d8ef29d8fdb04d164fab22e8d9292ca34a599d0f56a338",
+      "url": "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/LICENSE.md",
+      "role": "license"
+    }
+  ]
+}

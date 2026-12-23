@@ -1,0 +1,40 @@
+{
+  "format": "minnex.pack/1",
+  "id": "copynce-vits-224",
+  "version": "1.0.0-minnex.1",
+  "title": "CopyNCE ViT-S/16 224 (copy-detection descriptor, ONNX export)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "copy.describe"
+  ],
+  "origin": "minnex",
+  "derivedFrom": {
+    "url": "https://github.com/eddielyc/CopyNCE",
+    "revision": "c2223d18abf3289202666a0d2b9db1c3a7f1b483",
+    "license": "Apache-2.0",
+    "notice": "Minnex exported the PyTorch weights to ONNX. The weights are not changed."
+  },
+  "source": {
+    "publisher": "Minnex",
+    "homepage": "https://github.com/minnexapp/model-packs",
+    "revision": "copynce-vits-224-1.0.0-minnex.1"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://github.com/eddielyc/CopyNCE/blob/c2223d18abf3289202666a0d2b9db1c3a7f1b483/README.md#license",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "CopyNCE, Apache-2.0 License; ONNX export by Minnex",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "copynce-vits-224.onnx",
+      "bytes": 87595392,
+      "sha256": "4e992b35d3c1c673c4d10d17b5cd347329a47afa17acbe4dd98de4d7c117ad06",
+      "url": "https://github.com/minnexapp/model-packs/releases/download/copynce-vits-224-1.0.0-minnex.1/copynce-vits-224.onnx",
+      "role": "model"
+    }
+  ]
+}

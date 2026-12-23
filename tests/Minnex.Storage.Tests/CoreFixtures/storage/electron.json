@@ -1,0 +1,42 @@
+{
+  "format": "minnex.storage.fixtures/1",
+  "description": "electronPaths() cases: the minnexPaths() input, and the folders an Electron app sets before it is ready.",
+  "cases": [
+    {
+      "name": "windows",
+      "input": { "app": "study", "platform": "win32", "home": "C:\\Users\\ada", "env": { "LOCALAPPDATA": "C:\\Users\\ada\\AppData\\Local" } },
+      "expected": {
+        "data": "C:\\Users\\ada\\Minnex\\Study",
+        "userData": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\State\\Electron",
+        "sessionData": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\State\\Electron",
+        "logs": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\Logs",
+        "crashDumps": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\Logs\\Crashes",
+        "diskCache": "C:\\Users\\ada\\AppData\\Local\\Minnex\\Study\\Cache\\Chromium"
+      }
+    },
+    {
+      "name": "macos",
+      "input": { "app": "finance", "platform": "darwin", "home": "/Users/ada", "env": {} },
+      "expected": {
+        "data": "/Users/ada/Minnex/Finance",
+        "userData": "/Users/ada/Library/Application Support/Minnex/Finance/Electron",
+        "sessionData": "/Users/ada/Library/Application Support/Minnex/Finance/Electron",
+        "logs": "/Users/ada/Library/Logs/Minnex/Finance",
+        "crashDumps": "/Users/ada/Library/Logs/Minnex/Finance/Crashes",
+        "diskCache": "/Users/ada/Library/Caches/Minnex/Finance/Chromium"
+      }
+    },
+    {
+      "name": "linux",
+      "input": { "app": "home", "platform": "linux", "home": "/home/ada", "env": {} },
+      "expected": {
+        "data": "/home/ada/Minnex/Home",
+        "userData": "/home/ada/.local/state/minnex/home/state/Electron",
+        "sessionData": "/home/ada/.local/state/minnex/home/state/Electron",
+        "logs": "/home/ada/.local/state/minnex/home/logs",
+        "crashDumps": "/home/ada/.local/state/minnex/home/logs/Crashes",
+        "diskCache": "/home/ada/.cache/minnex/home/Chromium"
+      }
+    }
+  ]
+}

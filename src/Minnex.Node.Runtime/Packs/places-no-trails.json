@@ -1,0 +1,35 @@
+{
+  "format": "minnex.pack/1",
+  "id": "places-no-trails",
+  "version": "latest",
+  "title": "Norwegian trails",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "places.trails"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Kartverket",
+    "homepage": "https://kartkatalog.geonorge.no/",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "CC-BY-4.0",
+    "url": "https://www.kartverket.no/en/api-and-data/terms-of-use",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "\u00a9 Kartverket",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "Friluftsliv_0000_Norge_4258_TurOgFriluftsruter_GML.zip",
+      "bytes": 58745854,
+      "url": "https://nedlasting.geonorge.no/geonorge/Friluftsliv/TurOgFriluftsruter/GML/Friluftsliv_0000_Norge_4258_TurOgFriluftsruter_GML.zip"
+    }
+  ],
+  "recipe": {
+    "from": "https://nedlasting.geonorge.no/geonorge/Friluftsliv/TurOgFriluftsruter/GML/Friluftsliv_0000_Norge_4258_TurOgFriluftsruter_GML.zip"
+  }
+}

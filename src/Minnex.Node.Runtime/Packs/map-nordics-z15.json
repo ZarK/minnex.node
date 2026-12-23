@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "map-nordics-z15",
+  "version": "latest",
+  "title": "Nordic map, to zoom 15",
+  "kind": "map",
+  "engine": "files",
+  "capabilities": [
+    "map.tiles"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Protomaps",
+    "homepage": "https://docs.protomaps.com/basemaps/downloads",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "ODbL-1.0",
+    "url": "https://www.openstreetmap.org/copyright",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "\u00a9 OpenStreetMap contributors, map data from Protomaps",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "nordics-z15.pmtiles",
+      "bytes": 9181329814,
+      "url": "https://build.protomaps.com/20260101.pmtiles"
+    }
+  ],
+  "recipe": {
+    "from": "https://build.protomaps.com/{date}.pmtiles",
+    "bbox": [
+      4,
+      54.4,
+      31.7,
+      71.3
+    ],
+    "maxZoom": 15
+  }
+}

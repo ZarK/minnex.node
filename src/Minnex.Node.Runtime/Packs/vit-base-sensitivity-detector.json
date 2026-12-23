@@ -1,0 +1,48 @@
+{
+  "format": "minnex.pack/1",
+  "id": "vit-base-sensitivity-detector",
+  "version": "2024-12-03",
+  "title": "Sensitivity check classifier, ViT base, 384 px",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "sensitivity.check"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "AdamCodd",
+    "homepage": "https://huggingface.co/AdamCodd/vit-base-nsfw-detector",
+    "revision": "8587de998f441aac03fdd57a85d2e4cb808c7d64"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/AdamCodd/vit-base-nsfw-detector",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "ViT base image classifier by AdamCodd, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "onnx/model.onnx",
+      "bytes": 344569044,
+      "sha256": "dce8f5af8509fee39c453b78a66076ead5c97321ddcee0ddfa16f67dc8286384",
+      "url": "https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model.onnx",
+      "role": "model"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "bytes": 232,
+      "sha256": "f2ca775909d2237bd31440280cefcaceb3ac66753c19f7a344e385e68982a9b2",
+      "url": "https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/preprocessor_config.json",
+      "role": "preprocessor"
+    },
+    {
+      "path": "config.json",
+      "bytes": 715,
+      "sha256": "604d1da5e3cc8b6dc3f2768a911ed61a44a331cfcee9ecde2ce2cba9a1e7972b",
+      "url": "https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/config.json",
+      "role": "config"
+    }
+  ]
+}

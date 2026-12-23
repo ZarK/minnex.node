@@ -1,0 +1,9 @@
+{
+  "id": "fitted-2026-10-30",
+  "nutrients": {
+    "kcal": { "intercept": 4.754557, "gemmaWeight": 0.921276, "gemmaCentre": 4.939933, "calorieKWeight": 0.000615, "calorieKCentre": 5.619018, "low": -0.538073, "high": 0.558999 },
+    "protein": { "intercept": 1.898478, "gemmaWeight": 0.836635, "gemmaCentre": 2.021576, "calorieKWeight": 0.216643, "calorieKCentre": 2.9912, "low": -0.676776, "high": 0.656369 },
+    "carbs": { "intercept": 3.039984, "gemmaWeight": 0.566143, "gemmaCentre": 3.211575, "calorieKWeight": 0.569901, "calorieKCentre": 3.162142, "low": -0.697177, "high": 0.690075 },
+    "fat": { "intercept": 1.888274, "gemmaWeight": 0.790989, "gemmaCentre": 2.179364, "calorieKWeight": 0.133252, "calorieKCentre": 2.654479, "low": -0.624464, "high": 0.692213 }
+  }
+}

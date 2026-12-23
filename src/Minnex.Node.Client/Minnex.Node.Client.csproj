@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Minnex.Node.Client</AssemblyName>
+    <RootNamespace>Minnex.Node.Client</RootNamespace>
+    <PackageId>Tjalve.Minnex.Node.Client</PackageId>
+    <Description>The Minnex.Node client for .NET: the Node API generated from openapi/node.v1.yaml over the pipe or socket of the app record, EnsureNodeAsync (the service launcher), and EnsureAppAsync for headless Minnex tools over stdio MCP.</Description>
+    <!-- Clients and contracts are MIT (decision 42); the host and the runtime in this repository are not. -->
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Generated members and records carry the contract's descriptions where it has them. -->
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Minnex.Node.Client.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The folders and the app record of the storage and surfaces contracts (MIT). -->
+    <ProjectReference Include="..\Minnex.Storage\Minnex.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

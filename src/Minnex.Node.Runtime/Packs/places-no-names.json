@@ -1,0 +1,35 @@
+{
+  "format": "minnex.pack/1",
+  "id": "places-no-names",
+  "version": "latest",
+  "title": "Norwegian place names",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "places.names"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Kartverket",
+    "homepage": "https://kartkatalog.geonorge.no/",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "CC-BY-4.0",
+    "url": "https://www.kartverket.no/en/api-and-data/terms-of-use",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Alle stadnamn er henta fr\u00e5 SSR \u00a9 Kartverket",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "Basisdata_0000_Norge_4258_Stedsnavn_GML.zip",
+      "bytes": 138639519,
+      "url": "https://nedlasting.geonorge.no/geonorge/Basisdata/Stedsnavn/GML/Basisdata_0000_Norge_4258_Stedsnavn_GML.zip"
+    }
+  ],
+  "recipe": {
+    "from": "https://nedlasting.geonorge.no/geonorge/Basisdata/Stedsnavn/GML/Basisdata_0000_Norge_4258_Stedsnavn_GML.zip"
+  }
+}

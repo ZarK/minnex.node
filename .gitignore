@@ -1,0 +1,38 @@
+# Build output
+bin/
+obj/
+artifacts/
+publish/
+TestResults/
+
+# Dependencies and local links
+node_modules/
+
+# Run output, logs, and caches
+*.log
+.cache/
+coverage/
+
+# Never commit data, tokens, or local settings
+*.db
+*.sqlite
+token
+node.lock
+node.sock
+data/
+local/
+.local/
+.env
+.env.*
+
+# Editor and agent files
+.vs/
+.vscode/
+.idea/
+*.user
+# QUBE: the repository policy (.qube/<tool>/config.json) is committed; checkout settings and run records are not.
+.qube/**
+!.qube/*/
+!.qube/*/config.json
+.claude/worktrees/
+.DS_Store

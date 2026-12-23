@@ -1,0 +1,74 @@
+{
+  "format": "minnex.pack/1",
+  "id": "minnex-face-age-head-v2",
+  "version": "2.0.0-minnex.1",
+  "title": "Minnex Face Age Head v2 (multi-scale age estimate)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "face.age",
+    "face.age.pediatric"
+  ],
+  "origin": "minnex",
+  "derivedFrom": {
+    "url": "https://github.com/minnexapp/model-packs",
+    "revision": "minnex-face-age-head-v2-2.0.0-minnex.1",
+    "license": "Apache-2.0",
+    "notice": "Minnex trained this ONNX multi-scale age head from commercially licensed open datasets over frozen SigLIP 2 and AuraFace embeddings.",
+    "trainingData": [
+      {
+        "name": "FairFace (Padding 1.25 via HuggingFaceM4/FairFace @ 54d573cdb8b5af490ba8da9da2799628f6e5c496)",
+        "url": "https://huggingface.co/datasets/HuggingFaceM4/FairFace",
+        "license": "CC-BY-4.0"
+      },
+      {
+        "name": "Wikidata Structured Person Birth and Portrait Dates (P569, P18/P585/P571)",
+        "url": "https://www.wikidata.org/",
+        "license": "CC0-1.0"
+      },
+      {
+        "name": "Wikimedia Commons Dated Portraits v2 (Audited Public Domain, CC0, and CC-BY)",
+        "url": "https://commons.wikimedia.org/",
+        "license": "CC0-1.0 OR CC-BY-2.0 OR CC-BY-2.5 OR CC-BY-3.0 OR CC-BY-4.0"
+      },
+      {
+        "name": "Wikimedia Commons Pediatric Portraits v1 (0-18y, Audited Public Domain, CC0, and CC-BY)",
+        "url": "https://commons.wikimedia.org/wiki/Category:Children_by_chronological_age",
+        "license": "CC0-1.0 OR CC-BY-2.0 OR CC-BY-2.5 OR CC-BY-3.0 OR CC-BY-4.0"
+      }
+    ]
+  },
+  "source": {
+    "publisher": "Minnex",
+    "homepage": "https://github.com/minnexapp/model-packs",
+    "revision": "minnex-face-age-head-v2-2.0.0-minnex.1"
+  },
+  "license": {
+    "spdx": "CC-BY-NC-4.0",
+    "url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "commercial": "restricted",
+    "limits": [
+      "Non-commercial use only under CC-BY-NC-4.0. Commercial licensing is available on request from Minnex.",
+      "Trained on FairFace 1.25 (CC-BY-4.0), Wikidata (CC0-1.0), and audited Wikimedia Commons portraits (Public Domain, CC0-1.0, CC-BY-2.0/2.5/3.0/4.0), distilled from Apache-2.0 and MIT vision teachers. Attribution is required.",
+      "Requires frozen SigLIP 2 base (Apache-2.0) 768-value embeddings at 1.25x and 2.20x face crops, plus optional AuraFace glintr100 (Apache-2.0) 512-value embeddings."
+    ],
+    "attribution": "Minnex Face Age Head v2 by Minnex (CC-BY-NC-4.0). Trained on FairFace (Karkkainen and Joo, WACV 2021, CC BY 4.0), Wikidata (CC0 1.0), and Wikimedia Commons contributors (Public Domain, CC0 1.0, CC BY 2.0/2.5/3.0/4.0).",
+    "acceptance": "none"
+  },
+  "hardware": {
+    "memoryBytes": 20971520,
+    "gpuMemoryBytes": 0,
+    "providers": [
+      "cpu"
+    ]
+  },
+  "files": [
+    {
+      "path": "age-head-v2.onnx",
+      "bytes": 2856734,
+      "sha256": "d48f515d204f73bfae7873a83273d9e8bb035c73f451040d8463d04a99cc2b7b",
+      "url": "https://github.com/minnexapp/model-packs/releases/download/minnex-face-age-head-v2-2.0.0-minnex.1/age-head-v2.onnx",
+      "role": "model"
+    }
+  ]
+}

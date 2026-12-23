@@ -1,0 +1,5 @@
+# The pinned minnex.core fixtures are checked by their SHA-256: keep their bytes as they are.
+tests/Minnex.Storage.Tests/CoreFixtures/** -text
+
+# Shell scripts run on macOS and Linux and must keep LF line endings on every checkout.
+*.sh text eol=lf

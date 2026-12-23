@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>user-outbox-proof</AssemblyName>
+    <RootNamespace>Minnex.Node.Tools.UserOutboxProof</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The app's own SQLite provider (MIT; SQLitePCLRaw is Apache-2.0, SQLite is public domain). The client adds none. -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Minnex.User.Client\Minnex.User.Client.csproj" />
+  </ItemGroup>
+
+</Project>

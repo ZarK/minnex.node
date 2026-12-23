@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Minnex.Node.Runtime</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>true</IsPackable>
+    <PackageId>Minnex.Node.Runtime</PackageId>
+    <Description>The local model runtime of Minnex Node: ONNX Runtime on WebGPU, Core ML or the CPU, model lanes, pinned model packs (minnex.pack/1), SigLIP 2, PP-OCR, face models and the sensitivity check.</Description>
+    <!-- Decision 42: Minnex.Node.Runtime is AGPL-3.0-or-later. The package carries the full text in LICENSE. -->
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <!--
+    One ONNX Runtime package set for every platform. Microsoft.ML.OnnxRuntime carries the native library with the CPU
+    provider for win-x64, win-arm64, linux-x64, linux-arm64 and osx-arm64, whose macOS library also has the Core ML
+    provider; for osx-x64, tools/package.mjs stages a SHA-256-verified MIT libonnxruntime.dylib (x86_64, CPU and Core ML)
+    beside minnex-node. The WebGPU plugin runs models on the graphics adapter: its library, with the DirectX shader
+    compiler on Windows, is included for win-x64, win-arm64, linux-x64 and osx-arm64. There is no DirectML.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.30.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.30.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.EP.WebGpu" Version="0.4.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Packs\*.json" LogicalName="Minnex.Node.Runtime.Packs.%(Filename)%(Extension)" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Minnex.Node.Runtime.Tests" />
+  </ItemGroup>
+
+</Project>

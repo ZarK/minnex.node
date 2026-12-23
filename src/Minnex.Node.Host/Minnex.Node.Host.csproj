@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>minnex-node</AssemblyName>
+    <RootNamespace>Minnex.Node.Host</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Decision 42: Minnex Node is AGPL-3.0-or-later. See LICENSE and LICENSING.md. -->
+    <IsPackable>false</IsPackable>
+    <!-- Node serves no web files and runs under no IIS. -->
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+    <!--
+      The targets of the publish profiles. With them, packages.lock.json pins the native packages of every target by
+      content hash, and tools/package.mjs publishes each target in locked mode. The single-file analyzer, which a
+      single-file publish turns on, runs on every build too, so a plain restore and a publish restore the same
+      packages (it brings in Microsoft.NET.ILLink.Tasks).
+    -->
+    <RuntimeIdentifiers>win-x64;win-arm64;osx-arm64;osx-x64;linux-x64;linux-arm64</RuntimeIdentifiers>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Broker\food-blend.json" LogicalName="Minnex.Node.Host.food-blend.json" />
+    <InternalsVisibleTo Include="Minnex.Node.Host.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Minnex.Node.Runtime\Minnex.Node.Runtime.csproj" />
+    <ProjectReference Include="..\Minnex.Storage\Minnex.Storage.csproj" />
+  </ItemGroup>
+
+  <!-- Node decodes the pictures of image calls with libvips, as Minnex Photos does: NetVips (MIT) and NetVips.Native (libvips, LGPL-3.0-or-later, a separate native library beside minnex-node). The runtime decodes no files. -->
+  <ItemGroup>
+    <PackageReference Include="NetVips" Version="3.2.0" />
+    <PackageReference Include="NetVips.Native" Version="8.18.3" />
+  </ItemGroup>
+
+</Project>

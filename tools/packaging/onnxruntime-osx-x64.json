@@ -1,0 +1,14 @@
+{
+  "format": "minnex.onnxruntime-osx-x64/1",
+  "packageVersion": "1.30.0",
+  "upstreamBranch": "rel-1.30.0",
+  "upstreamCommit": "f2c39fe2f838cf35ce7da92824f5a5e3ee6e88a7",
+  "license": "MIT",
+  "target": "osx-x64",
+  "dylib": "libonnxruntime.dylib",
+  "providers": [
+    "CPUExecutionProvider",
+    "CoreMLExecutionProvider"
+  ],
+  "sha256": null
+}

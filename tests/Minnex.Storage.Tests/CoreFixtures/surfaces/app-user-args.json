@@ -1,0 +1,11 @@
+{
+  "format": "minnex.app/1",
+  "app": "user",
+  "name": "Minnex User",
+  "kind": "service",
+  "version": "1.0.0",
+  "executable": "/usr/local/bin/node",
+  "args": ["/opt/minnex-user/dist/bin.js", "serve"],
+  "mcp": { "command": "minnex-user", "args": ["mcp"] },
+  "running": null
+}

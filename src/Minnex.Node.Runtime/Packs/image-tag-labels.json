@@ -1,0 +1,45 @@
+{
+  "format": "minnex.pack/1",
+  "id": "image-tag-labels",
+  "version": "2026-10-31",
+  "title": "Image tag labels (Open Images V7, Recognize Anything)",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "image.tags"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Open Images, Recognize Anything",
+    "homepage": "https://storage.googleapis.com/openimages/web/index.html",
+    "revision": "ad3dfa6333a5ebca0aa491a8171dd3e562fcf8ac"
+  },
+  "license": {
+    "spdx": "CC-BY-4.0 AND Apache-2.0",
+    "url": "https://storage.googleapis.com/openimages/web/factsfigures_v7.html",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Open Images V7 class names, CC BY 4.0; tag list from Recognize Anything, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "oidv7-class-descriptions.csv",
+      "bytes": 501178,
+      "sha256": "84a4373a0efb7fd6d93fe19b0e7ceb6c1b855c233d13b9b78a9a33655c9fdce3",
+      "url": "https://storage.googleapis.com/openimages/v7/oidv7-class-descriptions.csv"
+    },
+    {
+      "path": "oidv7-classes-trainable.txt",
+      "bytes": 96630,
+      "sha256": "52ed63c72607cbc779e02a8eed8aaded72df1a5a80e4d79a16a834f6584c25a0",
+      "url": "https://storage.googleapis.com/openimages/v7/oidv7-classes-trainable.txt"
+    },
+    {
+      "path": "ram_tag_list.txt",
+      "bytes": 41904,
+      "sha256": "5d96d2f7225527480ad773aaac76b6e5c08a18adf6eae9ca7d2ab923d5e7bd8b",
+      "url": "https://raw.githubusercontent.com/xinyu1205/recognize-anything/ad3dfa6333a5ebca0aa491a8171dd3e562fcf8ac/ram/data/ram_tag_list.txt"
+    }
+  ]
+}

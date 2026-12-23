@@ -1,0 +1,27 @@
+{
+  "scope": "conversations.identities",
+  "claims": [
+    {
+      "key": "thread-2207:+4791234567",
+      "kind": "identity",
+      "subject": { "handle": "+4791234567", "at": "2026-09-14T18:20:00Z" },
+      "confidence": 0.8,
+      "method": "rule:thread-handle/1",
+      "generation": 7,
+      "seen": { "first": "2025-02-02T08:10:00Z", "last": "2026-09-14T18:20:00Z" },
+      "fields": { "type": "phone", "value": "+4791234567" },
+      "sources": [{ "app": "conversations", "kind": "thread", "id": "thread-2207" }]
+    },
+    {
+      "key": "thread-2311:post@family.example",
+      "kind": "identity",
+      "subject": { "handle": "post@family.example", "at": "2026-10-03T07:45:00Z" },
+      "confidence": 0.8,
+      "method": "rule:thread-handle/1",
+      "generation": 7,
+      "seen": { "first": "2026-10-03T07:45:00Z", "last": "2026-10-03T07:45:00Z" },
+      "fields": { "type": "email", "value": "post@family.example" },
+      "sources": [{ "app": "conversations", "kind": "thread", "id": "thread-2311" }]
+    }
+  ]
+}

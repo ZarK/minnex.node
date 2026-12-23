@@ -1,0 +1,10 @@
+{
+  "format": "minnex.app/1",
+  "app": "contacts",
+  "name": "Minnex Contacts",
+  "kind": "tool",
+  "version": "1.0.0",
+  "executable": "/home/alex/.local/share/minnex/apps/contacts/1.0.0/minnex-contacts",
+  "mcp": { "command": "minnex-contacts", "args": ["mcp"] },
+  "running": null
+}

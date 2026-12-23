@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    A small console app that uses Tjalve.Minnex.Storage as a package, the way another .NET program would. It restores the
+    package from ../../artifacts/packages (dotnet pack src/Minnex.Storage -c Release -o artifacts/packages) into its own
+    packages folder (see nuget.config), so a new pack of the same version is used after a clean restore.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>storage-probe</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Tjalve.Minnex.Storage" Version="0.8.0" />
+  </ItemGroup>
+
+</Project>

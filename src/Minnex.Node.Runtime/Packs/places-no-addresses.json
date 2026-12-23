@@ -1,0 +1,35 @@
+{
+  "format": "minnex.pack/1",
+  "id": "places-no-addresses",
+  "version": "latest",
+  "title": "Norwegian addresses",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "places.addresses"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Kartverket",
+    "homepage": "https://kartkatalog.geonorge.no/",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "CC-BY-4.0",
+    "url": "https://www.kartverket.no/en/api-and-data/terms-of-use",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "\u00a9 Kartverket",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "Basisdata_0000_Norge_4258_MatrikkelenAdresse_CSV.zip",
+      "bytes": 151870753,
+      "url": "https://nedlasting.geonorge.no/geonorge/Basisdata/MatrikkelenAdresse/CSV/Basisdata_0000_Norge_4258_MatrikkelenAdresse_CSV.zip"
+    }
+  ],
+  "recipe": {
+    "from": "https://nedlasting.geonorge.no/geonorge/Basisdata/MatrikkelenAdresse/CSV/Basisdata_0000_Norge_4258_MatrikkelenAdresse_CSV.zip"
+  }
+}

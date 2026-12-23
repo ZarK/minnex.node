@@ -1,0 +1,8 @@
+{
+  "allow": [
+    { "rule": "personal-path", "files": ["tests/**", "src/Minnex.Storage/Folders/WindowsListingBackend.cs", "src/Minnex.Storage/PlatformPath.cs"] },
+    { "rule": "private-host", "files": ["tests/Minnex.Node.Host.Tests/PackStoreTests.cs", "tests/Minnex.Node.Host.Tests/BrokerTests.cs", "src/Minnex.Node.Host/Broker/Backends.cs", "src/Minnex.Node.Host/Broker/Functions.cs", "src/Minnex.Storage/Location.cs", "src/Minnex.Storage/Warnings.cs", "tools/broker-proof/proof.mjs"] },
+    { "rule": "deny-list", "files": ["tests/Minnex.Node.Runtime.Tests/Fixtures/references/text-reading-references.json"] },
+    { "rule": "agent-tooling", "files": ["AGENTS.md", ".qube/*/config.json"] }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "map-terrain-nordics-z12",
+  "version": "latest",
+  "title": "Nordic terrain, to zoom 12",
+  "kind": "map",
+  "engine": "files",
+  "capabilities": [
+    "map.terrain"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Mapterhorn",
+    "homepage": "https://mapterhorn.com/attribution",
+    "revision": "the newest build"
+  },
+  "license": {
+    "spdx": "CC-BY-4.0",
+    "url": "https://mapterhorn.com/attribution",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Terrain from Mapterhorn, see mapterhorn.com/attribution",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "terrain-nordics-z12.pmtiles",
+      "bytes": 7011053276,
+      "url": "https://download.mapterhorn.com/planet.pmtiles"
+    }
+  ],
+  "recipe": {
+    "from": "https://download.mapterhorn.com/planet.pmtiles",
+    "bbox": [
+      4,
+      54.4,
+      31.7,
+      71.3
+    ],
+    "maxZoom": 12
+  }
+}

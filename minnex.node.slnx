@@ -1,0 +1,20 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Minnex.Node.Client/Minnex.Node.Client.csproj" />
+    <Project Path="src/Minnex.Node.Host/Minnex.Node.Host.csproj" />
+    <Project Path="src/Minnex.Node.Runtime/Minnex.Node.Runtime.csproj" />
+    <Project Path="src/Minnex.Storage/Minnex.Storage.csproj" />
+    <Project Path="src/Minnex.User.Client/Minnex.User.Client.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Minnex.Node.Client.Tests/Minnex.Node.Client.Tests.csproj" />
+    <Project Path="tests/Minnex.Node.Host.Tests/Minnex.Node.Host.Tests.csproj" />
+    <Project Path="tests/Minnex.Node.Runtime.Tests/Minnex.Node.Runtime.Tests.csproj" />
+    <Project Path="tests/Minnex.Storage.Tests/Minnex.Storage.Tests.csproj" />
+    <Project Path="tests/Minnex.User.Client.Tests/Minnex.User.Client.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/EnsureNode/EnsureNode.csproj" />
+    <Project Path="tools/UserOutboxProof/UserOutboxProof.csproj" />
+  </Folder>
+</Solution>

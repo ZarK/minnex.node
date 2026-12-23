@@ -1,0 +1,39 @@
+{
+  "format": "minnex.pack/1",
+  "id": "places-regions",
+  "version": "v5.1.2",
+  "title": "Regions and countries (Natural Earth)",
+  "kind": "data",
+  "engine": "files",
+  "capabilities": [
+    "places.regions"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "Natural Earth",
+    "homepage": "https://www.naturalearthdata.com/",
+    "revision": "v5.1.2"
+  },
+  "license": {
+    "spdx": "CC0-1.0",
+    "url": "https://www.naturalearthdata.com/about/terms-of-use/",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Made with Natural Earth",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "ne_10m_admin_1_states_provinces.geojson",
+      "bytes": 40726851,
+      "sha256": "22d0e3ad85eb3e27f17cabf8ba2d50e554fbc27a87796ff891d958185da62fb5",
+      "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_admin_1_states_provinces.geojson"
+    },
+    {
+      "path": "countries-ne110m.geojson",
+      "bytes": 838726,
+      "sha256": "6866c877d39cba9c357620878839b336d569f8c662d3cfab4cb1dbe2d39c977f",
+      "url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_admin_0_countries.geojson"
+    }
+  ]
+}

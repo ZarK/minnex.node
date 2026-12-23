@@ -1,0 +1,69 @@
+{
+  "format": "minnex.pack/1",
+  "id": "whisper-large-v3-turbo",
+  "version": "360ebcde2559",
+  "title": "Whisper large-v3-turbo (speech to text)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "stt"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "OpenAI, ONNX by the ONNX community",
+    "homepage": "https://huggingface.co/onnx-community/whisper-large-v3-turbo",
+    "revision": "360ebcde2559d60bb474678be3c1de9ef347d01a"
+  },
+  "license": {
+    "spdx": "MIT",
+    "url": "https://github.com/openai/whisper/blob/main/LICENSE",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "Whisper by OpenAI, MIT License",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "onnx/encoder_model_int8.onnx",
+      "bytes": 644822094,
+      "sha256": "e44c0d5cfcc6ad283011602a738fa28dfa1ad7f7540c9503205479072a9cc1ef",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/onnx/encoder_model_int8.onnx",
+      "role": "encoder"
+    },
+    {
+      "path": "onnx/decoder_model_merged_int8.onnx",
+      "bytes": 439936716,
+      "sha256": "61481bd3be3a445d5a4b9070e8f8b2c6cc4fbbbbdc9f0e7ed048a132b8b84e0d",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/onnx/decoder_model_merged_int8.onnx",
+      "role": "decoder"
+    },
+    {
+      "path": "vocab.json",
+      "bytes": 1036558,
+      "sha256": "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/vocab.json",
+      "role": "data"
+    },
+    {
+      "path": "added_tokens.json",
+      "bytes": 34648,
+      "sha256": "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/added_tokens.json",
+      "role": "data"
+    },
+    {
+      "path": "generation_config.json",
+      "bytes": 3897,
+      "sha256": "16f95291d2f47c944d3c2b19390bba7965666555c1ea2a0bdc850d1fab45612f",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/generation_config.json",
+      "role": "data"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "bytes": 340,
+      "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+      "url": "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/360ebcde2559d60bb474678be3c1de9ef347d01a/preprocessor_config.json",
+      "role": "data"
+    }
+  ]
+}

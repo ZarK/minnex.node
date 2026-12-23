@@ -1,0 +1,35 @@
+{
+  "format": "minnex.licenses/1",
+  "product": "Minnex.Node",
+  "packs": [
+    "src/Minnex.Node.Runtime/Packs"
+  ],
+  "allow": [
+    {
+      "match": "pack:caloriek@1.0.0-minnex.1",
+      "license": "MIT",
+      "rules": [
+        "limits"
+      ],
+      "reason": "ONNX export of CalorieK. Code and weights are MIT. The training data has no stated license and is recorded as a limit."
+    },
+    {
+      "match": "pack:minnex-face-age-head-v2@2.0.0-minnex.1",
+      "license": "CC-BY-NC-4.0",
+      "rules": [
+        "own-restricted",
+        "limits"
+      ],
+      "reason": "First-party model trained and owned by Minnex on commercially licensed open datasets (FairFace CC-BY-4.0, Wikidata CC0-1.0, and audited Wikimedia Commons PD, CC0, and CC-BY portraits) and Apache-2.0 and MIT vision teachers. Published under CC-BY-NC-4.0 with commercial licensing available on request; attribution and embedding input requirements are recorded in limits."
+    },
+    {
+      "match": "pack:minnex-face-age-vision-v2@2.0.0-minnex.1",
+      "license": "CC-BY-NC-4.0",
+      "rules": [
+        "own-restricted",
+        "limits"
+      ],
+      "reason": "First-party model fine-tuned and owned by Minnex from OpenCLIP ConvNeXt-Base (Apache-2.0 and MIT) on commercially licensed open datasets (FairFace CC-BY-4.0, Wikidata CC0-1.0, and audited Wikimedia Commons PD, CC0, and CC-BY portraits). Published under CC-BY-NC-4.0 with commercial licensing available on request; attribution and crop input requirements are recorded in limits."
+    }
+  ]
+}

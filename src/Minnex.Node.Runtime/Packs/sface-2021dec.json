@@ -1,0 +1,42 @@
+{
+  "format": "minnex.pack/1",
+  "id": "sface-2021dec",
+  "version": "2021dec",
+  "title": "SFace face recognition, 2021dec",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "faces"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "OpenCV",
+    "homepage": "https://huggingface.co/opencv/face_recognition_sface",
+    "revision": "3d7082438a6e4551e840c9b2bb60b71e8da4b524"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/opencv/face_recognition_sface/blob/3d7082438a6e4551e840c9b2bb60b71e8da4b524/LICENSE",
+    "file": "LICENSE",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "SFace face recognition from the OpenCV Zoo, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "face_recognition_sface_2021dec.onnx",
+      "bytes": 38696353,
+      "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+      "url": "https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/face_recognition_sface_2021dec.onnx",
+      "role": "model"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/LICENSE",
+      "role": "license"
+    }
+  ]
+}

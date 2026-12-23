@@ -1,0 +1,57 @@
+{
+  "format": "minnex.pack/1",
+  "id": "siglip2-base-patch16-224",
+  "version": "2025-02-21",
+  "title": "SigLIP 2 base, 224 px (image and text embeddings)",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "embed.image",
+    "embed.text",
+    "image.tags"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "onnx-community",
+    "homepage": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX",
+    "revision": "ba1f3b0843f24bc5417d38e19c37b287d719b2f4"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/google/siglip2-base-patch16-224",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "SigLIP 2 by Google, Apache License 2.0; ONNX export by onnx-community",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "onnx/vision_model.onnx",
+      "bytes": 371807752,
+      "sha256": "c0573e3f4140c3a7c4e9cc5912bd6b26a033b46a6a8e8af26cbea262b163bcad",
+      "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/onnx/vision_model.onnx",
+      "role": "vision-model"
+    },
+    {
+      "path": "onnx/text_model.onnx",
+      "bytes": 1129469657,
+      "sha256": "baf12d941beabafafb14f7b4adb38dc15be18681b964a84410ec53d9d65e6293",
+      "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/onnx/text_model.onnx",
+      "role": "text-model"
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 34363039,
+      "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+      "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/tokenizer.json",
+      "role": "tokenizer"
+    },
+    {
+      "path": "preprocessor_config.json",
+      "bytes": 394,
+      "sha256": "9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc",
+      "url": "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/preprocessor_config.json",
+      "role": "preprocessor"
+    }
+  ]
+}

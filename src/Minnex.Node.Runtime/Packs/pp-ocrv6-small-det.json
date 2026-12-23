@@ -1,0 +1,49 @@
+{
+  "format": "minnex.pack/1",
+  "id": "pp-ocrv6-small-det",
+  "version": "2026-06-18",
+  "title": "PP-OCRv6 small text detector",
+  "kind": "model",
+  "engine": "onnx",
+  "capabilities": [
+    "ocr"
+  ],
+  "origin": "upstream",
+  "source": {
+    "publisher": "PaddlePaddle",
+    "homepage": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx",
+    "revision": "28fe5895c24fd108c19eb3e8479f4ab385fbfc62"
+  },
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx",
+    "file": "LICENSE",
+    "commercial": "allowed",
+    "limits": [],
+    "attribution": "PP-OCRv6 by PaddlePaddle, Apache License 2.0",
+    "acceptance": "none"
+  },
+  "files": [
+    {
+      "path": "inference.onnx",
+      "bytes": 9880512,
+      "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+      "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+      "role": "model"
+    },
+    {
+      "path": "inference.yml",
+      "bytes": 885,
+      "sha256": "193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516",
+      "url": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.yml",
+      "role": "config"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 11376,
+      "sha256": "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e",
+      "url": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/dab3fe35379033fdcb2d0e9572fac0b36c9a9ebf/LICENSE",
+      "role": "license"
+    }
+  ]
+}
