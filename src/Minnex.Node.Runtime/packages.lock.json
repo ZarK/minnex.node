@@ -13,9 +13,9 @@
       },
       "Microsoft.ML.OnnxRuntime.EP.WebGpu": {
         "type": "Direct",
-        "requested": "[0.4.0, )",
-        "resolved": "0.4.0",
-        "contentHash": "hAiXcgSRkMVgMRVWT8B/i6zawph5VHfi9ZQbc5Ln6nynKJx0dPwjbEoGc8lBzhDYbr2hUQbLkBUyfT/ri+4yzw=="
+        "requested": "[0.6.0, )",
+        "resolved": "0.6.0",
+        "contentHash": "WXt08eiwLfxeRJ2zVWfCOmLklloXTjjYBaaD3bZ1UnzaehF+mpn5pBzc3ukMqbq+TFZcjCalheB7MedZo2ThWw=="
       },
       "Microsoft.ML.OnnxRuntime.Managed": {
         "type": "Direct",
