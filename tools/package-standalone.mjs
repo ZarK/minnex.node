@@ -1045,13 +1045,26 @@ export function buildStandalonePackages({ target, from, out, format = "all", sta
     const macosDir = path.join(contentsDir, "MacOS");
     const resourcesDir = path.join(contentsDir, "Resources");
     fs.rmSync(stageDir, { recursive: true, force: true });
+    fs.mkdirSync(macosDir, { recursive: true });
+    fs.mkdirSync(resourcesDir, { recursive: true });
     // Ship the real minnex-node binary and sibling dylibs directly in Contents/MacOS/ so macOS Sequoia
-    // attributes Local Network permission and the menu bar tray icon straight to Minnex Node.app.
-    copyTreeNoLinks(payloadDir, macosDir);
+    // attributes Local Network permission and the menu bar tray icon straight to Minnex Node.app, while
+    // keeping non-code files (service.json, licenses/) in Contents/Resources/ per Apple bundle signing rules.
+    const isBundleCodeEntry = (name, stat) =>
+      !stat.isDirectory()
+      && (name === manifest.command
+        || name.endsWith(".dylib")
+        || name.includes(".dylib.")
+        || name.endsWith(".so")
+        || name.endsWith(".node"));
+    for (const entry of fs.readdirSync(payloadDir)) {
+      const src = path.join(payloadDir, entry);
+      const st = fs.lstatSync(src);
+      const destDir = isBundleCodeEntry(entry, st) ? macosDir : resourcesDir;
+      copyTreeNoLinks(src, path.join(destDir, entry));
+    }
     const executablePath = path.join(macosDir, manifest.command);
     fs.chmodSync(executablePath, 0o755);
-
-    fs.mkdirSync(resourcesDir, { recursive: true });
 
     const infoPlistPath = path.join(contentsDir, "Info.plist");
     fs.writeFileSync(infoPlistPath, buildMacOsInfoPlist({ version }), "utf8");

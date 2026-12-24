@@ -376,9 +376,11 @@ test("build-osx-x64-onnxruntime.sh passes sh -n syntax validation and stages ver
     });
     const dmg = standalone.results[0];
     const bundledNodeDir = path.join(dmg.dmgRoot, "Minnex Node.app", "Contents", "MacOS");
+    const bundledResourcesDir = path.join(dmg.dmgRoot, "Minnex Node.app", "Contents", "Resources");
     assert.ok(fs.existsSync(path.join(bundledNodeDir, "libonnxruntime.dylib")));
-    assert.ok(fs.existsSync(path.join(bundledNodeDir, "licenses", "onnxruntime-LICENSE.txt")));
-    assert.ok(fs.existsSync(path.join(bundledNodeDir, "licenses", "onnxruntime-ThirdPartyNotices.txt")));
+    assert.equal(fs.existsSync(path.join(bundledNodeDir, "licenses")), false);
+    assert.ok(fs.existsSync(path.join(bundledResourcesDir, "licenses", "onnxruntime-LICENSE.txt")));
+    assert.ok(fs.existsSync(path.join(bundledResourcesDir, "licenses", "onnxruntime-ThirdPartyNotices.txt")));
 
     // Negative parity check: omitting the built dylib fails staging.
     assert.throws(

@@ -587,7 +587,10 @@ test("buildStandalonePackages stages Electron-free packages for all six targets 
         assert.match(plist, /<key>NSLocalNetworkUsageDescription<\/key>\s*<string>Minnex Node connects to paired computers on your home network/);
         assert.match(plist, /<key>NSBonjourServices<\/key>\s*<array>\s*<string>_minnex\._tcp<\/string>\s*<\/array>/);
         assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "minnex-node")));
-        assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "service.json")));
+        assert.equal(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "service.json")), false);
+        assert.equal(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "licenses")), false);
+        assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "Resources", "service.json")));
+        assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "Resources", "licenses", "LICENSE")));
         assert.equal(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "minnex-node-app")), false);
         assert.ok(fs.existsSync(dmg.iconPath));
       } else {
@@ -851,7 +854,8 @@ for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
   if (op === "OutFile") outFile = args[0];
 }
 if (!outFile) { console.error("Missing OutFile"); process.exit(1); }
-fs.writeFileSync(outFile, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+const hostOutFile = process.platform === "win32" ? outFile : outFile.replace(/\\\\/g, "/");
+fs.writeFileSync(hostOutFile, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
 `
     );
 
@@ -1315,10 +1319,13 @@ test("macOS DMG packages Minnex Node.app bundle with Info.plist, icon, Applicati
       assert.match(plist, /<key>NSBonjourServices<\/key>\s*<array>\s*<string>_minnex\._tcp<\/string>\s*<\/array>/);
 
       const macosDir = path.join(dmg.appBundleDir, "Contents", "MacOS");
+      const resourcesDir = path.join(dmg.appBundleDir, "Contents", "Resources");
       assert.ok(fs.existsSync(path.join(macosDir, "minnex-node")));
-      assert.ok(fs.existsSync(path.join(macosDir, "service.json")));
       assert.ok(fs.existsSync(path.join(macosDir, "libonnxruntime.dylib")));
-      assert.ok(fs.existsSync(path.join(macosDir, "licenses", "LICENSE")));
+      assert.equal(fs.existsSync(path.join(macosDir, "service.json")), false);
+      assert.equal(fs.existsSync(path.join(macosDir, "licenses")), false);
+      assert.ok(fs.existsSync(path.join(resourcesDir, "service.json")));
+      assert.ok(fs.existsSync(path.join(resourcesDir, "licenses", "LICENSE")));
       assert.equal(fs.existsSync(path.join(macosDir, "minnex-node-app")), false);
       assert.deepEqual(fs.readFileSync(dmg.iconPath), icns);
     }

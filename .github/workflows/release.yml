@@ -122,12 +122,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ -d "/c/Program Files (x86)/NSIS" ]; then
-            echo "/c/Program Files (x86)/NSIS" >> "$GITHUB_PATH"
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
             export PATH="/c/Program Files (x86)/NSIS:$PATH"
           fi
           if ! command -v makensis >/dev/null 2>&1; then
             choco install nsis -y --no-progress
-            echo "/c/Program Files (x86)/NSIS" >> "$GITHUB_PATH"
+            echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
             export PATH="/c/Program Files (x86)/NSIS:$PATH"
           fi
           makensis -VERSION
@@ -216,7 +216,7 @@ jobs:
                 import { spawnSync } from "node:child_process";
                 import { signMachOInDirectory } from "./.minnex-core/packages/desktop/dist/mac-signing.js";
                 const identity = process.env.MINNEX_MAC_SIGN_IDENTITY;
-                const keychain = process.env.MINNEX_MAC_KEYCHAIN;
+                const keychain = process.env.MINNEX_MAC_TEMP_KEYCHAIN || process.env.MINNEX_MAC_KEYCHAIN;
                 const appDir = process.argv[1];
                 const entitlements = process.argv[2];
                 signMachOInDirectory(`${appDir}/Contents/MacOS`, identity, entitlements, {
@@ -243,7 +243,7 @@ jobs:
                 import { resolveMacNotaryConfig, signAndNotarizeMacDmg } from "./.minnex-core/packages/desktop/dist/mac-signing.js";
                 const dmgPath = process.argv[1];
                 const identity = process.env.MINNEX_MAC_SIGN_IDENTITY;
-                const keychain = process.env.MINNEX_MAC_KEYCHAIN;
+                const keychain = process.env.MINNEX_MAC_TEMP_KEYCHAIN || process.env.MINNEX_MAC_KEYCHAIN;
                 const notary = resolveMacNotaryConfig(process.env);
                 const result = signAndNotarizeMacDmg(dmgPath, identity, notary, {
                   keychainPath: keychain,
@@ -265,6 +265,10 @@ jobs:
             echo "macOS smoke --version: $out_ver"
             echo "$out_ver" | grep -q "$VERSION"
           elif [ "$TARGET_OS" = "windows" ]; then
+            if [ -d "/c/Program Files (x86)/NSIS" ]; then
+              export PATH="/c/Program Files (x86)/NSIS:$PATH"
+            fi
+            makensis -VERSION
             node tools/package-standalone.mjs \
               --target "$TARGET" \
               --from "$payload_dir" \
