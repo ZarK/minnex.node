@@ -276,11 +276,14 @@ jobs:
               --format nsis
             cp "build/standalone/Minnex.Node-${VERSION}-windows-${TARGET_ARCH}.exe" dist/release/
             if [ "$TARGET" = "win-x64" ]; then
-              # Silent NSIS install smoke check on x64 runner
-              "dist/release/Minnex.Node-${VERSION}-windows-x64.exe" /S
-              installed="${LOCALAPPDATA}/Minnex/Services/node/minnex-node.exe"
+              # Silent NSIS install smoke check on x64 runner (disable MSYS2 path conversion so /S is passed verbatim)
+              MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' timeout 120 "dist/release/Minnex.Node-${VERSION}-windows-x64.exe" /S
+              local_app_data="$(cygpath -u "$LOCALAPPDATA")"
+              installed="${local_app_data}/Minnex/Services/node/minnex-node.exe"
               test -f "$installed"
-              out_ver="$(MINNEX_DISABLE_TRAY=1 "$installed" --version)"
+              test -f "${local_app_data}/Minnex/Services/clients/standalone.json"
+              test -f "${local_app_data}/Minnex/bin/minnex-node.cmd"
+              out_ver="$(MINNEX_DISABLE_TRAY=1 timeout 30 "$installed" --version)"
               echo "Windows smoke --version: $out_ver"
               echo "$out_ver" | grep -q "$VERSION"
             fi
