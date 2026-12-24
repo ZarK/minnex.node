@@ -51,7 +51,7 @@
       "Tjalve.Minnex.Node.Client": {
         "type": "Project",
         "dependencies": {
-          "Tjalve.Minnex.Storage": "[0.9.0, )"
+          "Tjalve.Minnex.Storage": "[0.9.1, )"
         }
       },
       "Tjalve.Minnex.Storage": {
@@ -60,7 +60,7 @@
       "Tjalve.Minnex.User.Client": {
         "type": "Project",
         "dependencies": {
-          "Tjalve.Minnex.Node.Client": "[0.9.0, )"
+          "Tjalve.Minnex.Node.Client": "[0.9.1, )"
         }
       }
     }

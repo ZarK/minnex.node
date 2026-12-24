@@ -194,10 +194,10 @@
       "minnex-node": {
         "type": "Project",
         "dependencies": {
-          "Minnex.Node.Runtime": "[0.9.0, )",
+          "Minnex.Node.Runtime": "[0.9.1, )",
           "NetVips": "[3.2.0, )",
           "NetVips.Native": "[8.18.3, )",
-          "Tjalve.Minnex.Storage": "[0.9.0, )"
+          "Tjalve.Minnex.Storage": "[0.9.1, )"
         }
       },
       "minnex.node.runtime": {
@@ -211,7 +211,7 @@
       "Tjalve.Minnex.Node.Client": {
         "type": "Project",
         "dependencies": {
-          "Tjalve.Minnex.Storage": "[0.9.0, )"
+          "Tjalve.Minnex.Storage": "[0.9.1, )"
         }
       },
       "Tjalve.Minnex.Storage": {

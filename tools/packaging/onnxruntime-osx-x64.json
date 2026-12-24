@@ -6,9 +6,12 @@
   "license": "MIT",
   "target": "osx-x64",
   "dylib": "libonnxruntime.dylib",
+  "releaseTag": "onnxruntime-osx-x64-1.30.0-minnex.1",
+  "url": "https://github.com/Minnexapp/model-packs/releases/download/onnxruntime-osx-x64-1.30.0-minnex.1/libonnxruntime.dylib",
+  "bytes": 34624496,
   "providers": [
     "CPUExecutionProvider",
     "CoreMLExecutionProvider"
   ],
-  "sha256": null
+  "sha256": "7d5767c4d8d980e34d3a6256a3c8096bcd2bd32056962b6ffa0b08b41adb353f"
 }

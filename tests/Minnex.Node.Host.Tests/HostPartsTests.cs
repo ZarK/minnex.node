@@ -243,15 +243,17 @@ public class ReleaseVersionTests
     }
 
     [Fact]
-    public async Task Directory_build_props_and_host_assemblies_report_release_version_0_8_0()
+    public async Task Directory_build_props_and_host_assemblies_report_matching_release_version()
     {
         var propsPath = Path.Combine(FindRepoRoot(), "Directory.Build.props");
         var doc = System.Xml.Linq.XDocument.Load(propsPath);
         var declared = doc.Root?.Elements("PropertyGroup").Elements("Version").Select(e => e.Value).SingleOrDefault();
-        Assert.Equal("0.9.0", declared);
+        Assert.NotNull(declared);
+        Assert.Matches(@"^\d+\.\d+\.\d+$", declared!);
 
-        Assert.Equal("0.9.0", NodeHost.Version);
-        var expected = new Version(0, 9, 0, 0);
+        Assert.Equal(declared, NodeHost.Version);
+        var parsed = Version.Parse(declared);
+        var expected = new Version(parsed.Major, parsed.Minor, parsed.Build, 0);
         Assert.Equal(expected, typeof(NodeHost).Assembly.GetName().Version);
         Assert.Equal(expected, typeof(Minnex.Node.Runtime.ModelCatalog).Assembly.GetName().Version);
         Assert.Equal(expected, typeof(Minnex.Node.Client.NodeApi).Assembly.GetName().Version);
@@ -286,7 +288,7 @@ public class ReleaseVersionTests
             var stdout = (await ok.StandardOutput.ReadToEndAsync()).Trim();
             await ok.WaitForExitAsync();
             Assert.Equal(0, ok.ExitCode);
-            Assert.Equal("0.9.0", stdout);
+            Assert.Equal(declared, stdout);
 
             using var bad = System.Diagnostics.Process.Start(MakeHostProcess("--unknown-flag"))!;
             await bad.StandardError.ReadToEndAsync();

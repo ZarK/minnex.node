@@ -644,10 +644,11 @@ test("buildStandalonePackages stages Electron-free packages for all six targets 
   }
 });
 
-test("Directory.Build.props declares release version 0.9.0 and stages matching service manifests and archive names", () => {
+test("Directory.Build.props declares a semantic release version and stages matching service manifests and archive names", () => {
   const props = fs.readFileSync(path.join(repo, "Directory.Build.props"), "utf8");
   const repoVersion = /<Version>([^<]+)<\/Version>/.exec(props)?.[1];
-  assert.equal(repoVersion, "0.9.0");
+  assert.match(repoVersion ?? "", /^\d+\.\d+\.\d+$/);
+  const escapedVersion = repoVersion.replace(/\./g, "\\.");
 
   const tmp = makeTempDir();
   try {
@@ -656,12 +657,12 @@ test("Directory.Build.props declares release version 0.9.0 and stages matching s
     makeFakePayload(stalePayload, "win-x64", "0.1.0");
     assert.throws(
       () => readServiceManifest(stalePayload, "node", repoVersion),
-      /version is 0\.1\.0, expected 0\.9\.0/
+      new RegExp(`version is 0\\.1\\.0, expected ${escapedVersion}`)
     );
 
     const winPayload = path.join(tmp, "payload-win-x64");
     makeFakePayload(winPayload, "win-x64", repoVersion);
-    assert.equal(readServiceManifest(winPayload, "node", repoVersion).version, "0.9.0");
+    assert.equal(readServiceManifest(winPayload, "node", repoVersion).version, repoVersion);
     const winRes = buildStandalonePackages({
       target: "win-x64",
       from: winPayload,
@@ -669,8 +670,8 @@ test("Directory.Build.props declares release version 0.9.0 and stages matching s
       format: "nsis",
       stageOnly: true,
     });
-    assert.equal(winRes.version, "0.9.0");
-    assert.equal(path.basename(winRes.results[0].plannedArtifact), "Minnex.Node-0.9.0-windows-x64.exe");
+    assert.equal(winRes.version, repoVersion);
+    assert.equal(path.basename(winRes.results[0].plannedArtifact), `Minnex.Node-${repoVersion}-windows-x64.exe`);
     const winCfg = JSON.parse(fs.readFileSync(winRes.results[0].configPath, "utf8"));
     assert.equal(winCfg.installDir, "%LOCALAPPDATA%\\Minnex\\Services\\node");
 
@@ -683,15 +684,15 @@ test("Directory.Build.props declares release version 0.9.0 and stages matching s
       format: "dmg",
       stageOnly: true,
     });
-    assert.equal(osxRes.version, "0.9.0");
-    assert.equal(path.basename(osxRes.results[0].plannedArtifact), "Minnex.Node-0.9.0-macos-arm64.dmg");
+    assert.equal(osxRes.version, repoVersion);
+    assert.equal(path.basename(osxRes.results[0].plannedArtifact), `Minnex.Node-${repoVersion}-macos-arm64.dmg`);
     const osxPlist = fs.readFileSync(osxRes.results[0].infoPlistPath, "utf8");
-    assert.match(osxPlist, /<key>CFBundleShortVersionString<\/key>\s*<string>0\.9\.0<\/string>/);
-    assert.match(osxPlist, /<key>CFBundleVersion<\/key>\s*<string>0\.9\.0<\/string>/);
+    assert.match(osxPlist, new RegExp(`<key>CFBundleShortVersionString</key>\\s*<string>${escapedVersion}</string>`));
+    assert.match(osxPlist, new RegExp(`<key>CFBundleVersion</key>\\s*<string>${escapedVersion}</string>`));
     assert.equal(fs.existsSync(path.join(osxRes.results[0].dmgRoot, "README.txt")), false);
     assert.equal(fs.existsSync(path.join(osxRes.results[0].dmgRoot, "Install Minnex Node.command")), false);
 
-    const linuxPayload = path.join(tmp, "minnex-node-0.9.0-linux-x64");
+    const linuxPayload = path.join(tmp, `minnex-node-${repoVersion}-linux-x64`);
     makeFakePayload(linuxPayload, "linux-x64", repoVersion);
     const linuxRes = buildStandalonePackages({
       target: "linux-x64",
@@ -700,15 +701,15 @@ test("Directory.Build.props declares release version 0.9.0 and stages matching s
       format: "all",
       stageOnly: true,
     });
-    assert.equal(linuxRes.version, "0.9.0");
+    assert.equal(linuxRes.version, repoVersion);
     const tarPkg = linuxRes.results.find((r) => r.format === "tar");
-    assert.equal(path.basename(tarPkg.plannedArtifact), "minnex-node-0.9.0-linux-x64-standalone.tar.gz");
+    assert.equal(path.basename(tarPkg.plannedArtifact), `minnex-node-${repoVersion}-linux-x64-standalone.tar.gz`);
     const archPkg = linuxRes.results.find((r) => r.format === "arch");
     const pkgbuild = fs.readFileSync(archPkg.pkgbuildPath, "utf8");
-    assert.match(pkgbuild, /pkgver=0\.9\.0/);
-    assert.match(pkgbuild, /source_x86_64=\("minnex-node-0\.9\.0-linux-x64\.tar\.gz"\)/);
+    assert.match(pkgbuild, new RegExp(`pkgver=${escapedVersion}`));
+    assert.match(pkgbuild, new RegExp(`source_x86_64=\\("minnex-node-${escapedVersion}-linux-x64\\.tar\\.gz"\\)`));
     const debPkg = linuxRes.results.find((r) => r.format === "deb");
-    assert.match(fs.readFileSync(path.join(debPkg.stageDir, "DEBIAN", "control"), "utf8"), /Version: 0\.9\.0/);
+    assert.match(fs.readFileSync(path.join(debPkg.stageDir, "DEBIAN", "control"), "utf8"), new RegExp(`Version: ${escapedVersion}`));
     assert.match(
       fs.readFileSync(path.join(debPkg.stageDir, "usr", "lib", "systemd", "user", "minnex-node.service"), "utf8"),
       /ExecStart=\/usr\/lib\/minnex-node\/minnex-node/

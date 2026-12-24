@@ -19,10 +19,10 @@ public class UnixSocketTransportTests
         {
             var health = await client.GetFromJsonAsync<JsonElement>("/health");
             Assert.Equal("node", health.GetProperty("app").GetString());
-            Assert.Equal("0.9.0", health.GetProperty("version").GetString());
+            Assert.Equal(NodeHost.Version, health.GetProperty("version").GetString());
         }
         var record = JsonDocument.Parse(node.RecordText()).RootElement;
-        Assert.Equal("0.9.0", record.GetProperty("version").GetString());
+        Assert.Equal(NodeHost.Version, record.GetProperty("version").GetString());
         Assert.Equal(socketPath, record.GetProperty("running").GetProperty("socket").GetString());
 
         await node.App.StopAsync();
