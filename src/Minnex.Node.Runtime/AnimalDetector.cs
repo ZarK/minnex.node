@@ -57,6 +57,23 @@ public sealed class AnimalDetector : IDisposable
     /// <summary>A cat box and a dog box that overlap more than this are one animal; the weaker is dropped.</summary>
     public const float CrossSpeciesOverlap = 0.7f;
 
+    /// <summary>
+    /// Minimum share of a smaller box's area inside a larger box of the same species for the two to be nested
+    /// detections of one animal (such as a cat's head inside its full body). Strictly above the 2/3 containment
+    /// ceiling of equal-size boxes at the default 0.5 IoU threshold, so side-by-side animals are not merged.
+    /// </summary>
+    public const float NestedContainment = 0.7f;
+
+    /// <summary>Minimum share of a smaller box's area inside a larger box of the other species for the two to be one animal.</summary>
+    public const float CrossSpeciesNestedContainment = 0.8f;
+
+    /// <summary>
+    /// Maximum score drop allowed when a larger same-species enclosing body box replaces a smaller nested box (such as
+    /// a cat's head that scored slightly higher than its body). Prevents a weak giant false box from swallowing a crisp
+    /// animal while preferring full-body crops for animal embeddings and animal-head face filtering.
+    /// </summary>
+    public const float EnclosingScoreMargin = 0.15f;
+
     /// <summary>The most people kept of one picture, the strongest.</summary>
     public const int MaximumPersons = 20;
 
@@ -231,34 +248,90 @@ public sealed class AnimalDetector : IDisposable
     }
 
     /// <summary>
-    /// Greedy non-maximum suppression, strongest first (stable, so equal scores keep grid order): a candidate is kept
-    /// unless a kept one of its species overlaps it by more than <paramref name="nmsThreshold"/> (intersection over
-    /// union), or a kept one of the other species by more than <see cref="CrossSpeciesOverlap"/>.
+    /// Greedy non-maximum suppression, strongest first (stable, so equal scores keep grid order): a candidate is dropped
+    /// when a kept box of its species overlaps it by more than <paramref name="nmsThreshold"/> (IoU) or encloses at
+    /// least <see cref="NestedContainment"/> of its area, or when a kept box of the other species overlaps it by more
+    /// than <see cref="CrossSpeciesOverlap"/> (IoU) or shares at least <see cref="CrossSpeciesNestedContainment"/>
+    /// containment. When a larger same-species box encloses a smaller already-kept box (such as a cat's full body
+    /// enclosing its head) within <see cref="EnclosingScoreMargin"/> of its score and is not suppressed by any other
+    /// kept box, the enclosing body box replaces the nested box.
     /// </summary>
     public static List<AnimalDetection> SuppressNonMaxima(IReadOnlyList<AnimalDetection> candidates, float nmsThreshold)
     {
+        ArgumentNullException.ThrowIfNull(candidates);
         var ordered = candidates.Select((animal, index) => (animal, index))
                         .OrderByDescending(entry => entry.animal.Score)
                         .ThenBy(entry => entry.index)
                         .Select(entry => entry.animal);
         var kept = new List<AnimalDetection>();
+        List<int>? replaceIndices = null;
         foreach (var animal in ordered)
         {
             var keep = true;
-            foreach (var other in kept)
+            replaceIndices?.Clear();
+            var animalArea = BoxArea(animal.Box);
+            for (var index = 0; index < kept.Count; index++)
             {
-                var limit = other.Species == animal.Species ? nmsThreshold : CrossSpeciesOverlap;
+                var other = kept[index];
+                var sameSpecies = other.Species == animal.Species;
+                var limit = sameSpecies ? nmsThreshold : CrossSpeciesOverlap;
                 if (IntersectionOverUnion(animal.Box, other.Box) > limit)
                 {
                     keep = false;
                     break;
                 }
+
+                var otherArea = BoxArea(other.Box);
+                if (sameSpecies)
+                {
+                    if (animalArea <= otherArea)
+                    {
+                        if (Containment(animal.Box, other.Box) >= NestedContainment)
+                        {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    else if (Containment(other.Box, animal.Box) >= NestedContainment)
+                    {
+                        if (animal.Score >= other.Score - EnclosingScoreMargin)
+                        {
+                            replaceIndices ??= new List<int>();
+                            replaceIndices.Add(index);
+                        }
+                        else
+                        {
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    var smaller = animalArea <= otherArea ? animal.Box : other.Box;
+                    var larger = animalArea <= otherArea ? other.Box : animal.Box;
+                    if (Containment(smaller, larger) >= CrossSpeciesNestedContainment)
+                    {
+                        keep = false;
+                        break;
+                    }
+                }
             }
 
-            if (keep)
+            if (!keep)
             {
-                kept.Add(animal);
+                continue;
             }
+
+            if (replaceIndices is { Count: > 0 })
+            {
+                for (var i = replaceIndices.Count - 1; i >= 0; i--)
+                {
+                    kept.RemoveAt(replaceIndices[i]);
+                }
+            }
+
+            kept.Add(animal);
         }
 
         return kept;
@@ -317,6 +390,22 @@ public sealed class AnimalDetector : IDisposable
         return animals;
     }
 
+    /// <summary>The share of <paramref name="inner"/>'s area that lies inside <paramref name="outer"/> (0 to 1).</summary>
+    public static double Containment(AnimalBox inner, AnimalBox outer)
+    {
+        var area = BoxArea(inner);
+        if (area <= 0)
+        {
+            return 0;
+        }
+
+        var width = Math.Min((double)inner.X + inner.Width, (double)outer.X + outer.Width) - Math.Max(inner.X, outer.X);
+        var height = Math.Min((double)inner.Y + inner.Height, (double)outer.Y + outer.Height) - Math.Max(inner.Y, outer.Y);
+        return width <= 0 || height <= 0 ? 0 : (width * height) / area;
+    }
+
+    private static double BoxArea(AnimalBox box) => Math.Max(0d, box.Width) * Math.Max(0d, box.Height);
+
     private static double IntersectionOverUnion(AnimalBox a, AnimalBox b)
     {
         var width = Math.Min((double)a.X + a.Width, (double)b.X + b.Width) - Math.Max(a.X, b.X);
@@ -327,7 +416,7 @@ public sealed class AnimalDetector : IDisposable
         }
 
         var intersection = width * height;
-        var union = ((double)a.Width * a.Height) + ((double)b.Width * b.Height) - intersection;
+        var union = BoxArea(a) + BoxArea(b) - intersection;
         return union <= 0 ? 0 : intersection / union;
     }
 

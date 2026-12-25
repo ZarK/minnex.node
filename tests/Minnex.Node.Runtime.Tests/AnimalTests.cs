@@ -115,6 +115,40 @@ public sealed class AnimalTests
     }
 
     [Fact]
+    public void SuppressionCollapsesNestedHeadAndBodyBoxes()
+    {
+        // Purre-like geometry: tight cat head (200x240) 85% inside full cat body (510x430), IoU ≈ 0.18 < 0.50.
+        var head = new AnimalDetection(AnimalSpecies.Cat, 0.78f, new AnimalBox(240, 440, 200, 240));
+        var body = new AnimalDetection(AnimalSpecies.Cat, 0.85f, new AnimalBox(270, 440, 510, 430));
+        var bodyStronger = AnimalDetector.SuppressNonMaxima([head, body], 0.5f);
+        Require(bodyStronger.Count == 1 && bodyStronger[0].Box == body.Box, "A nested head box inside a stronger body box is dropped.");
+
+        // Head slightly higher score than full body (within EnclosingScoreMargin): enclosing body box still wins.
+        var strongHead = head with { Score = 0.67f };
+        var confidentBody = body with { Score = 0.64f };
+        var headStronger = AnimalDetector.SuppressNonMaxima([strongHead, confidentBody], 0.5f);
+        Require(headStronger.Count == 1 && headStronger[0].Box == confidentBody.Box, "A confident enclosing body box replaces a slightly higher-scoring nested head box.");
+
+        // Weak giant false box enclosing a crisp real cat must NOT swallow the real cat.
+        var crispCat = new AnimalDetection(AnimalSpecies.Cat, 0.92f, new AnimalBox(100, 100, 120, 120));
+        var weakGiant = new AnimalDetection(AnimalSpecies.Cat, 0.42f, new AnimalBox(0, 0, 600, 600));
+        var crispWins = AnimalDetector.SuppressNonMaxima([crispCat, weakGiant], 0.5f);
+        Require(crispWins.Count == 1 && crispWins[0].Box == crispCat.Box, "A weak enclosing box beyond EnclosingScoreMargin cannot swallow a crisp detection.");
+
+        // Cross-species nested box (cat 97% inside dog at IoU ≈ 0.66 < 0.70): stronger species stays.
+        var dogOuter = new AnimalDetection(AnimalSpecies.Dog, 0.61f, new AnimalBox(80, 100, 450, 530));
+        var catInner = new AnimalDetection(AnimalSpecies.Cat, 0.55f, new AnimalBox(85, 110, 435, 375));
+        var crossNested = AnimalDetector.SuppressNonMaxima([dogOuter, catInner], 0.5f);
+        Require(crossNested.Count == 1 && crossNested[0].Species == AnimalSpecies.Dog, "A cross-species box nested >= 80% inside a stronger detection is suppressed.");
+
+        // Two distinct cats overlapping modestly (50% of the smaller cat) stay two animals.
+        var mom = new AnimalDetection(AnimalSpecies.Cat, 0.88f, new AnimalBox(100, 100, 300, 300));
+        var kitten = new AnimalDetection(AnimalSpecies.Cat, 0.80f, new AnimalBox(20, 220, 160, 160));
+        var twoCats = AnimalDetector.SuppressNonMaxima([mom, kitten], 0.5f);
+        Require(twoCats.Count == 2, "Two distinct cats with 50% overlap on the smaller box stay two animals.");
+    }
+
+    [Fact]
     public void BoxesGoBackToPixelsOfThePicture()
     {
         // A 1280 x 720 picture is halved: a box of the letterbox is twice as large in the picture.
