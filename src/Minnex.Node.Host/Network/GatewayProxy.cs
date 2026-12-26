@@ -254,7 +254,11 @@ public sealed class GatewayProxy : IDisposable
             context.Response.StatusCode = (int)response.StatusCode;
             foreach (var header in response.Headers)
             {
-                if (!HopByHopHeaders.Contains(header.Key))
+                if (HopByHopHeaders.Contains(header.Key))
+                    continue;
+                if (string.Equals(header.Key, "Set-Cookie", StringComparison.OrdinalIgnoreCase))
+                    context.Response.Headers.Append("Set-Cookie", header.Value.ToArray());
+                else
                     context.Response.Headers[header.Key] = header.Value.ToArray();
             }
             foreach (var header in response.Content.Headers)

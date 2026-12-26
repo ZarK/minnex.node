@@ -438,18 +438,22 @@ public class NetworkGatewayTests
                 Assert.Contains("data: event-3 prefix=/photos", sse, StringComparison.Ordinal);
             }
 
-            // App-scoped cookie exchange (Path=/photos/) and cookie authentication.
+            // App-scoped cookie exchange (Path=/photos/) + suite SSO cookie (Path=/) and cookie authentication.
             using (var req = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/session"))
             {
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken);
                 req.Content = JsonContent.Create(new { app = "photos" });
                 var cookieResp = await gwClient.SendAsync(req);
                 Assert.Equal(HttpStatusCode.OK, cookieResp.StatusCode);
-                var setCookie = Assert.Single(cookieResp.Headers.GetValues("Set-Cookie"));
-                Assert.Contains("minnex_photos_gw=", setCookie, StringComparison.Ordinal);
+                var setCookies = cookieResp.Headers.GetValues("Set-Cookie").ToArray();
+                var setCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
                 Assert.Contains("path=/photos/", setCookie, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("secure", setCookie, StringComparison.OrdinalIgnoreCase);
+                var sharedCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+                Assert.Contains("path=/", sharedCookie, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
 
                 using var cookieReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/hello");
                 cookieReq.Headers.Add("Cookie", $"minnex_photos_gw={pairedToken}");
