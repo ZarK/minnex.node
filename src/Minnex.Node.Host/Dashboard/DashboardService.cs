@@ -39,7 +39,8 @@ public sealed class DashboardService(
     ISystemTrayAdapter trayAdapter,
     SystemTrayHostedService trayHost,
     Func<IReadOnlyList<NodeDevice>> devices,
-    TimeProvider? time = null) : IAsyncDisposable
+    TimeProvider? time = null,
+    Func<IReadOnlyList<string>>? registeredApps = null) : IAsyncDisposable
 {
     public const string CookieName = "minnex_node_token";
     public static readonly TimeSpan AuthCodeLifetime = TimeSpan.FromSeconds(60);
@@ -330,8 +331,9 @@ public sealed class DashboardService(
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         var functions = broker.Apps.Functions();
-        var (packItems, packLocation, prunePlan, packsError) = ReadPacksIsolated(functions);
-        var apps = DashboardViewModels.SummarizeApps(packItems, functions);
+        var localApps = registeredApps?.Invoke() ?? [];
+        var (packItems, packLocation, prunePlan, packsError) = ReadPacksIsolated(functions, localApps);
+        var apps = DashboardViewModels.SummarizeApps(packItems, functions, localApps);
         var installedApps = apps.Where(a => a.Installed).Select(a => a.Id).ToArray();
 
         return new
@@ -356,17 +358,19 @@ public sealed class DashboardService(
     }
 
     /// <summary>Reads the pack store without letting a broken store (bad manifest, I/O fault) fail the whole dashboard snapshot.</summary>
-    (IReadOnlyList<DashboardPackView> Items, object? Location, PrunePlan? PrunePlan, string? Error) ReadPacksIsolated(IReadOnlyList<RegisteredFunction> functions)
+    (IReadOnlyList<DashboardPackView> Items, object? Location, PrunePlan? PrunePlan, string? Error) ReadPacksIsolated(
+        IReadOnlyList<RegisteredFunction> functions,
+        IReadOnlyCollection<string> localApps)
     {
         IReadOnlyList<DashboardPackView> items = [];
         object? location = null;
         PrunePlan? prunePlan = null;
         string? error = null;
-        try { items = DashboardViewModels.EnrichPacks(packs.List(), functions); }
+        try { items = DashboardViewModels.EnrichPacks(packs.List(), functions, localApps); }
         catch (Exception e) when (IsPackStoreFault(e)) { error = e.Message; }
         try { location = packs.Location(); }
         catch (Exception e) when (IsPackStoreFault(e)) { error ??= e.Message; }
-        try { prunePlan = packs.PlanPrune(PackUsageContext.FromFunctions(functions)); }
+        try { prunePlan = packs.PlanPrune(PackUsageContext.FromFunctions(functions, localApps)); }
         catch (Exception e) when (IsPackStoreFault(e)) { error ??= e.Message; }
         return (items, location, prunePlan, error);
     }

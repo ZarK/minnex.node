@@ -108,7 +108,7 @@ public sealed class AppRecordWriter(string appsDir, string version, string execu
     }
 }
 
-/// <summary>Reads the app record of Node, for a second start that points at the first.</summary>
+/// <summary>Reads app records from the shared Apps folder.</summary>
 public static class AppRecordReader
 {
     /// <summary>The <c>running.pid</c> of the record, or null when the record is missing, stopped, or unreadable.</summary>
@@ -126,5 +126,48 @@ public static class AppRecordReader
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Lists locally installed user app ids discovered in <paramref name="appsDir"/> (<c>minnex.app/1</c>
+    /// records with <c>kind == "app"</c>, excluding services such as <c>node</c> and <c>user</c>).
+    /// Corrupt, partial, or unreadable records are skipped cleanly.
+    /// </summary>
+    public static IReadOnlyList<string> InstalledApps(string? appsDir)
+    {
+        if (string.IsNullOrWhiteSpace(appsDir) || !Directory.Exists(appsDir))
+            return [];
+
+        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(appsDir, "*.json"))
+            {
+                var appId = Path.GetFileNameWithoutExtension(file);
+                if (string.IsNullOrWhiteSpace(appId)
+                    || string.Equals(appId, NodePaths.AppId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(appId, "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var record = Tjalve.Minnex.Storage.Surfaces.AppRecord.Read(appId, appsDir);
+                    if (record is not null && string.Equals(record.Kind, "app", StringComparison.Ordinal))
+                        installed.Add(record.App);
+                }
+                catch (Exception e) when (e is Tjalve.Minnex.Storage.Surfaces.SurfaceException or IOException or UnauthorizedAccessException)
+                {
+                    // Ignore invalid, temporary, or locked app records.
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+
+        return installed.Order(StringComparer.Ordinal).ToArray();
     }
 }

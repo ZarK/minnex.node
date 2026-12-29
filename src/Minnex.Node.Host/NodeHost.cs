@@ -135,7 +135,8 @@ public static class NodeHost
             services.GetRequiredService<ISystemTrayAdapter>(),
             services.GetRequiredService<SystemTrayHostedService>(),
             devices,
-            time));
+            time,
+            registeredApps: () => AppRecordReader.InstalledApps(paths.Apps)));
         builder.Services.AddHostedService<NetworkGatewayHostedService>();
         builder.Services.AddSingleton<SystemTrayHostedService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<SystemTrayHostedService>());
@@ -230,7 +231,9 @@ public static class NodeHost
         });
         var broker = app.Services.GetRequiredService<NodeBroker>();
         var packStore = app.Services.GetRequiredService<PackStore>();
-        packStore.UsageProvider ??= () => PackUsageContext.FromFunctions(broker.Apps.Functions());
+        packStore.UsageProvider ??= () => PackUsageContext.FromFunctions(
+            broker.Apps.Functions(),
+            AppRecordReader.InstalledApps(paths.Apps));
         var pool = app.Services.GetRequiredService<ComputePoolManager>();
         var autostart = app.Services.GetRequiredService<AutostartManager>();
         var trayController = app.Services.GetRequiredService<TrayController>();
