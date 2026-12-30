@@ -362,19 +362,25 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          cat > /tmp/release-notes.md <<EOF
-          ## Minnex Node ${TAG} (Standalone)
-
-          Standalone, Electron-free **Minnex Node** local AI and compute service installers for macOS, Windows, and Linux (\`x64\` and \`arm64\`).
-
-          Install on a desktop GPU workstation, home server, or secondary computer to share local AI compute with **Minnex Photos** (and upcoming Minnex apps) over your home network or Tailscale. Original photos never leave your library computer — only encrypted thumbnail batches are sent.
-
-          ### Quick Start
-          - **macOS / Windows:** Install and launch **Minnex Node**, open its browser dashboard (\`minnex-node open\`), enable **Allow paired computers to run AI jobs here**, and generate a pairing code.
-          - **Linux / SSH:** Install the \`.deb\`, \`.rpm\`, or Arch package, start the user service (\`systemctl --user enable --now minnex-node\`), and run \`minnex-node pair --allow-compute\`.
-          - **Setup guide:** https://minnex.app/node/guides/compute-pool/
-          - **Verify downloads:** Check files against \`SHA256SUMS.txt\` (and GitHub build provenance attestation).
-          EOF
+          printf '%s\n' \
+            "## Minnex Node ${TAG} (Standalone)" \
+            '' \
+            'Standalone, Electron-free **Minnex Node** local AI and compute service installers for macOS, Windows, and Linux (`x64` and `arm64`).' \
+            '' \
+            'Install on a desktop GPU workstation, home server, or secondary computer to share local AI compute with **Minnex Photos** (and upcoming Minnex apps) over your home network or Tailscale. Original photos never leave your library computer — only encrypted thumbnail batches are sent.' \
+            '' \
+            '> [!NOTE]' \
+            '> **Windows SmartScreen warning:** macOS installers are signed and notarized with Apple Developer ID, while the Windows beta `.exe` installer does not have a paid Windows code-signing certificate yet, so Windows flags it as an *"Unknown publisher"*. On Windows, click **More info → Run anyway** to install (see [minnex.app/download/#minnex-node](https://minnex.app/download/#minnex-node) for step-by-step screenshots). You can verify any download before running it via `SHA256SUMS.txt` or GitHub build provenance:' \
+            '> ```bash' \
+            "> gh attestation verify Minnex.Node-${VERSION}-windows-x64.exe -R ZarK/minnex.node" \
+            '> ```' \
+            '' \
+            '### Quick Start' \
+            '- **macOS / Windows:** Install and launch **Minnex Node**, open its browser dashboard (`minnex-node open`), enable **Allow paired computers to run AI jobs here**, and generate a pairing code.' \
+            '- **Linux / SSH:** Install the `.deb`, `.rpm`, or Arch package, start the user service (`systemctl --user enable --now minnex-node`), and run `minnex-node pair --allow-compute`.' \
+            '- **Setup guide:** https://minnex.app/node/guides/compute-pool/' \
+            '- **Verify downloads:** Check files against `SHA256SUMS.txt` (and GitHub build provenance attestation).' \
+            > /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/artifacts/* --clobber
             gh release edit "$TAG" --title "Minnex Node ${TAG}" --notes-file /tmp/release-notes.md --draft=false --latest

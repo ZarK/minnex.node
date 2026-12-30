@@ -6,6 +6,13 @@ Minnex Node runs local AI inference (embeddings, tagging, OCR, face & pet recogn
 
 For end-user documentation and downloads, see [minnex.app/node](https://minnex.app/node/).
 
+## Download & Install
+
+Standalone installers for **macOS**, **Windows**, and **Linux** are available on [minnex.app/download/#minnex-node](https://minnex.app/download/#minnex-node) (recommended, with step-by-step setup guidance) and on [GitHub Releases](https://github.com/ZarK/minnex.node/releases/latest).
+
+> [!NOTE]
+> **Windows SmartScreen warning:** macOS installers are signed and notarized with Apple Developer ID, while the Windows beta `.exe` installer does not have a paid Windows code-signing certificate yet. Because of that, Windows Defender SmartScreen flags it as an *"Unknown publisher"* — click **More info → Run anyway** to install (see [minnex.app/download/#minnex-node](https://minnex.app/download/#minnex-node) for step-by-step screenshots). Every release is built in GitHub Actions with `SHA256SUMS.txt` and verifiable build provenance (`gh attestation verify <installer> -R ZarK/minnex.node`).
+
 ---
 
 ## Architecture & Transport
