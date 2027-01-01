@@ -428,7 +428,7 @@ public sealed class PairedDevicePersistenceTests
             Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
         }
 
-        // 5. POST /pair/session over HTTPS sets minnex_photos_gw with Secure and 400-day max-age.
+        // 5. POST /pair/session over HTTPS sets minnex_photos_gw and suite SSO minnex_gw with Secure and 400-day max-age.
         using (var sessionReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/session")
         {
             Content = JsonContent.Create(new { app = "photos" }),
@@ -438,12 +438,18 @@ public sealed class PairedDevicePersistenceTests
             sessionReq.Headers.Add("Origin", httpsBase);
             using var resp = await rawClient.SendAsync(sessionReq);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            var setCookie = Assert.Single(resp.Headers.GetValues("Set-Cookie"));
-            Assert.StartsWith("minnex_photos_gw=", setCookie, StringComparison.Ordinal);
+            var setCookies = resp.Headers.GetValues("Set-Cookie").ToArray();
+            var setCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
             Assert.Contains("; secure", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("path=/photos/", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("max-age=34560000", setCookie, StringComparison.OrdinalIgnoreCase);
+
+            var sharedCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+            Assert.Contains("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("path=/", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("max-age=34560000", sharedCookie, StringComparison.OrdinalIgnoreCase);
         }
     }
 

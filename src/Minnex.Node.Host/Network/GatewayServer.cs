@@ -756,13 +756,21 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         {
             if (ctx.Request.IsHttps)
                 ctx.Response.Headers["Accept-CH"] = "Sec-CH-UA-Model, Sec-CH-UA-Platform";
-            var name = SecurityElement.Escape(StateStore.ComputerName) ?? "Minnex";
             var apps = _proxy.DiscoverAvailableApps();
             var requestedApp = ctx.Request.Query["app"].ToString().Trim();
             var targetApp = ResolveBrowserPairTargetApp(requestedApp, apps);
+            var rawCode = ctx.Request.Query["code"].ToString();
+            if (string.IsNullOrWhiteSpace(rawCode)
+                && !string.Equals(targetApp, "node", StringComparison.Ordinal)
+                && ctx.Request.Cookies.TryGetValue(GatewayCookieName(ctx.Request.IsHttps), out var sharedCookie)
+                && StateStore.AuthenticateToken(sharedCookie) is not null)
+            {
+                return Results.Redirect(targetApp == "home" ? "/" : $"/{targetApp}/", permanent: false);
+            }
+            var name = SecurityElement.Escape(StateStore.ComputerName) ?? "Minnex";
             var appTitle = FormatAppTitle(targetApp);
             var escapedAppTitle = SecurityElement.Escape(appTitle) ?? "Minnex";
-            var prefillCode = FormatPrefillCode(ctx.Request.Query["code"].ToString());
+            var prefillCode = FormatPrefillCode(rawCode);
             var escapedCode = SecurityElement.Escape(prefillCode) ?? "";
             var suggestedDeviceName = DetectDeviceLabelFromHeaders(
                 ctx.Request.Headers.UserAgent.ToString(),
@@ -1043,16 +1051,9 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             foreach (var a in cookieApps)
             {
                 var cookiePath = a == "home" ? "/" : $"/{a}/";
-                ctx.Response.Cookies.Append(AppCookieName(a, isHttps), redeemed.Token, new CookieOptions
-                {
-                    HttpOnly = true,
-                    Secure = isHttps,
-                    SameSite = SameSiteMode.Lax,
-                    Path = cookiePath,
-                    IsEssential = true,
-                    MaxAge = PersistentSessionCookieMaxAge,
-                });
+                ctx.Response.Cookies.Append(AppCookieName(a, isHttps), redeemed.Token, CreateSessionCookieOptions(isHttps, cookiePath));
             }
+            ctx.Response.Cookies.Append(GatewayCookieName(isHttps), redeemed.Token, CreateSessionCookieOptions(isHttps, "/"));
 
             var redirectUrl = appId == "home" ? "/" : $"/{appId}/";
             return Results.Json(new
@@ -1198,15 +1199,11 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 return NodeErrors.Result(400, "invalid_input", $"Unknown app id '{appId}'.");
 
             var cookiePath = appId == "home" ? "/" : $"/{appId}/";
-            ctx.Response.Cookies.Append(AppCookieName(appId, isHttps: true), token!, new CookieOptions
+            ctx.Response.Cookies.Append(AppCookieName(appId, isHttps: true), token!, CreateSessionCookieOptions(isHttps: true, cookiePath));
+            if (!string.Equals(appId, "node", StringComparison.Ordinal))
             {
-                HttpOnly = true,
-                Secure = true,
-                SameSite = SameSiteMode.Lax,
-                Path = cookiePath,
-                IsEssential = true,
-                MaxAge = PersistentSessionCookieMaxAge,
-            });
+                ctx.Response.Cookies.Append(GatewayCookieName(isHttps: true), token!, CreateSessionCookieOptions(isHttps: true, "/"));
+            }
             return Results.Json(new { app = appId, cookiePath }, NodeJson.Options);
         });
 
@@ -1257,10 +1254,28 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 return;
             }
 
+            var isNodeApp = string.Equals(appId, "node", StringComparison.Ordinal);
             var bearer = ExtractBearerToken(ctx.Request);
-            var cookieToken = ctx.Request.Cookies.TryGetValue(AppCookieName(appId, ctx.Request.IsHttps), out var c) ? c : null;
-            var presented = bearer ?? cookieToken;
-            var device = StateStore.AuthenticateToken(presented);
+            var appCookie = ctx.Request.Cookies.TryGetValue(AppCookieName(appId, ctx.Request.IsHttps), out var c) ? c : null;
+            var sharedCookie = !isNodeApp && ctx.Request.Cookies.TryGetValue(GatewayCookieName(ctx.Request.IsHttps), out var g) ? g : null;
+            PairedDeviceView? device;
+            var authenticatedViaAppCookie = false;
+            if (bearer is not null)
+            {
+                device = StateStore.AuthenticateToken(bearer);
+            }
+            else
+            {
+                device = StateStore.AuthenticateToken(appCookie);
+                if (device is not null)
+                {
+                    authenticatedViaAppCookie = true;
+                }
+                else if (sharedCookie is not null)
+                {
+                    device = StateStore.AuthenticateToken(sharedCookie);
+                }
+            }
             if (device is null)
             {
                 if (IsBrowserHtmlNavigation(ctx.Request, appId, subPath))
@@ -1287,10 +1302,15 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 return;
             }
 
-            if (appId == "node")
+            if (isNodeApp)
             {
                 await HandleNodeGatewayRoute(ctx, subPath, device, usedBearer: bearer is not null);
                 return;
+            }
+
+            if (authenticatedViaAppCookie && appCookie is not null && !string.Equals(sharedCookie, appCookie, StringComparison.Ordinal))
+            {
+                ctx.Response.Cookies.Append(GatewayCookieName(ctx.Request.IsHttps), appCookie, CreateSessionCookieOptions(ctx.Request.IsHttps, "/"));
             }
 
             await _proxy.ForwardAsync(ctx, appId, subPath, ctx.RequestAborted, device.Id);
@@ -1694,6 +1714,19 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
     internal static string AppCookieName(string appId, bool isHttps) =>
         isHttps ? $"minnex_{appId}_gw" : $"minnex_{appId}_gw_http";
+
+    internal static string GatewayCookieName(bool isHttps) =>
+        isHttps ? "minnex_gw" : "minnex_gw_http";
+
+    static CookieOptions CreateSessionCookieOptions(bool isHttps, string path) => new()
+    {
+        HttpOnly = true,
+        Secure = isHttps,
+        SameSite = SameSiteMode.Lax,
+        Path = path,
+        IsEssential = true,
+        MaxAge = PersistentSessionCookieMaxAge,
+    };
 
     internal static string DetectDeviceLabelFromHeaders(string? userAgent, string? secChUaModel)
     {

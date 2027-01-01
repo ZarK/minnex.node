@@ -388,4 +388,226 @@ public sealed class PackPruneTests
         Assert.Contains("Clean up", DashboardAssets.IndexHtml, StringComparison.Ordinal);
         Assert.DoesNotContain("style=", DashboardAssets.IndexHtml, StringComparison.OrdinalIgnoreCase);
     }
+
+    static PackManifest MakeFilePackManifest(
+        string id,
+        string title,
+        string kind,
+        string publisher,
+        string payload,
+        string spdx = "CC-BY-4.0",
+        string? notice = null)
+    {
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var derived = notice is null ? null : new PackDerivedFrom($"https://packs.example/{id}", "1.0.0", spdx, notice);
+        return new PackManifest(
+            Format: PackManifest.FormatName,
+            Id: id,
+            Version: "1.0.0",
+            Title: title,
+            Kind: kind,
+            Engine: "files",
+            Capabilities: [],
+            Origin: derived is null ? "upstream" : "minnex",
+            DerivedFrom: derived,
+            Source: new PackSource(publisher, $"https://packs.example/{id}", "1.0.0"),
+            License: new PackLicense(spdx, $"https://packs.example/{id}/license", null, "allowed", [], null, "none"),
+            Hardware: null,
+            Files: [new PackFile("data.bin", bytes.LongLength, sha, $"https://packs.example/{id}/data.bin")]);
+    }
+
+    static void InstallFilePackOnDisk(string root, PackManifest manifest, string payload)
+    {
+        var folder = Path.Combine(root, manifest.Folder);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "data.bin"), payload);
+        File.WriteAllText(Path.Combine(folder, PackStore.ManifestFileName), manifest.Write() + "\n");
+
+        var indexPath = Path.Combine(root, PackStore.IndexFileName);
+        JsonObject index = File.Exists(indexPath)
+            ? JsonNode.Parse(File.ReadAllText(indexPath))!.AsObject()
+            : new JsonObject { ["format"] = PackStore.IndexFormat, ["packs"] = new JsonObject() };
+
+        index["packs"]!.AsObject()[manifest.Id] = new JsonObject
+        {
+            ["version"] = manifest.Version,
+            ["digest"] = manifest.Digest,
+            ["folder"] = manifest.Folder,
+            ["activatedAt"] = "2026-12-20T00:00:00Z",
+        };
+        File.WriteAllText(indexPath, index.ToJsonString(NodeJson.Indented) + "\n");
+    }
+
+    [Fact]
+    public void PlanPrune_protects_Study_packs_when_Study_is_installed_in_Apps_dir()
+    {
+        var (root, data, packsDir, env) = MakeTempEnv();
+        try
+        {
+            var appsDir = Path.Combine(root, "apps");
+            Directory.CreateDirectory(appsDir);
+            Tjalve.Minnex.Storage.Surfaces.AppRecord.Write(
+                new Tjalve.Minnex.Storage.Surfaces.AppRecord("photos", "Minnex Photos", "app", "0.9.0", "/Applications/Minnex Photos.app", null, null),
+                appsDir);
+            Tjalve.Minnex.Storage.Surfaces.AppRecord.Write(
+                new Tjalve.Minnex.Storage.Surfaces.AppRecord("study", "Minnex Study", "app", "0.8.0", "/Applications/Minnex Study.app", null, null),
+                appsDir);
+
+            var odyssey = MakeFilePackManifest("odyssey-editions", "The Odyssey", "corpus", "Perseus Digital Library", new string('x', 2048), "CC-BY-SA-4.0");
+            var lineage = MakeFilePackManifest("lineage", "Rulers and families", "data", "Wikidata", new string('y', 1024), "CC0-1.0", "Selected office holders, their dates and families, from Wikidata.");
+            var atlas = MakeFilePackManifest("world-history-atlas", "World history atlas", "map", "Cliopatria", new string('z', 4096), "CC-BY-4.0");
+            var whisper = MakeManifest("whisper-large-v3-turbo", "1.0.0", new string('w', 3072), "stt");
+
+            InstallFilePackOnDisk(packsDir, odyssey, new string('x', 2048));
+            InstallFilePackOnDisk(packsDir, lineage, new string('y', 1024));
+            InstallFilePackOnDisk(packsDir, atlas, new string('z', 4096));
+            InstallOnDisk(packsDir, whisper, new string('w', 3072), setActive: true);
+
+            var store = new PackStore(data, [whisper], new HttpClient(), env: env, markPacksFolder: _ => { });
+            var installedApps = AppRecordReader.InstalledApps(appsDir);
+            var usage = PackUsageContext.FromFunctions([], installedApps);
+
+            // Study is installed -> Study corpus/data/map packs AND Whisper (shared with Study) are all protected!
+            var plan = store.PlanPrune(usage);
+            Assert.Empty(plan.UnusedPacks);
+            Assert.Equal(0, plan.ReclaimableBytes);
+
+            // Removing study.json leaves only photos -> Study packs become eligible as unused packs.
+            File.Delete(Path.Combine(appsDir, "study.json"));
+            var usageWithoutStudy = PackUsageContext.FromFunctions([], AppRecordReader.InstalledApps(appsDir));
+            var planWithoutStudy = store.PlanPrune(usageWithoutStudy);
+            var unusedIds = planWithoutStudy.UnusedPacks.Select(e => e.Id).Order(StringComparer.Ordinal).ToArray();
+            Assert.Contains("odyssey-editions", unusedIds);
+            Assert.Contains("lineage", unusedIds);
+            Assert.Contains("world-history-atlas", unusedIds);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Cli_packs_list_supports_app_kind_category_state_search_sort_and_json_filters()
+    {
+        var (root, data, packsDir, _) = MakeTempEnv();
+        try
+        {
+            var appsDir = Path.Combine(root, "apps");
+            Directory.CreateDirectory(appsDir);
+            Tjalve.Minnex.Storage.Surfaces.AppRecord.Write(
+                new Tjalve.Minnex.Storage.Surfaces.AppRecord("study", "Minnex Study", "app", "0.8.0", "/Applications/Minnex Study.app", null, null),
+                appsDir);
+
+            var odyssey = MakeFilePackManifest("odyssey-editions", "Homer: The Odyssey", "corpus", "Perseus Digital Library", new string('a', 5000), "CC-BY-SA-4.0");
+            var edda = MakeFilePackManifest("edda-editions", "Poetic Edda", "corpus", "Heimskringla.no", new string('b', 1500), "LicenseRef-Public-Domain");
+            var lineage = MakeFilePackManifest("lineage", "Rulers and families", "data", "Wikidata", new string('c', 9000), "CC0-1.0", "Selected office holders, their dates and families, from Wikidata.");
+            var atlas = MakeFilePackManifest("world-history-atlas", "World history atlas", "map", "Cliopatria", new string('d', 18000), "CC-BY-4.0");
+
+            InstallFilePackOnDisk(packsDir, odyssey, new string('a', 5000));
+            InstallFilePackOnDisk(packsDir, edda, new string('b', 1500));
+            InstallFilePackOnDisk(packsDir, lineage, new string('c', 9000));
+            InstallFilePackOnDisk(packsDir, atlas, new string('d', 18000));
+
+            string? Env(string name) => name switch
+            {
+                "MINNEX_HOME" => Path.Combine(root, "home"),
+                "MINNEX_NODE_HOME" => data,
+                "MINNEX_APPS_DIR" => appsDir,
+                "MINNEX_PACKS_DIR" => packsDir,
+                "MINNEX_LOCAL_ROOT" => Path.Combine(root, "local"),
+                _ => null,
+            };
+
+            async Task<(int Code, string Stdout, string Stderr)> RunCli(params string[] args)
+            {
+                var stdout = new StringWriter();
+                var stderr = new StringWriter();
+                var code = await PacksCommand.Run([.. args, "--data", data], stdout, stderr, TextReader.Null, interactive: false, env: Env);
+                return (code, stdout.ToString(), stderr.ToString());
+            }
+
+            // 1. Default no-flag plain text output remains backward compatible.
+            var (plainCode, plainOut, _) = await RunCli("list");
+            Assert.Equal(0, plainCode);
+            Assert.Contains($"Pack store: {packsDir}", plainOut, StringComparison.Ordinal);
+            Assert.Contains("ID", plainOut, StringComparison.Ordinal);
+            Assert.Contains("odyssey-editions", plainOut, StringComparison.Ordinal);
+            Assert.Contains("auraface-glintr100", plainOut, StringComparison.Ordinal);
+
+            // 2. --app study + --state installed returns ONLY our 4 installed Study packs.
+            var (studyCode, studyJson, _) = await RunCli("list", "--app", "study", "--state", "installed", "--json");
+            Assert.Equal(0, studyCode);
+            var studyIds = JsonNode.Parse(studyJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray();
+            Assert.Equal(["edda-editions", "lineage", "odyssey-editions", "world-history-atlas"], studyIds);
+
+            // 3. --kind corpus and --category books-texts return only the 2 corpus books.
+            var (corpusCode, corpusJson, _) = await RunCli("list", "--kind", "corpus", "--json");
+            Assert.Equal(0, corpusCode);
+            Assert.Equal(["edda-editions", "odyssey-editions"], JsonNode.Parse(corpusJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            var (booksCode, booksJson, _) = await RunCli("list", "--category", "books-texts", "--json");
+            Assert.Equal(0, booksCode);
+            Assert.Equal(["edda-editions", "odyssey-editions"], JsonNode.Parse(booksJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 4. --category reference-data returns lineage.
+            var (refCode, refJson, _) = await RunCli("list", "--category", "reference-data", "--json");
+            Assert.Equal(0, refCode);
+            Assert.Equal(["lineage"], JsonNode.Parse(refJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 5. --search matches publisher ("Perseus") and SPDX license ("CC-BY-SA-4.0").
+            var (pubCode, pubJson, _) = await RunCli("list", "--search", "Perseus", "--json");
+            Assert.Equal(0, pubCode);
+            Assert.Equal(["odyssey-editions"], JsonNode.Parse(pubJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            var (spdxCode, spdxJson, _) = await RunCli("list", "--search", "CC-BY-SA-4.0", "--json");
+            Assert.Equal(0, spdxCode);
+            Assert.Equal(["odyssey-editions"], JsonNode.Parse(spdxJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 6. --sort size orders installed Study packs largest first (18000 -> 9000 -> 5000 -> 1500).
+            var (sizeCode, sizeJson, _) = await RunCli("list", "--app", "study", "--state", "installed", "--sort", "size", "--json");
+            Assert.Equal(0, sizeCode);
+            Assert.Equal(
+                ["world-history-atlas", "lineage", "odyssey-editions", "edda-editions"],
+                JsonNode.Parse(sizeJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 7. --sort name orders alphabetically by display title.
+            var (nameCode, nameJson, _) = await RunCli("list", "--app", "study", "--state", "installed", "--sort", "name", "--json");
+            Assert.Equal(0, nameCode);
+            Assert.Equal(
+                ["odyssey-editions", "edda-editions", "lineage", "world-history-atlas"],
+                JsonNode.Parse(nameJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 8. --sort category orders Maps & Places -> Books & Texts -> Reference & Data.
+            var (catCode, catJson, _) = await RunCli("list", "--app", "study", "--state", "installed", "--sort", "category", "--json");
+            Assert.Equal(0, catCode);
+            Assert.Equal(
+                ["world-history-atlas", "odyssey-editions", "edda-editions", "lineage"],
+                JsonNode.Parse(catJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray());
+
+            // 9. --app shared and --state available filter embedded catalog packs cleanly.
+            var (sharedCode, sharedJson, _) = await RunCli("list", "--app", "shared", "--json");
+            Assert.Equal(0, sharedCode);
+            var sharedIds = JsonNode.Parse(sharedJson)!["items"]!.AsArray().Select(x => x!["id"]!.GetValue<string>()).ToArray();
+            Assert.Contains("siglip2-base-patch16-224", sharedIds);
+            Assert.DoesNotContain("odyssey-editions", sharedIds);
+
+            var (availCode, availJson, _) = await RunCli("list", "--app", "photos", "--state", "available", "--json");
+            Assert.Equal(0, availCode);
+            Assert.NotEmpty(JsonNode.Parse(availJson)!["items"]!.AsArray());
+            Assert.All(JsonNode.Parse(availJson)!["items"]!.AsArray(), item => Assert.Equal("not-installed", item!["state"]!.GetValue<string>()));
+
+            // 10. Invalid filter flag values return usage error exit code 2.
+            Assert.Equal(2, (await RunCli("list", "--kind", "bogus")).Code);
+            Assert.Equal(2, (await RunCli("list", "--category", "bogus")).Code);
+            Assert.Equal(2, (await RunCli("list", "--state", "bogus")).Code);
+            Assert.Equal(2, (await RunCli("list", "--sort", "bogus")).Code);
+            Assert.Equal(2, (await RunCli("remove", "odyssey-editions", "--app", "study")).Code);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }
