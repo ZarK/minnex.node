@@ -12,9 +12,10 @@ internal sealed class NativeSqliteBusyException : Exception
 }
 
 /// <summary>
-/// Zero-dependency NativeAOT-compatible bindings to the host/OS <c>libsqlite3</c> / <c>e_sqlite3</c> /
-/// <c>winsqlite3</c> shared library for default Phase A WAL checkpointing and <c>PRAGMA quick_check</c>.
-/// Callers that already bundle <c>Microsoft.Data.Sqlite</c> may supply custom delegates instead.
+/// Zero-dependency NativeAOT-compatible bindings to a bundled <c>e_sqlite3</c> (for example via
+/// <c>Microsoft.Data.Sqlite</c> / <c>SQLitePCLRaw</c>) or POSIX system <c>libsqlite3</c> shared library
+/// for default Phase A WAL checkpointing and <c>PRAGMA quick_check</c>.
+/// Callers may also supply custom <c>CheckpointDatabase</c> / <c>VerifySqliteDatabase</c> delegates.
 /// </summary>
 internal static unsafe class NativeSqlite
 {
@@ -51,22 +52,80 @@ internal static unsafe class NativeSqlite
 
     static Api RequireApi() =>
         LoadedApi.Value ?? throw new PlatformNotSupportedException(
-            "No native SQLite library (e_sqlite3 / libsqlite3 / sqlite3 / winsqlite3) could be loaded. "
-            + "Provide CheckpointDatabase / VerifySqliteDatabase delegates in the migration options.");
+            "No native SQLite library (e_sqlite3 / libsqlite3) could be loaded. "
+            + "Bundle e_sqlite3 (Microsoft.Data.Sqlite / SQLitePCLRaw) or provide CheckpointDatabase / VerifySqliteDatabase delegates in the migration options.");
+
+    static IEnumerable<string> BundledSqlitePaths(string fileName)
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var arch = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => "arm64",
+            Architecture.X64 => "x64",
+            Architecture.X86 => "x86",
+            Architecture.Arm => "arm",
+            _ => "x64",
+        };
+
+        var rids = OperatingSystem.IsWindows()
+            ? new[] { $"win-{arch}" }
+            : OperatingSystem.IsMacOS()
+                ? new[] { $"osx-{arch}" }
+                : new[] { $"linux-{arch}", $"linux-musl-{arch}" };
+
+        foreach (var rid in rids)
+        {
+            yield return Path.Combine(baseDir, "runtimes", rid, "native", fileName);
+        }
+
+        yield return Path.Combine(baseDir, fileName);
+    }
 
     static Api? TryLoadApi()
     {
-        string[] candidates = OperatingSystem.IsMacOS()
-            ? ["e_sqlite3", "/usr/lib/libsqlite3.dylib", "libsqlite3.dylib", "sqlite3"]
-            : OperatingSystem.IsLinux()
-                ? ["e_sqlite3", "libsqlite3.so.0", "libsqlite3.so", "sqlite3"]
-                : OperatingSystem.IsWindows()
-                    ? ["e_sqlite3.dll", "sqlite3.dll", "winsqlite3.dll"]
-                    : ["e_sqlite3", "sqlite3"];
+        var candidates = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            // Never P/Invoke system winsqlite3.dll or arbitrary PATH sqlite3.dll on Windows;
+            // prefer bundled e_sqlite3.dll (or app-local sqlite3.dll).
+            candidates.AddRange(BundledSqlitePaths("e_sqlite3.dll"));
+            candidates.AddRange(BundledSqlitePaths("sqlite3.dll"));
+            candidates.Add("e_sqlite3");
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            candidates.AddRange(BundledSqlitePaths("libe_sqlite3.dylib"));
+            candidates.Add("e_sqlite3");
+            candidates.Add("/usr/lib/libsqlite3.dylib");
+            candidates.Add("libsqlite3.dylib");
+            candidates.Add("sqlite3");
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            candidates.AddRange(BundledSqlitePaths("libe_sqlite3.so"));
+            candidates.Add("e_sqlite3");
+            candidates.Add("libsqlite3.so.0");
+            candidates.Add("libsqlite3.so");
+            candidates.Add("sqlite3");
+        }
+        else
+        {
+            candidates.Add("e_sqlite3");
+            candidates.Add("sqlite3");
+        }
 
         foreach (var candidate in candidates)
         {
-            if (!NativeLibrary.TryLoad(candidate, out var lib)) continue;
+            IntPtr lib;
+            if (Path.IsPathRooted(candidate))
+            {
+                if (!File.Exists(candidate) || !NativeLibrary.TryLoad(candidate, out lib)) continue;
+            }
+            else if (!NativeLibrary.TryLoad(candidate, typeof(NativeSqlite).Assembly, null, out lib))
+            {
+                continue;
+            }
+
             if (TryBind(lib) is { } api) return api;
             NativeLibrary.Free(lib);
         }
@@ -88,6 +147,14 @@ internal static unsafe class NativeSqlite
             || !NativeLibrary.TryGetExport(lib, "sqlite3_errcode", out var errcode))
         {
             return null;
+        }
+
+        // Explicitly initialize SQLite once inside Lazy<Api?> so SQLITE_OMIT_AUTOINIT builds
+        // and concurrent multi-threaded callers never race on first open.
+        if (NativeLibrary.TryGetExport(lib, "sqlite3_initialize", out var initPtr))
+        {
+            var initFn = (delegate* unmanaged[Cdecl]<int>)initPtr;
+            if (initFn() != SqliteOk) return null;
         }
 
         return new Api
