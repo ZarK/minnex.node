@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using Tjalve.Minnex.Storage;
@@ -1036,5 +1037,403 @@ public sealed class MigrationSnapshotTests : IDisposable
         Assert.Equal(GuardedMigrationOutcome.RolledBack, res.Outcome);
         Assert.Equal(preSha, await MigrationSnapshot.ComputeFileSha256Async(dbPath));
         Assert.Equal(1, ReadDbState(dbPath).UserVersion);
+    }
+
+    static void WriteSparseCloneForNonCowHost(string src, string dst)
+    {
+        const int sampleBytes = 65_536;
+        using var srcHandle = File.OpenHandle(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var totalSize = RandomAccess.GetLength(srcHandle);
+        using var dstHandle = File.OpenHandle(dst, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        if (OperatingSystem.IsWindows())
+        {
+            _ = DurableFileIO.TrySetWindowsSparse(dstHandle, sparse: true);
+        }
+
+        if (totalSize == 0) return;
+
+        static void CopyRange(Microsoft.Win32.SafeHandles.SafeFileHandle from, Microsoft.Win32.SafeHandles.SafeFileHandle to, long offset, int len, bool skipIfAllZero)
+        {
+            if (len <= 0) return;
+            var buf = new byte[len];
+            var total = 0;
+            while (total < len)
+            {
+                var n = RandomAccess.Read(from, buf.AsSpan(total), offset + total);
+                if (n == 0) break;
+                total += n;
+            }
+
+            if (total == 0) return;
+            if (skipIfAllZero && !buf.AsSpan(0, total).ContainsAnyExcept((byte)0)) return;
+            RandomAccess.Write(to, buf.AsSpan(0, total), offset);
+        }
+
+        var headLen = (int)Math.Min(128 * 1024L, totalSize);
+        CopyRange(srcHandle, dstHandle, 0, headLen, skipIfAllZero: false);
+
+        var midOffset = Math.Max(0L, (totalSize - sampleBytes) / 2L);
+        if (midOffset >= headLen)
+        {
+            CopyRange(srcHandle, dstHandle, midOffset, (int)Math.Min(sampleBytes, totalSize - midOffset), skipIfAllZero: true);
+        }
+
+        var lastOffset = Math.Max(0L, totalSize - sampleBytes);
+        if (lastOffset >= headLen)
+        {
+            CopyRange(srcHandle, dstHandle, lastOffset, (int)Math.Min(sampleBytes, totalSize - lastOffset), skipIfAllZero: true);
+        }
+
+        RandomAccess.SetLength(dstHandle, totalSize);
+    }
+
+    static async Task CreateSparseLargeSqliteDbAsync(string dbPath, long totalSizeBytes, int userVersion)
+    {
+        CreateSampleWalDb(dbPath, userVersion, (1, "sunset.jpg"), (2, "mountain.jpg"));
+        _ = await MigrationSnapshot.CheckpointDatabaseAsync(dbPath);
+        using var handle = File.OpenHandle(dbPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        if (OperatingSystem.IsWindows())
+        {
+            _ = DurableFileIO.TrySetWindowsSparse(handle, sparse: true);
+        }
+
+        RandomAccess.SetLength(handle, totalSizeBytes);
+    }
+
+    static void FlipByteAt(string filePath, long offset, byte? explicitValue = null)
+    {
+        using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        Span<byte> b = stackalloc byte[1];
+        Assert.Equal(1, RandomAccess.Read(handle, b, offset));
+        b[0] = explicitValue ?? (byte)(b[0] ^ 0xFF);
+        RandomAccess.Write(handle, b, offset);
+    }
+
+    [Fact]
+    public async Task Restores_sparse_300MiB_sqlite_db_under_250ms_and_fails_closed_on_header_sample_and_schema_corruption()
+    {
+        const long sparseSizeBytes = 300L * 1024 * 1024; // > 256 MiB default threshold
+        var paths = MakePaths("large-300m");
+        var dbPath = Path.Combine(paths.Data, "photos.sqlite");
+        await CreateSparseLargeSqliteDbAsync(dbPath, sparseSizeBytes, userVersion: 13);
+
+        var contract = new StorageContract
+        {
+            App = "photos",
+            DataSchemaVersion = 14,
+            SqliteDatabases = [new StorageContractSqliteDatabase("photos.sqlite", 14)],
+            NoteFormatVersion = 0,
+            BackupGlobs = ["photos.sqlite"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        var nativeCow = MigrationSnapshot.ProbeCowReflink(MigrationSnapshot.BackupsDir(paths.Data));
+        MigrationFsOps? fsOps = nativeCow.Supported
+            ? null
+            : new MigrationFsOps
+            {
+                ProbeCow = _ => new CowProbeResult(true, CowReflinkStrategy.LinuxFiclone),
+                CloneFile = (src, dst, _) => WriteSparseCloneForNonCowHost(src, dst),
+            };
+
+        var snap = await MigrationSnapshot.CreateAsync(new CreateMigrationSnapshotOptions
+        {
+            App = "photos",
+            DataDir = paths.Data,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            FsOps = fsOps,
+        });
+
+        Assert.Equal(SnapshotMode.CowReflink, snap.Mode);
+        Assert.Single(snap.Manifest.Files);
+        Assert.Equal(sparseSizeBytes, snap.Manifest.Files[0].SizeBytes);
+        Assert.Null(snap.Manifest.Files[0].Sha256);
+        Assert.NotNull(snap.Manifest.Files[0].SqliteMeta);
+        Assert.Equal(13, snap.Manifest.Files[0].SqliteMeta!.UserVersion);
+
+        // (a) Restore completes in < 250 ms using fast read-only schema check instead of full quick_check.
+        var sw = Stopwatch.StartNew();
+        var restored = await MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+        {
+            DataDir = paths.Data,
+            SnapshotDir = snap.SnapshotDir,
+            FsOps = fsOps,
+        });
+        sw.Stop();
+
+        Assert.Equal(SnapshotMode.CowReflink, restored.Mode);
+        Assert.Equal(["photos.sqlite"], restored.RestoredFiles);
+        Assert.True(sw.ElapsedMilliseconds < 250, $"Expected 300 MiB sparse restore < 250 ms, took {sw.ElapsedMilliseconds} ms.");
+        Assert.Equal(13, ReadDbState(dbPath).UserVersion);
+
+        // Direct PRAGMA user_version mismatch check fails closed with MigrationVerificationException.
+        var mismatchEx = Assert.Throws<MigrationVerificationException>(() => NativeSqlite.VerifyFastSchema(dbPath, expectedUserVersion: 99));
+        Assert.Equal("migration_verification_failed", mismatchEx.Code);
+
+        var snapDb = Path.Combine(snap.SnapshotDir, "photos.sqlite");
+        var midSampleOffset = (sparseSizeBytes - 65_536L) / 2L + 128L;
+
+        // (b1) Corrupting the 100-byte SQLite header fails closed:
+        //      - in snapshot before restore -> MigrationSnapshotCorruptException (target untouched)
+        //      - post-copy before rename    -> MigrationVerificationException
+        FlipByteAt(snapDb, 0);
+        try
+        {
+            var corruptHeaderSnapEx = await Assert.ThrowsAsync<MigrationSnapshotCorruptException>(() =>
+                MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+                {
+                    DataDir = paths.Data,
+                    SnapshotDir = snap.SnapshotDir,
+                    FsOps = fsOps,
+                }));
+            Assert.Equal("migration_snapshot_corrupt", corruptHeaderSnapEx.Code);
+        }
+        finally
+        {
+            FlipByteAt(snapDb, 0);
+        }
+
+        var headerVerifyEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = paths.Data,
+                SnapshotDir = snap.SnapshotDir,
+                FsOps = fsOps,
+                OnFailpoint = (fp, _) =>
+                {
+                    if (fp == FailpointBarrier.DuringRollbackCopy)
+                    {
+                        FlipByteAt($"{dbPath}.restoring", 0);
+                    }
+
+                    return Task.CompletedTask;
+                },
+            }));
+        Assert.Equal("migration_verification_failed", headerVerifyEx.Code);
+
+        // (b2) Corrupting a sampled block (middle 64 KiB at ~150 MiB) fails closed:
+        //      - in snapshot before restore -> MigrationSnapshotCorruptException
+        //      - post-copy before rename    -> MigrationVerificationException
+        FlipByteAt(snapDb, midSampleOffset);
+        try
+        {
+            var corruptSampleSnapEx = await Assert.ThrowsAsync<MigrationSnapshotCorruptException>(() =>
+                MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+                {
+                    DataDir = paths.Data,
+                    SnapshotDir = snap.SnapshotDir,
+                    FsOps = fsOps,
+                }));
+            Assert.Equal("migration_snapshot_corrupt", corruptSampleSnapEx.Code);
+        }
+        finally
+        {
+            FlipByteAt(snapDb, midSampleOffset);
+        }
+
+        var sampleVerifyEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = paths.Data,
+                SnapshotDir = snap.SnapshotDir,
+                FsOps = fsOps,
+                OnFailpoint = (fp, _) =>
+                {
+                    if (fp == FailpointBarrier.DuringRollbackCopy)
+                    {
+                        FlipByteAt($"{dbPath}.restoring", midSampleOffset);
+                    }
+
+                    return Task.CompletedTask;
+                },
+            }));
+        Assert.Equal("migration_verification_failed", sampleVerifyEx.Code);
+
+        // (b3) Corrupting sqlite_schema root page (page 1, offset 100 = B-tree page flag byte) fails closed:
+        //      even when manifest sqliteMeta matches the corrupted page 1, SELECT count(*) FROM sqlite_schema
+        //      catches the corruption and throws MigrationVerificationException.
+        var schemaPaths = MakePaths("large-300m-corrupt-schema");
+        var schemaDbPath = Path.Combine(schemaPaths.Data, "photos.sqlite");
+        await CreateSparseLargeSqliteDbAsync(schemaDbPath, sparseSizeBytes, userVersion: 13);
+        var schemaSnap = await MigrationSnapshot.CreateAsync(new CreateMigrationSnapshotOptions
+        {
+            App = "photos",
+            DataDir = schemaPaths.Data,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            FsOps = fsOps,
+        });
+        var schemaSnapDb = Path.Combine(schemaSnap.SnapshotDir, "photos.sqlite");
+        FlipByteAt(schemaSnapDb, 100, explicitValue: 0xFF);
+        var updatedMeta = MigrationSnapshot.ReadSqliteMeta(schemaSnapDb, sparseSizeBytes);
+        Assert.NotNull(updatedMeta);
+        var updatedManifest = schemaSnap.Manifest with
+        {
+            Files = [schemaSnap.Manifest.Files[0] with { SqliteMeta = updatedMeta }],
+        };
+        SnapshotManifest.Write(MigrationSnapshot.ManifestPath(schemaSnap.SnapshotDir), updatedManifest);
+
+        var schemaVerifyEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = schemaPaths.Data,
+                SnapshotDir = schemaSnap.SnapshotDir,
+                FsOps = fsOps,
+            }));
+        Assert.Equal("migration_verification_failed", schemaVerifyEx.Code);
+    }
+
+    [Fact]
+    public async Task Runs_full_quick_check_at_or_below_threshold_or_without_sqliteMeta_and_skips_it_above_threshold()
+    {
+        var paths = MakePaths("threshold-quick-check");
+        var dbPath = Path.Combine(paths.Data, "catalog.sqlite");
+        Directory.CreateDirectory(paths.Data);
+
+        // Seed ~612 KiB (~153 pages of 4 KiB) with 1,500-byte rows so every leaf page has zero overflow
+        // and interior pages [20..50] lie strictly outside the first, middle, and last 64 KiB sampled windows.
+        using (var db = new NativeSqlite.Connection(dbPath))
+        {
+            db.Execute("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA user_version = 7;");
+            db.Execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);");
+            var payload = new string('x', 1500);
+            var sb = new StringBuilder("BEGIN IMMEDIATE;");
+            for (var i = 1; i <= 300; i++)
+            {
+                sb.Append($"INSERT INTO blobs (id, payload) VALUES ({i}, '{payload}');");
+            }
+
+            sb.Append("COMMIT;");
+            db.Execute(sb.ToString());
+        }
+
+        _ = await MigrationSnapshot.CheckpointDatabaseAsync(dbPath);
+        var dbSize = new FileInfo(dbPath).Length;
+        Assert.True(dbSize > 400_000, $"Expected > 400 KiB multi-page SQLite DB, got {dbSize} bytes.");
+
+        var contract = new StorageContract
+        {
+            App = "photos",
+            DataSchemaVersion = 8,
+            SqliteDatabases = [new StorageContractSqliteDatabase("catalog.sqlite", 8)],
+            NoteFormatVersion = 0,
+            BackupGlobs = ["catalog.sqlite"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        const long loweredThreshold = 256L * 1024;
+        var snap = await MigrationSnapshot.CreateAsync(new CreateMigrationSnapshotOptions
+        {
+            App = "photos",
+            DataDir = paths.Data,
+            Contract = contract,
+            FromVersion = "1.0.0",
+            ToVersion = "1.1.0",
+            CowFullHashThresholdBytes = loweredThreshold,
+        });
+
+        var snapDb = Path.Combine(snap.SnapshotDir, "catalog.sqlite");
+        var raw = await File.ReadAllBytesAsync(snapDb);
+        var midOffset = (dbSize - 65_536L) / 2L;
+        var targetPageOffset = -1L;
+        for (long off = 20L * 4096; off + 4096 <= midOffset; off += 4096)
+        {
+            if (raw[off] == 0x0D)
+            {
+                targetPageOffset = off;
+                break;
+            }
+        }
+
+        Assert.True(targetPageOffset > 65_536, "Expected an active B-tree leaf page outside all sampled 64 KiB windows.");
+
+        // Corrupt the unsampled user-table B-tree page header (0x0D -> 0xFF).
+        // Header & sampled 64 KiB blocks remain identical, while PRAGMA quick_check detects the page corruption.
+        raw[targetPageOffset] = 0xFF;
+        await File.WriteAllBytesAsync(snapDb, raw);
+
+        var postCorruptMeta = MigrationSnapshot.ReadSqliteMeta(snapDb, dbSize);
+        Assert.Equal(snap.Manifest.Files[0].SqliteMeta, postCorruptMeta);
+
+        var updatedEntry = snap.Manifest.Files[0].Sha256 is not null
+            ? snap.Manifest.Files[0] with { Sha256 = await MigrationSnapshot.ComputeFileSha256Async(snapDb) }
+            : snap.Manifest.Files[0];
+        var manifestWithMeta = snap.Manifest with { Files = [updatedEntry] };
+        SnapshotManifest.Write(MigrationSnapshot.ManifestPath(snap.SnapshotDir), manifestWithMeta);
+
+        // (c) Database <= cowFullHashThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
+        var quickCheckEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = paths.Data,
+                SnapshotDir = snap.SnapshotDir,
+                CowFullHashThresholdBytes = dbSize, // sizeBytes <= threshold
+            }));
+        Assert.Equal("migration_verification_failed", quickCheckEx.Code);
+        Assert.Contains("quick_check", quickCheckEx.Message, StringComparison.Ordinal);
+
+        // (a) Database > cowFullHashThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+        var fastSw = Stopwatch.StartNew();
+        var fastRestored = await MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+        {
+            DataDir = paths.Data,
+            SnapshotDir = snap.SnapshotDir,
+            CowFullHashThresholdBytes = loweredThreshold, // sizeBytes > threshold
+        });
+        fastSw.Stop();
+        Assert.Equal(["catalog.sqlite"], fastRestored.RestoredFiles);
+        Assert.True(fastSw.ElapsedMilliseconds < 250, $"Expected fast schema restore < 250 ms, took {fastSw.ElapsedMilliseconds} ms.");
+
+        // Custom caller VerifySqliteDatabase hook still overrides default verification even above threshold.
+        var customVerifyCalls = 0;
+        _ = await MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+        {
+            DataDir = paths.Data,
+            SnapshotDir = snap.SnapshotDir,
+            CowFullHashThresholdBytes = loweredThreshold,
+            VerifySqliteDatabase = (_, _) =>
+            {
+                customVerifyCalls++;
+                return Task.CompletedTask;
+            },
+        });
+        Assert.Equal(1, customVerifyCalls);
+
+        // (c) Even above cowFullHashThresholdBytes, omitting sqliteMeta falls back to full PRAGMA quick_check!
+        var manifestWithoutMeta = snap.Manifest with
+        {
+            Files = [updatedEntry with { SqliteMeta = null, IncludeSqliteMetaWhenNull = false }],
+        };
+        SnapshotManifest.Write(MigrationSnapshot.ManifestPath(snap.SnapshotDir), manifestWithoutMeta);
+
+        var noMetaEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = paths.Data,
+                SnapshotDir = snap.SnapshotDir,
+                CowFullHashThresholdBytes = loweredThreshold,
+            }));
+        Assert.Equal("migration_verification_failed", noMetaEx.Code);
+        Assert.Contains("quick_check", noMetaEx.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Windows_TrySetWindowsSparse_toggles_sparse_attribute_cleanly()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var file = Path.Combine(root, "sparse-toggle.bin");
+        using (var handle = File.OpenHandle(file, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        {
+            RandomAccess.Write(handle, new byte[4096], 0);
+            Assert.True(DurableFileIO.TrySetWindowsSparse(handle, sparse: true));
+            Assert.True((File.GetAttributes(file) & FileAttributes.SparseFile) != 0);
+
+            Assert.True(DurableFileIO.TrySetWindowsSparse(handle, sparse: false));
+            Assert.True((File.GetAttributes(file) & FileAttributes.SparseFile) == 0);
+        }
     }
 }

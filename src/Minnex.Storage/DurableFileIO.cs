@@ -840,10 +840,13 @@ public static partial class DurableFileIO
                 return true;
             }
 
-            if ((File.GetAttributes(src) & FileAttributes.SparseFile) != 0)
-            {
-                _ = DeviceIoControl(dstHandle, FsctlSetSparse, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
-            }
+            var srcIsSparse = (File.GetAttributes(src) & FileAttributes.SparseFile) != 0;
+
+            // Unconditionally mark destination sparse before extending EOF to alignedSize:
+            // on Windows ReFS, extending EOF on a non-sparse file eagerly reserves alignedSize
+            // unallocated clusters and fails with ERROR_DISK_FULL (112) whenever freeBytes < fileSize
+            // (for example cloning a 100+ GiB DB on a volume with < 100 GiB free).
+            var dstMarkedSparse = TrySetWindowsSparse(dstHandle, sparse: true);
 
             var alignment = GetWindowsClusterAlignment(srcHandle, src);
             var alignedSize = ((fileSize + alignment - 1) / alignment) * alignment;
@@ -895,6 +898,11 @@ public static partial class DurableFileIO
                 }
             }
 
+            if (!srcIsSparse && dstMarkedSparse)
+            {
+                _ = TrySetWindowsSparse(dstHandle, sparse: false);
+            }
+
             FlushHandle(dstHandle, fsOps);
             succeeded = true;
             winError = 0;
@@ -907,6 +915,27 @@ public static partial class DurableFileIO
                 TryDeleteFile(dst, fsOps);
             }
         }
+    }
+
+    internal static unsafe bool TrySetWindowsSparse(SafeFileHandle handle, bool sparse)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        var buffer = new FileSetSparseBuffer { SetSparse = sparse ? (byte)1 : (byte)0 };
+        return DeviceIoControl(
+            handle,
+            FsctlSetSparse,
+            (IntPtr)(&buffer),
+            (uint)sizeof(FileSetSparseBuffer),
+            IntPtr.Zero,
+            0,
+            out _,
+            IntPtr.Zero);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileSetSparseBuffer
+    {
+        public byte SetSparse;
     }
 
     [StructLayout(LayoutKind.Sequential)]
