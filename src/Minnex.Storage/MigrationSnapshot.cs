@@ -342,7 +342,7 @@ public sealed class RestoreMigrationSnapshotOptions
     /// <summary>Full path to the immutable snapshot directory inside <c>paths.data/.backups/</c>.</summary>
     public required string SnapshotDir { get; init; }
 
-    /// <summary>Optional custom SQLite verification delegate (defaults to built-in <c>PRAGMA quick_check</c>).</summary>
+    /// <summary>Optional custom SQLite verification delegate (defaults to built-in <c>PRAGMA quick_check</c>, or fast read-only schema check above <see cref="CowFullHashThresholdBytes"/> when <c>sqliteMeta</c> is verified).</summary>
     public SqliteVerifyDelegate? VerifySqliteDatabase { get; init; }
 
     /// <summary>Optional failpoint hook for mid-rollback crash testing.</summary>
@@ -350,6 +350,9 @@ public sealed class RestoreMigrationSnapshotOptions
 
     /// <summary>Forces streaming copy during restore even on CoW filesystems.</summary>
     public bool ForceStreamingFallback { get; init; }
+
+    /// <summary>Threshold above which restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 256 MiB).</summary>
+    public long CowFullHashThresholdBytes { get; init; } = MigrationSnapshot.DefaultCowFullHashThresholdBytes;
 
     /// <summary>Chunk size for streaming restore and verification (default 4 MiB).</summary>
     public int StreamingChunkBytes { get; init; } = MigrationSnapshot.DefaultStreamingChunkBytes;
@@ -519,6 +522,9 @@ public sealed class RecoverPendingMigrationOptions
 
     /// <summary>Forces streaming copy during rollback restore.</summary>
     public bool ForceStreamingFallback { get; init; }
+
+    /// <summary>Threshold above which restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 256 MiB).</summary>
+    public long CowFullHashThresholdBytes { get; init; } = MigrationSnapshot.DefaultCowFullHashThresholdBytes;
 
     /// <summary>Streaming chunk size in bytes (default 4 MiB).</summary>
     public int StreamingChunkBytes { get; init; } = MigrationSnapshot.DefaultStreamingChunkBytes;
@@ -838,6 +844,13 @@ public static partial class MigrationSnapshot
         return Task.CompletedTask;
     }
 
+    static Task DefaultVerifySqliteFastSchemaAsync(string dbPath, long expectedUserVersion, CancellationToken cancellationToken)
+    {
+        ThrowIfCancelled(cancellationToken);
+        NativeSqlite.VerifyFastSchema(dbPath, expectedUserVersion);
+        return Task.CompletedTask;
+    }
+
     static bool IsSqliteLockException(Exception ex)
     {
         if (ex is NativeSqliteBusyException) return true;
@@ -940,7 +953,8 @@ public static partial class MigrationSnapshot
         var manifest = await SnapshotManifest.ReadAsync(ManifestPath(options.SnapshotDir), cancellationToken).ConfigureAwait(false);
         var backupsDir = BackupsDir(options.DataDir);
         var chunkBytes = Math.Max(4096, options.StreamingChunkBytes);
-        var verifySqlite = options.VerifySqliteDatabase ?? DefaultVerifySqliteDatabaseAsync;
+        var cowFullHashThresholdBytes = options.CowFullHashThresholdBytes;
+        var customVerifySqlite = options.VerifySqliteDatabase;
 
         CowProbeResult cowProbe;
         if (options.ForceStreamingFallback)
@@ -975,7 +989,7 @@ public static partial class MigrationSnapshot
 
         var restoreMode = cowProbe.Supported ? SnapshotMode.CowReflink : SnapshotMode.StreamingCopy;
         var restoredFiles = new List<string>(manifest.Files.Count);
-        var sqliteToVerify = new List<string>();
+        var sqliteToVerify = new List<(string DbPath, SnapshotManifestFile Entry)>();
 
         // Reclaim stale SQLite sidecars (-wal/-shm/-journal) from the aborted migration BEFORE restoring any file.
         // On a 0-free-byte volume (for example after SQLITE_FULL), removing the failed WAL frees blocks immediately.
@@ -1059,9 +1073,9 @@ public static partial class MigrationSnapshot
                 if (entry.Kind == SnapshotFileKind.Sqlite)
                 {
                     RemoveSqliteSidecars(dstPath, options.FsOps);
-                    if (entry.SizeBytes >= SqliteHeaderBytes && entry.SqliteMeta is not null)
+                    if (entry.SizeBytes >= SqliteHeaderBytes)
                     {
-                        sqliteToVerify.Add(dstPath);
+                        sqliteToVerify.Add((dstPath, entry));
                     }
                 }
 
@@ -1081,12 +1095,41 @@ public static partial class MigrationSnapshot
 
         SweepRestoringFiles(options.DataDir, options.FsOps);
 
-        foreach (var dbPath in sqliteToVerify)
+        foreach (var (dbPath, entry) in sqliteToVerify)
         {
-            var meta = ReadSqliteMeta(dbPath, fsOps: options.FsOps);
-            if (meta is not null)
+            var info = new FileInfo(dbPath);
+            var actualSize = info.Exists ? info.Length : -1;
+            var meta = actualSize >= SqliteHeaderBytes ? ReadSqliteMeta(dbPath, actualSize, options.FsOps) : null;
+            if (meta is null)
             {
-                await verifySqlite(dbPath, cancellationToken).ConfigureAwait(false);
+                if (entry.SqliteMeta is not null)
+                {
+                    throw new MigrationVerificationException(
+                        $"Restored SQLite header missing or corrupted for {entry.RelativePath}",
+                        dbPath);
+                }
+
+                continue;
+            }
+
+            if (customVerifySqlite is not null)
+            {
+                await customVerifySqlite(dbPath, cancellationToken).ConfigureAwait(false);
+            }
+            else if (entry.SizeBytes > cowFullHashThresholdBytes && entry.SqliteMeta is not null)
+            {
+                if (actualSize != entry.SizeBytes || !SqliteMetaMatches(meta, entry.SqliteMeta))
+                {
+                    throw new MigrationVerificationException(
+                        $"Restored SQLite header/sampled-block mismatch for {entry.RelativePath}",
+                        dbPath);
+                }
+
+                await DefaultVerifySqliteFastSchemaAsync(dbPath, entry.SqliteMeta.UserVersion, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await DefaultVerifySqliteDatabaseAsync(dbPath, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -1130,6 +1173,7 @@ public static partial class MigrationSnapshot
                     VerifySqliteDatabase = options.VerifySqliteDatabase,
                     OnFailpoint = options.OnFailpoint,
                     ForceStreamingFallback = options.ForceStreamingFallback,
+                    CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
                     StreamingChunkBytes = options.StreamingChunkBytes,
                     AutoFallbackBootFailureThreshold = options.AutoFallbackBootFailureThreshold,
                     SkipAppLock = true,
@@ -1358,6 +1402,7 @@ public static partial class MigrationSnapshot
                     VerifySqliteDatabase = options.VerifySqliteDatabase,
                     OnFailpoint = options.OnFailpoint,
                     ForceStreamingFallback = options.ForceStreamingFallback,
+                    CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
                     StreamingChunkBytes = options.StreamingChunkBytes,
                     CowProbe = cowProbe,
                     FsOps = options.FsOps,
@@ -1513,6 +1558,7 @@ public static partial class MigrationSnapshot
                 VerifySqliteDatabase = options.VerifySqliteDatabase,
                 OnFailpoint = options.OnFailpoint,
                 ForceStreamingFallback = options.ForceStreamingFallback,
+                CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
                 StreamingChunkBytes = options.StreamingChunkBytes,
                 FsOps = options.FsOps,
             },
@@ -2079,17 +2125,19 @@ public static partial class MigrationSnapshot
         }
     }
 
+    static bool SqliteMetaMatches(SnapshotSqliteMeta actual, SnapshotSqliteMeta expected) =>
+        string.Equals(actual.HeaderSha256, expected.HeaderSha256, StringComparison.Ordinal)
+        && string.Equals(actual.SampledBlocksSha256, expected.SampledBlocksSha256, StringComparison.Ordinal)
+        && actual.UserVersion == expected.UserVersion
+        && actual.PageSize == expected.PageSize
+        && actual.PageCount == expected.PageCount
+        && actual.ChangeCounter == expected.ChangeCounter;
+
     static void VerifyRestoredSqliteMeta(string restoringPath, SnapshotManifestFile entry, long sizeBytes, MigrationFsOps? fsOps)
     {
         var actualMeta = ReadSqliteMeta(restoringPath, sizeBytes, fsOps);
         var expected = entry.SqliteMeta!;
-        if (actualMeta is null
-            || !string.Equals(actualMeta.HeaderSha256, expected.HeaderSha256, StringComparison.Ordinal)
-            || !string.Equals(actualMeta.SampledBlocksSha256, expected.SampledBlocksSha256, StringComparison.Ordinal)
-            || actualMeta.UserVersion != expected.UserVersion
-            || actualMeta.PageSize != expected.PageSize
-            || actualMeta.PageCount != expected.PageCount
-            || actualMeta.ChangeCounter != expected.ChangeCounter)
+        if (actualMeta is null || !SqliteMetaMatches(actualMeta, expected))
         {
             throw new MigrationSnapshotCorruptException(
                 $"Restored SQLite header/sampled-block mismatch for {entry.RelativePath}",

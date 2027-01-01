@@ -364,9 +364,10 @@ internal static unsafe class NativeSqlite
     public static void VerifyQuickCheck(string dbPath)
     {
         var api = RequireApi();
-        var db = OpenForReadCheck(api, dbPath);
+        IntPtr db = IntPtr.Zero;
         try
         {
+            db = OpenForReadCheck(api, dbPath);
             var rows = QuerySingleColumnStrings(api, db, "PRAGMA quick_check;");
             if (rows.Count != 1 || rows[0] != "ok")
             {
@@ -376,9 +377,71 @@ internal static unsafe class NativeSqlite
                     dbPath);
             }
         }
+        catch (InvalidOperationException ex)
+        {
+            throw new MigrationVerificationException(
+                $"SQLite PRAGMA quick_check failed for {Path.GetFileName(dbPath)}: {ex.Message}",
+                dbPath);
+        }
         finally
         {
-            _ = api.Close(db);
+            if (db != IntPtr.Zero) _ = api.Close(db);
+        }
+    }
+
+    /// <summary>
+    /// Opens the database read-only and performs a fast (&lt; 10 ms) schema and version check
+    /// (<c>SELECT count(*) FROM sqlite_schema;</c> and <c>PRAGMA user_version;</c> matching
+    /// <paramref name="expectedUserVersion"/>) for large restored SQLite databases whose header
+    /// and sampled blocks were already verified against <c>sqliteMeta</c>.
+    /// </summary>
+    public static void VerifyFastSchema(string dbPath, long expectedUserVersion)
+    {
+        var api = RequireApi();
+        IntPtr db = IntPtr.Zero;
+        try
+        {
+            db = OpenForReadCheck(api, dbPath);
+
+            var schemaRows = QuerySingleColumnStrings(api, db, "SELECT count(*) FROM sqlite_schema;");
+            if (schemaRows.Count != 1
+                || !long.TryParse(schemaRows[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var schemaCount)
+                || schemaCount < 0)
+            {
+                var detail = schemaRows.Count > 0 ? string.Join("; ", schemaRows) : "empty result";
+                throw new MigrationVerificationException(
+                    $"SQLite fast schema check failed for {Path.GetFileName(dbPath)}: unexpected sqlite_schema count ({detail})",
+                    dbPath);
+            }
+
+            var versionRows = QuerySingleColumnStrings(api, db, "PRAGMA user_version;");
+            if (versionRows.Count != 1
+                || !long.TryParse(versionRows[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var actualUserVersion))
+            {
+                var detail = versionRows.Count > 0 ? string.Join("; ", versionRows) : "empty result";
+                throw new MigrationVerificationException(
+                    $"SQLite fast schema check failed for {Path.GetFileName(dbPath)}: unexpected PRAGMA user_version ({detail})",
+                    dbPath);
+            }
+
+            var userVersionMatches = actualUserVersion == expectedUserVersion
+                || (actualUserVersion < 0 && unchecked((uint)actualUserVersion) == expectedUserVersion);
+            if (!userVersionMatches)
+            {
+                throw new MigrationVerificationException(
+                    $"SQLite fast schema check failed for {Path.GetFileName(dbPath)}: PRAGMA user_version returned {actualUserVersion}, expected {expectedUserVersion}",
+                    dbPath);
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new MigrationVerificationException(
+                $"SQLite fast schema check failed for {Path.GetFileName(dbPath)}: {ex.Message}",
+                dbPath);
+        }
+        finally
+        {
+            if (db != IntPtr.Zero) _ = api.Close(db);
         }
     }
 
