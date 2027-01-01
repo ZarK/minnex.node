@@ -549,6 +549,7 @@ public sealed record SnapshotManifest
         "mode",
         "totalBytes",
         "files",
+        "contract",
     };
 
     static readonly HashSet<string> AllowedFileKeys = new(StringComparer.Ordinal)
@@ -595,6 +596,9 @@ public sealed record SnapshotManifest
 
     /// <summary>All files recorded in this snapshot.</summary>
     public required IReadOnlyList<SnapshotManifestFile> Files { get; init; }
+
+    /// <summary>Optional validated storage contract captured when the snapshot was created, enabling whole-state inventory cleanup on rollback.</summary>
+    public StorageContract? Contract { get; init; }
 
     /// <summary>Returns <c>&lt;snapshotFullPath&gt;/snapshot-manifest.json</c>.</summary>
     public static string PathIn(string snapshotFullPath) => Path.Combine(snapshotFullPath, FileName);
@@ -774,6 +778,19 @@ public sealed record SnapshotManifest
             });
         }
 
+        StorageContract? contract = null;
+        if (obj.ContainsKey("contract") && obj["contract"] is not null)
+        {
+            try
+            {
+                contract = StorageContract.Parse(obj["contract"], $"{file}.contract");
+            }
+            catch (StorageContractException ex)
+            {
+                throw Invalid($"contract is invalid: {ex.Message}");
+            }
+        }
+
         return new SnapshotManifest
         {
             Format = FormatName,
@@ -784,6 +801,7 @@ public sealed record SnapshotManifest
             Mode = mode,
             TotalBytes = totalBytes,
             Files = files,
+            Contract = contract,
         };
     }
 
@@ -887,6 +905,11 @@ public sealed record SnapshotManifest
             ["totalBytes"] = TotalBytes,
             ["files"] = fileArr,
         };
+
+        if (Contract is not null)
+        {
+            obj["contract"] = Contract.ToJson();
+        }
 
         _ = Parse(obj, file);
         return obj;

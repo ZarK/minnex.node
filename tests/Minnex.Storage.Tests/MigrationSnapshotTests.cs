@@ -447,6 +447,7 @@ public sealed class MigrationSnapshotTests : IDisposable
         Assert.Equal(
             [
                 ("notes/sub/one.md", SnapshotFileKind.Plain),
+                ("notes/sub/one.md.restoring", SnapshotFileKind.Plain),
                 ("settings.json", SnapshotFileKind.Plain),
                 ("study.sqlite", SnapshotFileKind.Sqlite),
             ],
@@ -1201,11 +1202,13 @@ public sealed class MigrationSnapshotTests : IDisposable
                 DataDir = paths.Data,
                 SnapshotDir = snap.SnapshotDir,
                 FsOps = fsOps,
-                OnFailpoint = (fp, _) =>
+                OnFailpoint = (fp, ctx) =>
                 {
                     if (fp == FailpointBarrier.DuringRollbackCopy)
                     {
-                        FlipByteAt($"{dbPath}.restoring", 0);
+                        Assert.NotNull(ctx.TempPath);
+                        Assert.Contains(".tx-restore", ctx.TempPath!, StringComparison.Ordinal);
+                        FlipByteAt(ctx.TempPath!, 0);
                     }
 
                     return Task.CompletedTask;
@@ -1239,11 +1242,12 @@ public sealed class MigrationSnapshotTests : IDisposable
                 DataDir = paths.Data,
                 SnapshotDir = snap.SnapshotDir,
                 FsOps = fsOps,
-                OnFailpoint = (fp, _) =>
+                OnFailpoint = (fp, ctx) =>
                 {
                     if (fp == FailpointBarrier.DuringRollbackCopy)
                     {
-                        FlipByteAt($"{dbPath}.restoring", midSampleOffset);
+                        Assert.NotNull(ctx.TempPath);
+                        FlipByteAt(ctx.TempPath!, midSampleOffset);
                     }
 
                     return Task.CompletedTask;
@@ -1364,24 +1368,46 @@ public sealed class MigrationSnapshotTests : IDisposable
         var manifestWithMeta = snap.Manifest with { Files = [updatedEntry] };
         SnapshotManifest.Write(MigrationSnapshot.ManifestPath(snap.SnapshotDir), manifestWithMeta);
 
-        // (c) Database <= cowFullHashThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
+        Assert.Equal(4L * 1024 * 1024 * 1024, MigrationSnapshot.DefaultSqliteFullQuickCheckThresholdBytes);
+
+        // (c) Database <= SqliteFullQuickCheckThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
         var quickCheckEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
             MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
             {
                 DataDir = paths.Data,
                 SnapshotDir = snap.SnapshotDir,
-                CowFullHashThresholdBytes = dbSize, // sizeBytes <= threshold
+                SqliteFullQuickCheckThresholdBytes = dbSize, // sizeBytes <= threshold
             }));
         Assert.Equal("migration_verification_failed", quickCheckEx.Code);
         Assert.Contains("quick_check", quickCheckEx.Message, StringComparison.Ordinal);
 
-        // (a) Database > cowFullHashThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+        // (c2) Streaming-copy ALWAYS runs full PRAGMA quick_check even above SqliteFullQuickCheckThresholdBytes!
+        var streamingQuickCheckEx = await Assert.ThrowsAsync<MigrationVerificationException>(() =>
+            MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+            {
+                DataDir = paths.Data,
+                SnapshotDir = snap.SnapshotDir,
+                ForceStreamingFallback = true,
+                SqliteFullQuickCheckThresholdBytes = loweredThreshold,
+            }));
+        Assert.Equal("migration_verification_failed", streamingQuickCheckEx.Code);
+        Assert.Contains("quick_check", streamingQuickCheckEx.Message, StringComparison.Ordinal);
+
+        // (a) CoW database > SqliteFullQuickCheckThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+        var cowFsOps = MigrationSnapshot.ProbeCowReflink(MigrationSnapshot.BackupsDir(paths.Data)).Supported
+            ? null
+            : new MigrationFsOps
+            {
+                ProbeCow = _ => new CowProbeResult(true, CowReflinkStrategy.LinuxFiclone),
+                CloneFile = (src, dst, _) => File.Copy(src, dst, overwrite: true),
+            };
         var fastSw = Stopwatch.StartNew();
         var fastRestored = await MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
         {
             DataDir = paths.Data,
             SnapshotDir = snap.SnapshotDir,
-            CowFullHashThresholdBytes = loweredThreshold, // sizeBytes > threshold
+            SqliteFullQuickCheckThresholdBytes = loweredThreshold, // sizeBytes > threshold on CoW
+            FsOps = cowFsOps,
         });
         fastSw.Stop();
         Assert.Equal(["catalog.sqlite"], fastRestored.RestoredFiles);
@@ -1393,7 +1419,8 @@ public sealed class MigrationSnapshotTests : IDisposable
         {
             DataDir = paths.Data,
             SnapshotDir = snap.SnapshotDir,
-            CowFullHashThresholdBytes = loweredThreshold,
+            SqliteFullQuickCheckThresholdBytes = loweredThreshold,
+            FsOps = cowFsOps,
             VerifySqliteDatabase = (_, _) =>
             {
                 customVerifyCalls++;
@@ -1402,7 +1429,7 @@ public sealed class MigrationSnapshotTests : IDisposable
         });
         Assert.Equal(1, customVerifyCalls);
 
-        // (c) Even above cowFullHashThresholdBytes, omitting sqliteMeta falls back to full PRAGMA quick_check!
+        // (c) Even above SqliteFullQuickCheckThresholdBytes, omitting sqliteMeta falls back to full PRAGMA quick_check!
         var manifestWithoutMeta = snap.Manifest with
         {
             Files = [updatedEntry with { SqliteMeta = null, IncludeSqliteMetaWhenNull = false }],
@@ -1414,10 +1441,329 @@ public sealed class MigrationSnapshotTests : IDisposable
             {
                 DataDir = paths.Data,
                 SnapshotDir = snap.SnapshotDir,
-                CowFullHashThresholdBytes = loweredThreshold,
+                SqliteFullQuickCheckThresholdBytes = loweredThreshold,
+                FsOps = cowFsOps,
             }));
         Assert.Equal("migration_verification_failed", noMetaEx.Code);
         Assert.Contains("quick_check", noMetaEx.Message, StringComparison.Ordinal);
+    }
+
+    static async Task<Dictionary<string, string>> SnapshotManagedInventoryAsync(string dataDir, StorageContract contract)
+    {
+        var targets = StorageContract.ResolveBackupTargets(dataDir, contract);
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var t in targets)
+        {
+            map[t.RelativePath] = await MigrationSnapshot.ComputeFileSha256Async(t.AbsolutePath);
+        }
+
+        return map;
+    }
+
+    [Fact]
+    public async Task Preserves_user_files_with_restoring_tmp_partial_suffixes_and_reverts_new_and_renamed_files_on_rollback()
+    {
+        var paths = MakePaths("sec5-whole-state");
+        var dbPath = Path.Combine(paths.Data, "study.sqlite");
+        CreateSampleWalDb(dbPath, 1, (1, "Original Note"));
+        _ = await MigrationSnapshot.CheckpointDatabaseAsync(dbPath);
+
+        Directory.CreateDirectory(Path.Combine(paths.Data, "library"));
+        var restoringUserFile = Path.Combine(paths.Data, "library", "personal.restoring");
+        var tmpUserFile = Path.Combine(paths.Data, "library", "scratch.tmp");
+        var partialUserFile = Path.Combine(paths.Data, "library", "draft.partial");
+        var origNote = Path.Combine(paths.Data, "library", "note-a.md");
+        await File.WriteAllTextAsync(restoringUserFile, "precious user file ending in .restoring\n");
+        await File.WriteAllTextAsync(tmpUserFile, "precious user file ending in .tmp\n");
+        await File.WriteAllTextAsync(partialUserFile, "precious user file ending in .partial\n");
+        await File.WriteAllTextAsync(origNote, "# Note A original\n");
+
+        var contract = new StorageContract
+        {
+            App = "study",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [new StorageContractSqliteDatabase("study.sqlite", 2)],
+            NoteFormatVersion = 2,
+            BackupGlobs = ["study.sqlite", "library/**"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        var preInventory = await SnapshotManagedInventoryAsync(paths.Data, contract);
+        Assert.Contains("library/personal.restoring", preInventory.Keys);
+        Assert.Contains("library/scratch.tmp", preInventory.Keys);
+        Assert.Contains("library/draft.partial", preInventory.Keys);
+        Assert.Contains("library/note-a.md", preInventory.Keys);
+
+        var res = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "study",
+            Paths = paths,
+            Contract = contract,
+            FromVersion = "0.9.1",
+            ToVersion = "0.9.2",
+            ForceStreamingFallback = true,
+            MigrateAsync = async (ctx, ct) =>
+            {
+                // Modify DB, rename note-a.md -> note-a-v2.md, create a brand-new index & subdir,
+                // and leave personal.restoring untouched!
+                using (var db = new NativeSqlite.Connection(Path.Combine(ctx.DataDir, "study.sqlite")))
+                {
+                    db.Execute("UPDATE notes SET title = 'Mutated v2'; PRAGMA user_version = 2;");
+                }
+
+                File.Move(Path.Combine(ctx.DataDir, "library", "note-a.md"), Path.Combine(ctx.DataDir, "library", "note-a-v2.md"));
+                Directory.CreateDirectory(Path.Combine(ctx.DataDir, "library", "v2-index", "shards"));
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "library", "v2-index", "shards", "index.json"), "{\"v\":2}", ct);
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "library", "extra-new.md"), "new file", ct);
+                throw new InvalidOperationException("Simulated forced migration failure");
+            },
+        });
+
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, res.Outcome);
+        Assert.NotNull(res.Manifest.Contract);
+
+        // Full before/after file inventory and byte-for-byte hash equality!
+        var postInventory = await SnapshotManagedInventoryAsync(paths.Data, contract);
+        Assert.Equal(preInventory, postInventory);
+
+        // Newly created files, renamed file, and newly created empty subdirectories are completely removed.
+        Assert.False(File.Exists(Path.Combine(paths.Data, "library", "note-a-v2.md")));
+        Assert.False(File.Exists(Path.Combine(paths.Data, "library", "extra-new.md")));
+        Assert.False(Directory.Exists(Path.Combine(paths.Data, "library", "v2-index")));
+
+        // Pre-existing .restoring / .tmp / .partial user files survived untouched!
+        Assert.Equal("precious user file ending in .restoring\n", await File.ReadAllTextAsync(restoringUserFile));
+        Assert.Equal("precious user file ending in .tmp\n", await File.ReadAllTextAsync(tmpUserFile));
+        Assert.Equal("precious user file ending in .partial\n", await File.ReadAllTextAsync(partialUserFile));
+
+        // Transaction restore staging directory was cleaned up completely.
+        Assert.False(Directory.Exists(MigrationSnapshot.TxRestoreDir(paths.Data)));
+    }
+
+    [Fact]
+    public async Task Second_crash_mid_restore_converges_cleanly_with_whole_state_inventory_and_user_restoring_file_intact()
+    {
+        var paths = MakePaths("sec5-double-crash");
+        var dbPath = Path.Combine(paths.Data, "study.sqlite");
+        CreateSampleWalDb(dbPath, 1, (1, "Intact Row"));
+        _ = await MigrationSnapshot.CheckpointDatabaseAsync(dbPath);
+
+        Directory.CreateDirectory(Path.Combine(paths.Data, "library"));
+        var userRestoring = Path.Combine(paths.Data, "library", "personal.restoring");
+        var userDoc = Path.Combine(paths.Data, "library", "doc.md");
+        await File.WriteAllTextAsync(userRestoring, "keep me across double crash\n");
+        await File.WriteAllTextAsync(userDoc, "original doc\n");
+
+        var contract = new StorageContract
+        {
+            App = "study",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [new StorageContractSqliteDatabase("study.sqlite", 2)],
+            NoteFormatVersion = 2,
+            BackupGlobs = ["study.sqlite", "library/**"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        var preInventory = await SnapshotManagedInventoryAsync(paths.Data, contract);
+
+        // Crash 1: fail mid-migration, then crash 2 mid-rollback (DuringRollbackCopy)!
+        var crashEx = await Assert.ThrowsAsync<MigrationFailpointException>(() =>
+            MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+            {
+                App = "study",
+                Paths = paths,
+                Contract = contract,
+                FromVersion = "0.9.1",
+                ToVersion = "0.9.2",
+                ForceStreamingFallback = true,
+                OnFailpoint = (fp, ctx) =>
+                {
+                    if (fp == FailpointBarrier.DuringRollbackCopy && ctx.FileIndex == 1)
+                    {
+                        throw new MigrationFailpointException(fp);
+                    }
+
+                    return Task.CompletedTask;
+                },
+                MigrateAsync = async (ctx, ct) =>
+                {
+                    File.Move(Path.Combine(ctx.DataDir, "library", "doc.md"), Path.Combine(ctx.DataDir, "library", "doc-renamed.md"));
+                    Directory.CreateDirectory(Path.Combine(ctx.DataDir, "library", "new-dir"));
+                    await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "library", "new-dir", "index.bin"), "junk", ct);
+                    throw new InvalidOperationException("first failure");
+                },
+            }));
+
+        Assert.Equal(FailpointBarrier.DuringRollbackCopy, crashEx.Failpoint);
+        // .tx-restore holds the interrupted transaction temp file (never a sibling inside library/).
+        Assert.True(Directory.Exists(MigrationSnapshot.TxRestoreDir(paths.Data)));
+
+        // Boot recovery (without explicitly passing Contract — reads embedded Contract from snapshot-manifest.json!).
+        var recovered = await MigrationSnapshot.RecoverPendingMigrationOnBootAsync(new RecoverPendingMigrationOptions
+        {
+            App = "study",
+            Paths = paths,
+            ForceStreamingFallback = true,
+        });
+
+        Assert.Equal(MigrationRecoveryOutcome.AutoFallbackPrev, recovered.Outcome);
+        Assert.False(Directory.Exists(MigrationSnapshot.TxRestoreDir(paths.Data)));
+        Assert.False(File.Exists(Path.Combine(paths.Data, "library", "doc-renamed.md")));
+        Assert.False(Directory.Exists(Path.Combine(paths.Data, "library", "new-dir")));
+
+        var postInventory = await SnapshotManagedInventoryAsync(paths.Data, contract);
+        Assert.Equal(preInventory, postInventory);
+        Assert.Equal("keep me across double crash\n", await File.ReadAllTextAsync(userRestoring));
+    }
+
+    [Fact]
+    public async Task Streaming_copy_preflight_budgets_2x_plus_headroom_and_tight_quota_restore_evicts_corrupt_target_after_backup_verify()
+    {
+        // 1. Realistic 100 GiB single-database preflight math check:
+        //    Old rule: 120 GiB + 100 MiB passed preflight and starved restore.
+        //    New rule: 100 GiB + 100 GiB + max(20 GiB, 100 MiB) = 220 GiB required.
+        const long OneHundredGiB = 100L * 1024 * 1024 * 1024;
+        const long OneHundredMiB = 100L * 1024 * 1024;
+        var requiredFor100GiB = MigrationSnapshot.ComputeStreamingCopyRequiredFreeBytes(
+            totalBackupBytes: OneHundredGiB,
+            maxSingleFileBytes: OneHundredGiB,
+            multiplier: MigrationSnapshot.DefaultDiskSpaceMultiplier,
+            hasExplicitMultiplier: false,
+            floorBytes: OneHundredMiB);
+        Assert.Equal(220L * 1024 * 1024 * 1024, requiredFor100GiB);
+
+        // Explicit caller multiplier override is still honored.
+        var explicitZero = MigrationSnapshot.ComputeStreamingCopyRequiredFreeBytes(
+            totalBackupBytes: OneHundredGiB,
+            maxSingleFileBytes: OneHundredGiB,
+            multiplier: 0,
+            hasExplicitMultiplier: true,
+            floorBytes: 0);
+        Assert.Equal(0L, explicitZero);
+
+        // 2. End-to-end tight-quota streaming-copy restore where free space after snapshot is < largestDbSize!
+        var paths = MakePaths("sec5-tight-quota");
+        var dbPath = Path.Combine(paths.Data, "big.sqlite");
+        CreateSampleWalDb(dbPath, 1, (1, "Original"));
+        using (var db = new NativeSqlite.Connection(dbPath))
+        {
+            db.Execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB);");
+            for (var i = 1; i <= 16; i++)
+            {
+                db.Execute($"INSERT INTO blobs VALUES ({i}, zeroblob(65536));");
+            }
+        }
+        _ = await MigrationSnapshot.CheckpointDatabaseAsync(dbPath);
+        var dbSize = new FileInfo(dbPath).Length;
+        var preSha = await MigrationSnapshot.ComputeFileSha256Async(dbPath);
+        Assert.True(dbSize >= 1024 * 1024);
+
+        var contract = new StorageContract
+        {
+            App = "photos",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [new StorageContractSqliteDatabase("big.sqlite", 2)],
+            NoteFormatVersion = 0,
+            BackupGlobs = ["big.sqlite"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        // Preflight rejects 1.2x + floor (e.g. 1.2 * dbSize + 100 MiB) when default formula requires 2x + floor.
+        var insufficientFree = (long)Math.Ceiling(dbSize * 1.2) + OneHundredMiB;
+        var preflightEx = await Assert.ThrowsAsync<MigrationInsufficientDiskSpaceException>(() =>
+            MigrationSnapshot.CreateAsync(new CreateMigrationSnapshotOptions
+            {
+                App = "photos",
+                DataDir = paths.Data,
+                Contract = contract,
+                FromVersion = "0.9.7",
+                ToVersion = "0.9.8",
+                ForceStreamingFallback = true,
+                FsOps = new MigrationFsOps { GetAvailableFreeBytes = _ => insufficientFree },
+            }));
+        Assert.Equal(dbSize + dbSize + Math.Max((long)Math.Ceiling(dbSize * 0.2), OneHundredMiB), preflightEx.RequiredBytes);
+
+        // Create the streaming snapshot cleanly.
+        var snap = await MigrationSnapshot.CreateAsync(new CreateMigrationSnapshotOptions
+        {
+            App = "photos",
+            DataDir = paths.Data,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            ForceStreamingFallback = true,
+        });
+
+        // Corrupt the live DB to simulate a failed migration on a tight volume where remaining free space
+        // is ONLY 25% of dbSize (strictly < dbSize!), so a 3x sibling copy without evicting dstPath MUST fail with ENOSPC!
+        await File.WriteAllBytesAsync(dbPath, new byte[dbSize]);
+        var simulatedFreeBytes = dbSize / 4; // strictly < dbSize!
+        var deletedDstBeforeStream = false;
+
+        var quotaFsOps = new MigrationFsOps
+        {
+            GetAvailableFreeBytes = _ => simulatedFreeBytes,
+            DeleteFile = path =>
+            {
+                if (File.Exists(path))
+                {
+                    var len = new FileInfo(path).Length;
+                    File.Delete(path);
+                    simulatedFreeBytes += len;
+                    if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(dbPath), StringComparison.Ordinal))
+                    {
+                        deletedDstBeforeStream = true;
+                    }
+                }
+            },
+            BeforeStreamWrite = (_, _, count) =>
+            {
+                if (simulatedFreeBytes < count)
+                {
+                    throw new IOException("ENOSPC: simulated tight quota exceeded", unchecked((int)0x8007001Cu));
+                }
+
+                simulatedFreeBytes -= count;
+            },
+        };
+
+        // First verify: if the immutable backup itself is tampered, RestoreAsync MUST fail BEFORE deleting dstPath!
+        var snapDb = Path.Combine(snap.SnapshotDir, "big.sqlite");
+        FlipByteAt(snapDb, dbSize - 1);
+        try
+        {
+            var corruptEx = await Assert.ThrowsAsync<MigrationSnapshotCorruptException>(() =>
+                MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+                {
+                    DataDir = paths.Data,
+                    SnapshotDir = snap.SnapshotDir,
+                    ForceStreamingFallback = true,
+                    FsOps = quotaFsOps,
+                }));
+            Assert.Equal("migration_snapshot_corrupt", corruptEx.Code);
+            Assert.False(deletedDstBeforeStream);
+            Assert.True(File.Exists(dbPath));
+        }
+        finally
+        {
+            FlipByteAt(snapDb, dbSize - 1);
+        }
+
+        // With intact immutable backup, bounded-peak 2x restore verifies srcPath, evicts corrupt dstPath,
+        // reclaims its blocks, streams into .backups/.tx-restore/, moves atomically into place, and verifies quick_check!
+        var restored = await MigrationSnapshot.RestoreAsync(new RestoreMigrationSnapshotOptions
+        {
+            DataDir = paths.Data,
+            SnapshotDir = snap.SnapshotDir,
+            ForceStreamingFallback = true,
+            FsOps = quotaFsOps,
+        });
+
+        Assert.True(deletedDstBeforeStream);
+        Assert.Equal(["big.sqlite"], restored.RestoredFiles);
+        Assert.Equal(preSha, await MigrationSnapshot.ComputeFileSha256Async(dbPath));
+        Assert.Equal("ok", ReadDbState(dbPath).Integrity);
+        Assert.False(Directory.Exists(MigrationSnapshot.TxRestoreDir(paths.Data)));
     }
 
     [Fact]

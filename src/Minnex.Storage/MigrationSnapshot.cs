@@ -35,7 +35,7 @@ public enum FailpointBarrier
     /// <summary>After persisting journal <c>phase = "verifying"</c>, before running SQLite &amp; app verification.</summary>
     BeforeVerify,
 
-    /// <summary>During rollback, after populating and verifying <c>&lt;target&gt;.restoring</c>, before atomic replace.</summary>
+    /// <summary>During rollback, after populating and verifying the transaction restore temp file inside <c>.backups/.tx-restore/</c>, before atomic replace.</summary>
     DuringRollbackCopy,
 
     /// <summary>At the end of rollback restore, before persisting <c>phase = "rolled_back"</c>.</summary>
@@ -87,7 +87,8 @@ public static class FailpointBarrierNames
 /// <param name="File">Relative POSIX path of the file being processed, if any.</param>
 /// <param name="FileIndex">Zero-based file index, if any.</param>
 /// <param name="TotalFiles">Total file count, if any.</param>
-public sealed record FailpointContext(MigrationPhase? Phase = null, string? File = null, int? FileIndex = null, int? TotalFiles = null);
+/// <param name="TempPath">Absolute path to the transaction-owned temporary file staged inside <c>.backups/.tx-restore/</c>, if applicable.</param>
+public sealed record FailpointContext(MigrationPhase? Phase = null, string? File = null, int? FileIndex = null, int? TotalFiles = null, string? TempPath = null);
 
 /// <summary>Callback invoked at each <see cref="FailpointBarrier"/> during migration and recovery.</summary>
 public delegate Task FailpointHook(FailpointBarrier barrier, FailpointContext context);
@@ -113,7 +114,7 @@ public sealed class MigrationLockBusyException : Exception
     public int Attempts { get; }
 }
 
-/// <summary>Thrown when a non-CoW volume fails the pre-flight free-space check (<c>&gt;= ceil(total * 1.20) + 100 MiB</c>).</summary>
+/// <summary>Thrown when a non-CoW volume fails the pre-flight free-space check for snapshot and bounded-peak restore budgeting.</summary>
 public sealed class MigrationInsufficientDiskSpaceException : Exception
 {
     /// <summary>Creates the exception.</summary>
@@ -307,8 +308,20 @@ public sealed class CreateMigrationSnapshotOptions
     /// <summary>Minimum interval between progress notifications in milliseconds (default 200 ms).</summary>
     public int ProgressIntervalMs { get; init; } = MigrationSnapshot.DefaultProgressIntervalMs;
 
-    /// <summary>Pre-flight free-space multiplier for Phase C (default 1.20).</summary>
-    public double DiskSpaceSafetyMultiplier { get; init; } = MigrationSnapshot.DefaultDiskSpaceMultiplier;
+    double _diskSpaceSafetyMultiplier = MigrationSnapshot.DefaultDiskSpaceMultiplier;
+
+    internal bool HasExplicitDiskSpaceSafetyMultiplier { get; private set; }
+
+    /// <summary>Optional explicit pre-flight free-space multiplier override for Phase C (when unset, default budgeting accounts for snapshot + largest simultaneous restore file + max(20% headroom, floor)).</summary>
+    public double DiskSpaceSafetyMultiplier
+    {
+        get => _diskSpaceSafetyMultiplier;
+        init
+        {
+            _diskSpaceSafetyMultiplier = value;
+            HasExplicitDiskSpaceSafetyMultiplier = true;
+        }
+    }
 
     /// <summary>Pre-flight free-space safety floor in bytes for Phase C (default 100 MiB).</summary>
     public long DiskSpaceSafetyFloorBytes { get; init; } = MigrationSnapshot.DefaultDiskSpaceSafetyFloorBytes;
@@ -342,7 +355,10 @@ public sealed class RestoreMigrationSnapshotOptions
     /// <summary>Full path to the immutable snapshot directory inside <c>paths.data/.backups/</c>.</summary>
     public required string SnapshotDir { get; init; }
 
-    /// <summary>Optional custom SQLite verification delegate (defaults to built-in <c>PRAGMA quick_check</c>, or fast read-only schema check above <see cref="CowFullHashThresholdBytes"/> when <c>sqliteMeta</c> is verified).</summary>
+    /// <summary>Optional storage contract used to remove newly created or renamed managed files not present in <c>snapshot-manifest.json</c> (falls back to <see cref="SnapshotManifest.Contract"/>).</summary>
+    public StorageContract? Contract { get; init; }
+
+    /// <summary>Optional custom SQLite verification delegate (defaults to built-in <c>PRAGMA quick_check</c> up to <see cref="SqliteFullQuickCheckThresholdBytes"/> and on streaming-copy, or fast read-only schema check above threshold on CoW clones when <c>sqliteMeta</c> is verified).</summary>
     public SqliteVerifyDelegate? VerifySqliteDatabase { get; init; }
 
     /// <summary>Optional failpoint hook for mid-rollback crash testing.</summary>
@@ -351,8 +367,11 @@ public sealed class RestoreMigrationSnapshotOptions
     /// <summary>Forces streaming copy during restore even on CoW filesystems.</summary>
     public bool ForceStreamingFallback { get; init; }
 
-    /// <summary>Threshold above which restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 256 MiB).</summary>
+    /// <summary>Threshold above which CoW-cloned SQLite files skip full SHA-256 during snapshot creation (default 256 MiB).</summary>
     public long CowFullHashThresholdBytes { get; init; } = MigrationSnapshot.DefaultCowFullHashThresholdBytes;
+
+    /// <summary>Threshold above which CoW-restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 4 GiB; streaming-copy always runs full <c>PRAGMA quick_check</c>).</summary>
+    public long SqliteFullQuickCheckThresholdBytes { get; init; } = MigrationSnapshot.DefaultSqliteFullQuickCheckThresholdBytes;
 
     /// <summary>Chunk size for streaming restore and verification (default 4 MiB).</summary>
     public int StreamingChunkBytes { get; init; } = MigrationSnapshot.DefaultStreamingChunkBytes;
@@ -440,14 +459,29 @@ public sealed class RunGuardedMigrationOptions
     /// <summary>CoW full-hash threshold in bytes (default 256 MiB).</summary>
     public long CowFullHashThresholdBytes { get; init; } = MigrationSnapshot.DefaultCowFullHashThresholdBytes;
 
+    /// <summary>Threshold above which CoW-restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 4 GiB).</summary>
+    public long SqliteFullQuickCheckThresholdBytes { get; init; } = MigrationSnapshot.DefaultSqliteFullQuickCheckThresholdBytes;
+
     /// <summary>Streaming chunk size in bytes (default 4 MiB).</summary>
     public int StreamingChunkBytes { get; init; } = MigrationSnapshot.DefaultStreamingChunkBytes;
 
     /// <summary>Minimum interval between progress notifications in milliseconds (default 200 ms).</summary>
     public int ProgressIntervalMs { get; init; } = MigrationSnapshot.DefaultProgressIntervalMs;
 
-    /// <summary>Phase C disk-space multiplier (default 1.20).</summary>
-    public double DiskSpaceSafetyMultiplier { get; init; } = MigrationSnapshot.DefaultDiskSpaceMultiplier;
+    double _diskSpaceSafetyMultiplier = MigrationSnapshot.DefaultDiskSpaceMultiplier;
+
+    internal bool HasExplicitDiskSpaceSafetyMultiplier { get; private set; }
+
+    /// <summary>Optional explicit Phase C disk-space multiplier override (when unset, default budgeting accounts for snapshot + largest simultaneous restore file + max(20% headroom, floor)).</summary>
+    public double DiskSpaceSafetyMultiplier
+    {
+        get => _diskSpaceSafetyMultiplier;
+        init
+        {
+            _diskSpaceSafetyMultiplier = value;
+            HasExplicitDiskSpaceSafetyMultiplier = true;
+        }
+    }
 
     /// <summary>Phase C disk-space safety floor in bytes (default 100 MiB).</summary>
     public long DiskSpaceSafetyFloorBytes { get; init; } = MigrationSnapshot.DefaultDiskSpaceSafetyFloorBytes;
@@ -514,6 +548,9 @@ public sealed class RecoverPendingMigrationOptions
     /// <summary>App data, state, and logs directories.</summary>
     public required MigrationPaths Paths { get; init; }
 
+    /// <summary>Optional storage contract used for whole-state inventory cleanup during boot rollback (falls back to <see cref="SnapshotManifest.Contract"/>).</summary>
+    public StorageContract? Contract { get; init; }
+
     /// <summary>Optional custom SQLite verification delegate.</summary>
     public SqliteVerifyDelegate? VerifySqliteDatabase { get; init; }
 
@@ -523,8 +560,11 @@ public sealed class RecoverPendingMigrationOptions
     /// <summary>Forces streaming copy during rollback restore.</summary>
     public bool ForceStreamingFallback { get; init; }
 
-    /// <summary>Threshold above which restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 256 MiB).</summary>
+    /// <summary>CoW full-hash threshold in bytes (default 256 MiB).</summary>
     public long CowFullHashThresholdBytes { get; init; } = MigrationSnapshot.DefaultCowFullHashThresholdBytes;
+
+    /// <summary>Threshold above which CoW-restored SQLite databases with verified <c>sqliteMeta</c> use fast read-only schema verification instead of full <c>PRAGMA quick_check</c> (default 4 GiB).</summary>
+    public long SqliteFullQuickCheckThresholdBytes { get; init; } = MigrationSnapshot.DefaultSqliteFullQuickCheckThresholdBytes;
 
     /// <summary>Streaming chunk size in bytes (default 4 MiB).</summary>
     public int StreamingChunkBytes { get; init; } = MigrationSnapshot.DefaultStreamingChunkBytes;
@@ -628,8 +668,17 @@ public static partial class MigrationSnapshot
     /// <summary>Directory name inside <c>paths.data</c> holding immutable pre-migration snapshots (<c>.backups</c>).</summary>
     public const string BackupsDirName = ".backups";
 
+    /// <summary>Transaction-owned directory name inside <c>paths.data/.backups/</c> used to stage temporary restore files (<c>.tx-restore</c>).</summary>
+    public const string TxRestoreDirName = ".tx-restore";
+
     /// <summary>Default threshold above which CoW-cloned SQLite files use <c>sqliteMeta</c> instead of full SHA-256 (256 MiB).</summary>
     public const long DefaultCowFullHashThresholdBytes = 256L * 1024 * 1024;
+
+    /// <summary>Default threshold up to which restored SQLite databases run full <c>PRAGMA quick_check</c> (4 GiB); only CoW-cloned databases strictly larger than this use fast header+sampled+schema verification.</summary>
+    public const long DefaultSqliteFullQuickCheckThresholdBytes = 4L * 1024 * 1024 * 1024;
+
+    /// <summary>Free-space headroom below which streaming-copy restore verifies the immutable backup and evicts the corrupt target before streaming, bounding peak disk usage to 2x (64 MiB).</summary>
+    public const long StreamingRestoreHeadroomBytes = 64L * 1024 * 1024;
 
     /// <summary>Default streaming copy &amp; hash chunk size (4 MiB).</summary>
     public const int DefaultStreamingChunkBytes = 4 * 1024 * 1024;
@@ -666,6 +715,9 @@ public static partial class MigrationSnapshot
 
     /// <summary>Returns <c>paths.data/.backups</c>.</summary>
     public static string BackupsDir(string dataDir) => Path.Combine(dataDir, BackupsDirName);
+
+    /// <summary>Returns <c>paths.data/.backups/.tx-restore</c>.</summary>
+    public static string TxRestoreDir(string dataDir) => Path.Combine(BackupsDir(dataDir), TxRestoreDirName);
 
     /// <summary>Returns <c>paths.state/migration-journal.json</c>.</summary>
     public static string JournalPath(string stateDir) => MigrationJournal.PathIn(stateDir);
@@ -901,6 +953,7 @@ public static partial class MigrationSnapshot
 
         var targets = StorageContract.ResolveBackupTargets(options.DataDir, contract);
         var totalBytes = targets.Sum(t => t.SizeBytes);
+        var maxSingleFileBytes = targets.Count == 0 ? 0L : targets.Max(t => t.SizeBytes);
         var backupsDir = BackupsDir(options.DataDir);
         DurableFileIO.EnsureDirectory(backupsDir, options.FsOps);
 
@@ -912,7 +965,9 @@ public static partial class MigrationSnapshot
             CheckPreFlightDiskSpace(
                 options.DataDir,
                 totalBytes,
+                maxSingleFileBytes,
                 options.DiskSpaceSafetyMultiplier,
+                options.HasExplicitDiskSpaceSafetyMultiplier,
                 options.DiskSpaceSafetyFloorBytes,
                 options.FsOps);
         }
@@ -921,6 +976,7 @@ public static partial class MigrationSnapshot
         var built = await ExecuteSnapshotPhasesBCDAsync(
             options.App,
             options.DataDir,
+            contract,
             targets,
             options.FromVersion,
             options.ToVersion,
@@ -940,10 +996,12 @@ public static partial class MigrationSnapshot
     }
 
     /// <summary>
-    /// Idempotently restores every file from an immutable snapshot directory back into <c>dataDir</c>.
-    /// Never moves or mutates files inside <c>snapshotDir</c>: clones/copies into <c>&lt;target&gt;.restoring</c>,
-    /// verifies digest/SQLite metadata, flushes to disk, atomically renames over <c>&lt;target&gt;</c>, removes
-    /// stale <c>-wal</c>/<c>-shm</c>/<c>-journal</c> files, and syncs parent directories.
+    /// Idempotently restores whole-state managed files from an immutable snapshot directory back into <c>dataDir</c>.
+    /// When a <see cref="StorageContract"/> is supplied (or embedded in <c>snapshot-manifest.json</c>), deletes any
+    /// newly created or renamed managed files not present in the snapshot before restoring. Never moves or mutates
+    /// files inside <c>snapshotDir</c>: stages temporaries exclusively inside <c>.backups/.tx-restore/</c>, verifies
+    /// digest/SQLite metadata, flushes to disk, atomically renames over <c>&lt;target&gt;</c>, removes stale
+    /// <c>-wal</c>/<c>-shm</c>/<c>-journal</c> files, and syncs parent directories.
     /// </summary>
     public static async Task<RestoreMigrationSnapshotResult> RestoreAsync(
         RestoreMigrationSnapshotOptions options,
@@ -951,9 +1009,11 @@ public static partial class MigrationSnapshot
     {
         ArgumentNullException.ThrowIfNull(options);
         var manifest = await SnapshotManifest.ReadAsync(ManifestPath(options.SnapshotDir), cancellationToken).ConfigureAwait(false);
+        var effectiveContract = (options.Contract ?? manifest.Contract)?.Validate();
         var backupsDir = BackupsDir(options.DataDir);
+        var txRestoreDir = TxRestoreDir(options.DataDir);
         var chunkBytes = Math.Max(4096, options.StreamingChunkBytes);
-        var cowFullHashThresholdBytes = options.CowFullHashThresholdBytes;
+        var sqliteFullQuickCheckThresholdBytes = options.SqliteFullQuickCheckThresholdBytes;
         var customVerifySqlite = options.VerifySqliteDatabase;
 
         CowProbeResult cowProbe;
@@ -1002,7 +1062,25 @@ public static partial class MigrationSnapshot
             }
         }
 
-        TrySweepRestoringFiles(options.DataDir, options.FsOps);
+        if (effectiveContract is not null)
+        {
+            foreach (var db in effectiveContract.SqliteDatabases)
+            {
+                TryRemoveSqliteSidecars(CombineRelativePosix(options.DataDir, db.Path), options.FsOps);
+            }
+        }
+
+        // Sweep ONLY transaction-owned staging under .backups/.tx-restore (never touch user files by suffix!).
+        TrySweepTxRestoreDirectory(backupsDir, options.FsOps);
+
+        // Whole-state rollback: remove any managed files created or renamed after the snapshot was taken,
+        // and prune newly created empty subdirectories that were not part of the snapshot.
+        if (effectiveContract is not null)
+        {
+            RemoveExtraManagedFilesBeforeRestore(options.DataDir, effectiveContract, manifest, options.FsOps);
+        }
+
+        DurableFileIO.EnsureDirectory(txRestoreDir, options.FsOps);
 
         for (var i = 0; i < manifest.Files.Count; i++)
         {
@@ -1010,24 +1088,54 @@ public static partial class MigrationSnapshot
             var srcPath = CombineRelativePosix(options.SnapshotDir, entry.RelativePath);
             var dstPath = CombineRelativePosix(options.DataDir, entry.RelativePath);
             var dstParent = Path.GetDirectoryName(dstPath)!;
-            var restoringPath = $"{dstPath}.restoring";
+            var tempRestorePath = Path.Combine(
+                txRestoreDir,
+                $"restore-{i:D6}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp");
 
             DurableFileIO.EnsureDirectory(dstParent, options.FsOps);
-            DurableFileIO.TryDeleteFile(restoringPath, options.FsOps);
+            DurableFileIO.TryDeleteFile(tempRestorePath, options.FsOps);
 
             var renamed = false;
             try
             {
                 if (restoreMode == SnapshotMode.CowReflink)
                 {
-                    DurableFileIO.CloneFileCow(srcPath, restoringPath, entry.Mode, cowProbe.Strategy, options.FsOps);
-                    await VerifyRestoredFileAsync(restoringPath, entry, chunkBytes, options.FsOps, cancellationToken).ConfigureAwait(false);
+                    DurableFileIO.CloneFileCow(srcPath, tempRestorePath, entry.Mode, cowProbe.Strategy, options.FsOps);
+                    await VerifyRestoredFileAsync(tempRestorePath, entry, chunkBytes, options.FsOps, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
+                    // Bounded-peak 2x restore on tight non-CoW volumes:
+                    // When free space is smaller than entry.SizeBytes + 64 MiB and dstPath already exists,
+                    // FIRST verify the immutable backup srcPath matches manifest size/SHA-256/sqliteMeta,
+                    // then evict corrupt dstPath to reclaim its blocks before streaming into .backups/.tx-restore/.
+                    if (File.Exists(dstPath))
+                    {
+                        long? availableBytes = null;
+                        try
+                        {
+                            availableBytes = DurableFileIO.GetAvailableFreeBytes(options.DataDir, options.FsOps);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+                        {
+                        }
+
+                        if (availableBytes is { } free && free < entry.SizeBytes + StreamingRestoreHeadroomBytes)
+                        {
+                            await VerifyRestoredFileAsync(srcPath, entry, chunkBytes, options.FsOps, cancellationToken).ConfigureAwait(false);
+                            if (entry.Kind == SnapshotFileKind.Sqlite)
+                            {
+                                TryRemoveSqliteSidecars(dstPath, options.FsOps);
+                            }
+
+                            DurableFileIO.DeleteFileIfExists(dstPath, options.FsOps);
+                            TrySyncDirectory(dstParent, options.FsOps);
+                        }
+                    }
+
                     var (sha256, bytesCopied) = StreamCopyWithSha256(
                         srcPath,
-                        restoringPath,
+                        tempRestorePath,
                         entry.Mode,
                         entry.RelativePath,
                         chunkBytes,
@@ -1051,23 +1159,23 @@ public static partial class MigrationSnapshot
 
                     if (entry.SqliteMeta is not null)
                     {
-                        VerifyRestoredSqliteMeta(restoringPath, entry, bytesCopied, options.FsOps);
+                        VerifyRestoredSqliteMeta(tempRestorePath, entry, bytesCopied, options.FsOps);
                     }
 
-                    DurableFileIO.SetUnixModeSafe(restoringPath, entry.Mode, options.FsOps);
+                    DurableFileIO.SetUnixModeSafe(tempRestorePath, entry.Mode, options.FsOps);
                 }
 
                 await InvokeFailpointAsync(
                     options.OnFailpoint,
                     FailpointBarrier.DuringRollbackCopy,
-                    new FailpointContext(MigrationPhase.RollingBack, entry.RelativePath, i, manifest.Files.Count)).ConfigureAwait(false);
+                    new FailpointContext(MigrationPhase.RollingBack, entry.RelativePath, i, manifest.Files.Count, tempRestorePath)).ConfigureAwait(false);
 
                 if (entry.Kind == SnapshotFileKind.Sqlite)
                 {
                     RemoveSqliteSidecars(dstPath, options.FsOps);
                 }
 
-                DurableFileIO.MoveFileWithRetry(restoringPath, dstPath, overwrite: true, options.FsOps);
+                DurableFileIO.MoveFileWithRetry(tempRestorePath, dstPath, overwrite: true, options.FsOps);
                 renamed = true;
 
                 if (entry.Kind == SnapshotFileKind.Sqlite)
@@ -1086,14 +1194,14 @@ public static partial class MigrationSnapshot
             {
                 if (!renamed && ex is not MigrationFailpointException)
                 {
-                    DurableFileIO.TryDeleteFile(restoringPath, options.FsOps);
+                    DurableFileIO.TryDeleteFile(tempRestorePath, options.FsOps);
                 }
 
                 throw;
             }
         }
 
-        SweepRestoringFiles(options.DataDir, options.FsOps);
+        SweepTxRestoreDirectory(backupsDir, options.FsOps);
 
         foreach (var (dbPath, entry) in sqliteToVerify)
         {
@@ -1116,20 +1224,25 @@ public static partial class MigrationSnapshot
             {
                 await customVerifySqlite(dbPath, cancellationToken).ConfigureAwait(false);
             }
-            else if (entry.SizeBytes > cowFullHashThresholdBytes && entry.SqliteMeta is not null)
+            else
             {
-                if (actualSize != entry.SizeBytes || !SqliteMetaMatches(meta, entry.SqliteMeta))
+                if (entry.SqliteMeta is not null && (actualSize != entry.SizeBytes || !SqliteMetaMatches(meta, entry.SqliteMeta)))
                 {
                     throw new MigrationVerificationException(
                         $"Restored SQLite header/sampled-block mismatch for {entry.RelativePath}",
                         dbPath);
                 }
 
-                await DefaultVerifySqliteFastSchemaAsync(dbPath, entry.SqliteMeta.UserVersion, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await DefaultVerifySqliteDatabaseAsync(dbPath, cancellationToken).ConfigureAwait(false);
+                if (restoreMode == SnapshotMode.CowReflink
+                    && entry.SizeBytes > sqliteFullQuickCheckThresholdBytes
+                    && entry.SqliteMeta is not null)
+                {
+                    await DefaultVerifySqliteFastSchemaAsync(dbPath, entry.SqliteMeta.UserVersion, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await DefaultVerifySqliteDatabaseAsync(dbPath, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
@@ -1170,10 +1283,12 @@ public static partial class MigrationSnapshot
                 {
                     App = options.App,
                     Paths = options.Paths,
+                    Contract = contract,
                     VerifySqliteDatabase = options.VerifySqliteDatabase,
                     OnFailpoint = options.OnFailpoint,
                     ForceStreamingFallback = options.ForceStreamingFallback,
                     CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
+                    SqliteFullQuickCheckThresholdBytes = options.SqliteFullQuickCheckThresholdBytes,
                     StreamingChunkBytes = options.StreamingChunkBytes,
                     AutoFallbackBootFailureThreshold = options.AutoFallbackBootFailureThreshold,
                     SkipAppLock = true,
@@ -1210,6 +1325,7 @@ public static partial class MigrationSnapshot
 
         var targets = StorageContract.ResolveBackupTargets(options.Paths.Data, contract);
         var totalBytes = targets.Sum(t => t.SizeBytes);
+        var maxSingleFileBytes = targets.Count == 0 ? 0L : targets.Max(t => t.SizeBytes);
 
         var detectedFromSchemas = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var dbEntry in contract.SqliteDatabases)
@@ -1241,7 +1357,9 @@ public static partial class MigrationSnapshot
             CheckPreFlightDiskSpace(
                 options.Paths.Data,
                 totalBytes,
+                maxSingleFileBytes,
                 options.DiskSpaceSafetyMultiplier,
+                options.HasExplicitDiskSpaceSafetyMultiplier,
                 options.DiskSpaceSafetyFloorBytes,
                 options.FsOps);
         }
@@ -1288,6 +1406,7 @@ public static partial class MigrationSnapshot
             snapshotBuild = await ExecuteSnapshotPhasesBCDAsync(
                 options.App,
                 options.Paths.Data,
+                contract,
                 targets,
                 options.FromVersion,
                 options.ToVersion,
@@ -1399,10 +1518,12 @@ public static partial class MigrationSnapshot
                 {
                     DataDir = options.Paths.Data,
                     SnapshotDir = snapshotBuild.SnapshotDir,
+                    Contract = contract,
                     VerifySqliteDatabase = options.VerifySqliteDatabase,
                     OnFailpoint = options.OnFailpoint,
                     ForceStreamingFallback = options.ForceStreamingFallback,
                     CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
+                    SqliteFullQuickCheckThresholdBytes = options.SqliteFullQuickCheckThresholdBytes,
                     StreamingChunkBytes = options.StreamingChunkBytes,
                     CowProbe = cowProbe,
                     FsOps = options.FsOps,
@@ -1490,7 +1611,7 @@ public static partial class MigrationSnapshot
         if (existing is null)
         {
             SweepStagingDirectories(backupsDir, options.FsOps);
-            SweepRestoringFiles(options.Paths.Data, options.FsOps);
+            SweepTxRestoreDirectory(backupsDir, options.FsOps);
             return new RecoverPendingMigrationResult(MigrationRecoveryOutcome.None, null, null, []);
         }
 
@@ -1505,6 +1626,7 @@ public static partial class MigrationSnapshot
         if (journal.Phase is MigrationPhase.Snapshotting or MigrationPhase.SnapshotReady)
         {
             SweepStagingDirectories(backupsDir, options.FsOps);
+            SweepTxRestoreDirectory(backupsDir, options.FsOps);
             DurableFileIO.TryDeleteDirectoryRecursive(Path.Combine(backupsDir, journal.SnapshotDir), options.FsOps);
             TrySyncDirectory(backupsDir, options.FsOps);
             MigrationJournal.Delete(journalFile, options.FsOps);
@@ -1514,7 +1636,7 @@ public static partial class MigrationSnapshot
         if (journal.Phase == MigrationPhase.Committed)
         {
             SweepStagingDirectories(backupsDir, options.FsOps);
-            SweepRestoringFiles(options.Paths.Data, options.FsOps);
+            SweepTxRestoreDirectory(backupsDir, options.FsOps);
             if (options.AutoPruneOnCommit)
             {
                 PruneCommittedBackups(new PruneCommittedBackupsOptions
@@ -1555,10 +1677,12 @@ public static partial class MigrationSnapshot
             {
                 DataDir = options.Paths.Data,
                 SnapshotDir = snapshotFullPath,
+                Contract = options.Contract,
                 VerifySqliteDatabase = options.VerifySqliteDatabase,
                 OnFailpoint = options.OnFailpoint,
                 ForceStreamingFallback = options.ForceStreamingFallback,
                 CowFullHashThresholdBytes = options.CowFullHashThresholdBytes,
+                SqliteFullQuickCheckThresholdBytes = options.SqliteFullQuickCheckThresholdBytes,
                 StreamingChunkBytes = options.StreamingChunkBytes,
                 FsOps = options.FsOps,
             },
@@ -1640,7 +1764,11 @@ public static partial class MigrationSnapshot
 
         foreach (var dir in dirs)
         {
-            if (dir.Name.StartsWith(StagingPrefix, StringComparison.Ordinal)) continue;
+            if (dir.Name.StartsWith(StagingPrefix, StringComparison.Ordinal)
+                || string.Equals(dir.Name, TxRestoreDirName, StringComparison.Ordinal))
+            {
+                continue;
+            }
             SnapshotManifest? manifest = null;
             var manifestValid = false;
             try
@@ -1693,19 +1821,27 @@ public static partial class MigrationSnapshot
         var maxAge = TimeSpan.FromDays(maxAgeDays);
 
         bool activeSnapshotting;
+        bool activeRollingBack;
         try
         {
             var journal = MigrationJournal.Read(JournalPath(options.StateDir));
             activeSnapshotting = journal is not null && journal.Phase == MigrationPhase.Snapshotting;
+            activeRollingBack = journal is not null && journal.Phase == MigrationPhase.RollingBack;
         }
         catch (Exception ex) when (ex is MigrationSchemaException or IOException or UnauthorizedAccessException)
         {
             activeSnapshotting = true;
+            activeRollingBack = true;
         }
 
         if (!activeSnapshotting)
         {
             SweepStagingDirectories(backupsDir, options.FsOps);
+        }
+
+        if (!activeRollingBack)
+        {
+            SweepTxRestoreDirectory(backupsDir, options.FsOps);
         }
 
         var backups = ListBackups(options.DataDir, options.StateDir);
@@ -1836,6 +1972,7 @@ public static partial class MigrationSnapshot
     static async Task<InternalSnapshotBuildResult> ExecuteSnapshotPhasesBCDAsync(
         string app,
         string dataDir,
+        StorageContract contract,
         IReadOnlyList<ResolvedBackupTarget> targets,
         string fromVersion,
         string toVersion,
@@ -1990,6 +2127,7 @@ public static partial class MigrationSnapshot
                 Mode = mode,
                 TotalBytes = totalBytes,
                 Files = manifestFiles,
+                Contract = contract,
             };
 
             await InvokeFailpointAsync(
@@ -2077,18 +2215,127 @@ public static partial class MigrationSnapshot
         }
     }
 
+    internal static long ComputeStreamingCopyRequiredFreeBytes(
+        long totalBackupBytes,
+        long maxSingleFileBytes,
+        double multiplier,
+        bool hasExplicitMultiplier,
+        long floorBytes)
+    {
+        if (hasExplicitMultiplier)
+        {
+            return (long)Math.Ceiling(totalBackupBytes * multiplier) + floorBytes;
+        }
+
+        var headroom = Math.Max((long)Math.Ceiling(totalBackupBytes * 0.2), floorBytes);
+        return totalBackupBytes + maxSingleFileBytes + headroom;
+    }
+
     static void CheckPreFlightDiskSpace(
         string dataDir,
         long totalBackupBytes,
+        long maxSingleFileBytes,
         double multiplier,
+        bool hasExplicitMultiplier,
         long floorBytes,
         MigrationFsOps? fsOps)
     {
         var availableBytes = DurableFileIO.GetAvailableFreeBytes(dataDir, fsOps);
-        var requiredBytes = (long)Math.Ceiling(totalBackupBytes * multiplier) + floorBytes;
+        var requiredBytes = ComputeStreamingCopyRequiredFreeBytes(
+            totalBackupBytes,
+            maxSingleFileBytes,
+            multiplier,
+            hasExplicitMultiplier,
+            floorBytes);
         if (availableBytes < requiredBytes)
         {
             throw new MigrationInsufficientDiskSpaceException(requiredBytes, availableBytes, requiredBytes - availableBytes);
+        }
+    }
+
+    static void RemoveExtraManagedFilesBeforeRestore(
+        string dataDir,
+        StorageContract contract,
+        SnapshotManifest manifest,
+        MigrationFsOps? fsOps)
+    {
+        var manifestPaths = new HashSet<string>(manifest.Files.Select(f => f.RelativePath), StringComparer.Ordinal);
+        var snapshotAncestorDirs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in manifest.Files)
+        {
+            var slash = f.RelativePath.LastIndexOf('/');
+            while (slash > 0)
+            {
+                var dir = f.RelativePath[..slash];
+                snapshotAncestorDirs.Add(dir);
+                slash = dir.LastIndexOf('/');
+            }
+        }
+
+        var currentTargets = StorageContract.ResolveBackupTargets(dataDir, contract);
+        var prunableRelDirs = new HashSet<string>(StringComparer.Ordinal);
+        var dirsToSync = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var target in currentTargets)
+        {
+            if (manifestPaths.Contains(target.RelativePath)) continue;
+
+            if (target.Kind == SnapshotFileKind.Sqlite)
+            {
+                TryRemoveSqliteSidecars(target.AbsolutePath, fsOps);
+            }
+
+            DurableFileIO.DeleteFileIfExists(target.AbsolutePath, fsOps);
+            var parent = Path.GetDirectoryName(target.AbsolutePath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                dirsToSync.Add(parent);
+            }
+
+            var slash = target.RelativePath.LastIndexOf('/');
+            while (slash > 0)
+            {
+                var relDir = target.RelativePath[..slash];
+                prunableRelDirs.Add(relDir);
+                slash = relDir.LastIndexOf('/');
+            }
+        }
+
+        foreach (var relDir in prunableRelDirs.OrderByDescending(d => d.Length))
+        {
+            if (snapshotAncestorDirs.Contains(relDir)) continue;
+            if (relDir == BackupsDirName || relDir.StartsWith($"{BackupsDirName}/", StringComparison.Ordinal)) continue;
+
+            var absDir = CombineRelativePosix(dataDir, relDir);
+            try
+            {
+                var dirInfo = new DirectoryInfo(absDir);
+                if (!dirInfo.Exists || dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(absDir).Any())
+                {
+                    Directory.Delete(absDir, recursive: false);
+                    var parent = Path.GetDirectoryName(absDir);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        dirsToSync.Add(parent);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        foreach (var dir in dirsToSync.OrderByDescending(d => d.Length))
+        {
+            if (Directory.Exists(dir))
+            {
+                TrySyncDirectory(dir, fsOps);
+            }
         }
     }
 
@@ -2223,49 +2470,19 @@ public static partial class MigrationSnapshot
         DurableFileIO.TryDeleteFile($"{dbPath}-journal", fsOps);
     }
 
-    static void SweepRestoringFiles(string dataDir, MigrationFsOps? fsOps)
+    static void SweepTxRestoreDirectory(string backupsDir, MigrationFsOps? fsOps)
     {
-        var rootFull = Path.GetFullPath(dataDir);
-        void Walk(string dir)
-        {
-            FileSystemInfo[] entries;
-            try
-            {
-                if (!Directory.Exists(dir)) return;
-                entries = new DirectoryInfo(dir).GetFileSystemInfos();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return;
-            }
-
-            var removedAny = false;
-            foreach (var entry in entries)
-            {
-                if (string.Equals(dir, rootFull, StringComparison.Ordinal) && entry.Name == BackupsDirName) continue;
-                if (entry.LinkTarget is not null || (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                if (entry is DirectoryInfo sub)
-                {
-                    Walk(sub.FullName);
-                }
-                else if (entry is FileInfo file && file.Name.EndsWith(".restoring", StringComparison.Ordinal))
-                {
-                    DurableFileIO.TryDeleteFile(file.FullName, fsOps);
-                    removedAny = true;
-                }
-            }
-
-            if (removedAny) TrySyncDirectory(dir, fsOps);
-        }
-
-        Walk(rootFull);
+        var txRestoreDir = Path.Combine(backupsDir, TxRestoreDirName);
+        if (!Directory.Exists(txRestoreDir)) return;
+        DurableFileIO.TryDeleteDirectoryRecursive(txRestoreDir, fsOps);
+        TrySyncDirectory(backupsDir, fsOps);
     }
 
-    static void TrySweepRestoringFiles(string dataDir, MigrationFsOps? fsOps)
+    static void TrySweepTxRestoreDirectory(string backupsDir, MigrationFsOps? fsOps)
     {
         try
         {
-            SweepRestoringFiles(dataDir, fsOps);
+            SweepTxRestoreDirectory(backupsDir, fsOps);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

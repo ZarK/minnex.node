@@ -456,13 +456,6 @@ public sealed partial record StorageContract
 
     static bool IsTransientOrSidecar(string relativePath, HashSet<string> sqlitePaths)
     {
-        if (relativePath.EndsWith(".restoring", StringComparison.Ordinal)
-            || relativePath.EndsWith(".tmp", StringComparison.Ordinal)
-            || relativePath.EndsWith(".partial", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
         foreach (var dbPath in sqlitePaths)
         {
             if (relativePath == $"{dbPath}-wal"
@@ -482,7 +475,7 @@ public sealed partial record StorageContract
     /// <summary>
     /// Resolves every regular file inside <paramref name="dataDir"/> that belongs in a pre-migration snapshot
     /// according to <paramref name="contract"/>. Strictly excludes <c>.backups/**</c>, symlinks/junctions,
-    /// SQLite WAL/SHM/journal sidecars, and transient <c>.restoring</c>/<c>.tmp</c>/<c>.partial</c> files.
+    /// and declared SQLite WAL/SHM/journal sidecars while preserving all regular user files regardless of suffix.
     /// </summary>
     public static IReadOnlyList<ResolvedBackupTarget> ResolveBackupTargets(string dataDir, StorageContract contract)
     {
