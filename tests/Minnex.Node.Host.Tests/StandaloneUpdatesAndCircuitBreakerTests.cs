@@ -18,8 +18,10 @@ using Microsoft.Extensions.Logging;
 using Minnex.Node.Client;
 using Minnex.Node.Host.Crypto;
 using Minnex.Node.Host.Network;
+using Minnex.Node.Host.Packs;
 using Minnex.Node.Host.Transports;
 using Minnex.Node.Host.Updates;
+using Tjalve.Minnex.Storage;
 
 namespace Minnex.Node.Host.Tests;
 
@@ -1022,5 +1024,225 @@ public class StandaloneUpdatesAndCircuitBreakerTests
         }
 
         await edgeApp.StopAsync();
+    }
+
+    [Fact]
+    public void Committed_storage_contract_matches_embedded_resource_and_schema()
+    {
+        var embedded = NodeMigrationHook.LoadEmbeddedContract();
+        Assert.Equal(StorageContract.FormatName, embedded.Format);
+        Assert.Equal("node", embedded.App);
+        Assert.True(embedded.DataSchemaVersion >= 1);
+        Assert.Contains("settings.json", embedded.BackupGlobs);
+        Assert.Contains("acceptances.json", embedded.BackupGlobs);
+        Assert.Contains(".backups/**", embedded.ExcludeGlobs);
+
+        // Locate repository root storage-contract.json from test output directory and verify exact parity.
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? repoContractPath = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, StorageContract.FileName);
+            if (File.Exists(candidate) && File.Exists(Path.Combine(dir.FullName, "minnex.node.slnx")))
+            {
+                repoContractPath = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(repoContractPath);
+        var disk = StorageContract.Read(repoContractPath!);
+        Assert.Equal(disk.ToJsonString(), embedded.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Admin_update_creates_migration_snapshot_on_migration_category_and_aborts_on_snapshot_failure()
+    {
+        await using var scratch = new Scratch();
+        var rid = NodeUpdateEnvironment.DetectRid();
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.Save(scratch.Paths.Data);
+        var acceptances = new Acceptances(scratch.Paths.Data);
+        acceptances.Add("minnex-face", "1.0.0", new string('a', 64), "photos", DateTime.UtcNow);
+
+        var archive = BuildTarGz($"minnex-node-0.9.5-{rid}", new Dictionary<string, string>
+        {
+            ["version.txt"] = "0.9.5",
+        });
+        var archiveSha256 = Convert.ToHexStringLower(SHA256.HashData(archive));
+        string feedJson = "";
+        string revJson = "";
+
+        var edgeBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        edgeBuilder.Configuration.Sources.Clear();
+        edgeBuilder.Logging.ClearProviders();
+        edgeBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var edgeApp = edgeBuilder.Build();
+        edgeApp.MapGet("/updates/node/minnex-update.json", () => Results.Text(feedJson, "application/json"));
+        edgeApp.MapGet("/updates/revocations.json", () => Results.Text(revJson, "application/json"));
+        edgeApp.MapGet("/updates/node/download/0.9.5/archive.tar.gz", () => Results.Bytes(archive, "application/gzip"));
+        await edgeApp.StartAsync();
+        var edgeBase = NodeTransports.ListenAddress(edgeApp).TrimEnd('/');
+
+        var bundle = SignFeedWithNode24(new
+        {
+            format = "minnex.update-feed/1",
+            app = "node",
+            feedSequence = 1,
+            publishedAt = "2027-02-01T12:00:00Z",
+            revocationsUrl = $"{edgeBase}/updates/revocations.json",
+            channels = new
+            {
+                latest = new
+                {
+                    version = "0.9.5",
+                    artifacts = new Dictionary<string, object>
+                    {
+                        [$"{rid}:standalone-tarball"] = new
+                        {
+                            filename = "archive.tar.gz",
+                            url = $"{edgeBase}/updates/node/download/0.9.5/archive.tar.gz",
+                            sizeBytes = archive.Length,
+                            sha256 = archiveSha256,
+                        },
+                    },
+                },
+            },
+            releases = new object[]
+            {
+                new
+                {
+                    format = "minnex.release-manifest/1",
+                    app = "node",
+                    version = "0.9.5",
+                    channel = "latest",
+                    releasedAt = "2027-02-01T12:00:00Z",
+                    category = "migration",
+                    platforms = new[] { "all" },
+                    summary = "Update node settings schema with automatic backup.",
+                    wireProtocolVersion = 1,
+                    migration = new
+                    {
+                        fromSchemaVersions = new Dictionary<string, int> { ["dataSchemaVersion"] = 1 },
+                        toSchemaVersions = new Dictionary<string, int> { ["dataSchemaVersion"] = 2 },
+                        estimatedDurationSeconds = 2,
+                        description = "Back up node settings before upgrading.",
+                        downgradeSupported = false,
+                    },
+                },
+            },
+        });
+        feedJson = bundle.FeedJson;
+        revJson = bundle.RevocationsJson;
+
+        var tracker = new IdleTracker(TimeProvider.System);
+        var drain = new NodeDrain(TimeProvider.System, tracker, () => { });
+        var verifier = new StubRestartVerifier(healthy: true);
+
+        // 1. Failing pre-update snapshot (simulated disk full via non-CoW 0 free bytes) aborts before swapping binary.
+        using (var enospcUpdater = new NodeUpdateService(
+            scratch.Paths, settings, drain, tracker,
+            new NodeUpdateEnvironment("0.9.1", rid, "standalone-tarball", true, scratch.InstallDir,
+                FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                TrustAnchors: [bundle.RootAnchor], AllowLoopbackHttpFeed: true,
+                MigrationFsOps: new MigrationFsOps
+                {
+                    ProbeCow = _ => new CowProbeResult(false, CowReflinkStrategy.None),
+                    GetAvailableFreeBytes = _ => 1024,
+                }),
+            restartVerifier: verifier))
+        {
+            var enospcRes = await enospcUpdater.ApplyRemoteUpdateAsync("0.9.5");
+            Assert.Equal(507, enospcRes.HttpStatus);
+            Assert.Equal("migration_insufficient_disk_space", enospcRes.Code);
+            Assert.False(enospcRes.Swapped);
+            Assert.Equal("0.9.1", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+            Assert.Equal(0, verifier.CallCount);
+        }
+
+        // 2. Successful migration update snapshots ~/Minnex/Node (settings.json + acceptances.json) before binary swap.
+        using (var okUpdater = new NodeUpdateService(
+            scratch.Paths, settings, drain, tracker,
+            new NodeUpdateEnvironment("0.9.1", rid, "standalone-tarball", true, scratch.InstallDir,
+                FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                TrustAnchors: [bundle.RootAnchor], AllowLoopbackHttpFeed: true),
+            restartVerifier: verifier))
+        {
+            var okRes = await okUpdater.ApplyRemoteUpdateAsync("0.9.5");
+            Assert.Equal(202, okRes.HttpStatus);
+            Assert.Equal("updating", okRes.Status);
+            Assert.True(okRes.Swapped);
+            Assert.False(string.IsNullOrEmpty(okRes.MigrationSnapshotDir));
+            Assert.True(Directory.Exists(okRes.MigrationSnapshotDir));
+
+            var manifest = SnapshotManifest.Read(MigrationSnapshot.ManifestPath(okRes.MigrationSnapshotDir!));
+            Assert.Equal("node", manifest.App);
+            Assert.Equal("0.9.1", manifest.FromVersion);
+            Assert.Equal("0.9.5", manifest.ToVersion);
+            Assert.Contains(manifest.Files, f => f.RelativePath == "settings.json");
+            Assert.Contains(manifest.Files, f => f.RelativePath == "acceptances.json");
+            Assert.Equal("0.9.5", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+        }
+
+        await edgeApp.StopAsync();
+    }
+
+    [Fact]
+    public async Task Startup_migration_hook_runs_guarded_migration_on_schema_bump_and_rolls_back_on_error()
+    {
+        await using var scratch = new Scratch();
+        var settings = NodeSettings.Load(scratch.Paths.Data) with { IdleTimeoutSeconds = 420 };
+        settings.Save(scratch.Paths.Data);
+        var originalSettingsJson = File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName));
+
+        var v1Contract = NodeMigrationHook.LoadEmbeddedContract();
+
+        // 1. Baseline startup at schema v1 records storage-schema.json without running a migration.
+        var baseline = await NodeMigrationHook.RunStartupMigrationHookAsync(scratch.Paths, "0.9.1", v1Contract);
+        Assert.Equal(MigrationRecoveryOutcome.None, baseline.RecoveryOutcome);
+        Assert.False(baseline.MigrationRan);
+        Assert.True(File.Exists(Path.Combine(scratch.Paths.State, NodeMigrationHook.SchemaStateFileName)));
+
+        // 2. Schema increase (1 -> 2) with a failing migrator rolls back settings.json byte-for-byte.
+        var v2Contract = v1Contract with { DataSchemaVersion = 2 };
+        var failed = await NodeMigrationHook.RunStartupMigrationHookAsync(
+            scratch.Paths,
+            "0.9.5",
+            v2Contract,
+            migrateAsync: async (ctx, ct) =>
+            {
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, NodeSettings.FileName), "{\"corrupt\":true}", ct);
+                throw new InvalidOperationException("Simulated schema v2 migration crash.");
+            });
+        Assert.True(failed.MigrationRan);
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, failed.MigrationOutcome);
+        Assert.Equal(originalSettingsJson, File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName)));
+        Assert.False(string.IsNullOrEmpty(failed.RollbackLogPath));
+        Assert.True(File.Exists(failed.RollbackLogPath));
+
+        // Acknowledge rolled-back journal so next startup can retry cleanly.
+        Assert.True(MigrationSnapshot.AcknowledgeRolledBackMigration(scratch.Paths.State));
+
+        // 3. Schema increase (1 -> 2) with a succeeding migrator commits and updates storage-schema.json to 2.
+        var committed = await NodeMigrationHook.RunStartupMigrationHookAsync(
+            scratch.Paths,
+            "0.9.5",
+            v2Contract,
+            migrateAsync: (ctx, _) =>
+            {
+                var loaded = NodeSettings.Load(ctx.DataDir) with { IdleTimeoutSeconds = 900 };
+                loaded.Save(ctx.DataDir);
+                return Task.CompletedTask;
+            });
+        Assert.True(committed.MigrationRan);
+        Assert.Equal(GuardedMigrationOutcome.Committed, committed.MigrationOutcome);
+        Assert.False(string.IsNullOrEmpty(committed.SnapshotDir));
+        Assert.Equal(900, NodeSettings.Load(scratch.Paths.Data).IdleTimeoutSeconds);
+
+        // 4. Subsequent startup at schema v2 is a fast no-op.
+        var steady = await NodeMigrationHook.RunStartupMigrationHookAsync(scratch.Paths, "0.9.5", v2Contract);
+        Assert.False(steady.MigrationRan);
+        Assert.Equal(2, steady.PreviousSchemaVersion);
+        Assert.Equal(2, steady.TargetSchemaVersion);
     }
 }

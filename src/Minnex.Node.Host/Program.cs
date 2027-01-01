@@ -4,6 +4,8 @@ using Minnex.Node.Host.Dashboard;
 using Minnex.Node.Host.Network;
 using Minnex.Node.Host.Packs;
 using Minnex.Node.Host.Transports;
+using Minnex.Node.Host.Updates;
+using Tjalve.Minnex.Storage;
 
 // Apply platform TLS defaults (keeps UseNetworkFramework disabled on .NET 10 macOS; see TlsDefaults).
 TlsDefaults.ConfigurePlatformTls();
@@ -78,19 +80,16 @@ async Task<int> ServeAsync(string[] args)
     }
 
     NodePaths paths;
-    NodeSettings settings;
     try
     {
         paths = NodePaths.Resolve(options.Data);
         paths.EnsureCreated();
-        settings = NodeSettings.Load(paths.Data);
     }
-    catch (Exception e) when (e is NodePathException or NodeSettingsException)
+    catch (NodePathException e)
     {
         Console.Error.WriteLine(e.Message);
         return 1;
     }
-    options = options.WithSettings(settings);
 
     using var instance = SingleInstanceLock.TryAcquire(paths.State, options.Socket);
     if (instance is null)
@@ -103,6 +102,38 @@ async Task<int> ServeAsync(string[] args)
             : $"Minnex Node already runs for this user. Clients find it through {record}.");
         return 0;
     }
+
+    // Boot crash-recovery & guarded schema migration on ~/Minnex/Node (or MINNEX_HOME/Node)
+    // before loading settings.json.
+    try
+    {
+        var migration = await NodeMigrationHook.RunStartupMigrationHookAsync(
+            paths,
+            NodeHost.Version,
+            log: Console.Error.WriteLine);
+        if (migration.RecoveryOutcome == MigrationRecoveryOutcome.AutoFallbackPrev
+            || migration.MigrationOutcome is GuardedMigrationOutcome.RolledBack or GuardedMigrationOutcome.AutoFallbackPrev)
+        {
+            return 1;
+        }
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or StorageContractException or MigrationSnapshotCorruptException or MigrationInsufficientDiskSpaceException or MigrationLockBusyException)
+    {
+        Console.Error.WriteLine($"Minnex Node startup migration failed: {e.Message}");
+        return 1;
+    }
+
+    NodeSettings settings;
+    try
+    {
+        settings = NodeSettings.Load(paths.Data);
+    }
+    catch (NodeSettingsException e)
+    {
+        Console.Error.WriteLine(e.Message);
+        return 1;
+    }
+    options = options.WithSettings(settings);
 
     using var appStarter = new AppOnDemandStarter(paths.Apps);
     NodeLauncher.Started started;

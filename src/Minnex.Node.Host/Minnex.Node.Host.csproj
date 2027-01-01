@@ -21,23 +21,26 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
-  <!-- Layer 2 (macOS 26+ Apple CryptoKit PQC fast-path): compiles libMinnexApplePqc.dylib only when
-       building on macOS for a macOS target with an SDK providing CryptoKit MLKEM768/MLDSA65.
-       Never breaks Linux/Windows builds or older macOS SDKs; runtime falls back cleanly to Layer 3. -->
+  <!-- Layer 2 (macOS 26+ Apple CryptoKit PQC fast-path): probes the active macOS SDK with a
+       2-line Swift CryptoKit MLKEM768/MLDSA65 typecheck before compiling libMinnexApplePqc.dylib.
+       On macOS < 26 SDKs (such as GitHub macos-15 / Xcode 16), the probe exits cleanly with 0
+       warnings/errors and skips the dylib so runtime falls back seamlessly to Layer 3.
+       On macOS 26+ SDKs, compiles and adhoc-signs libMinnexApplePqc.dylib for the target arch. -->
   <Target Name="BuildMinnexApplePqc"
           BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems"
           Condition="$([MSBuild]::IsOSPlatform('OSX')) and ('$(RuntimeIdentifier)' == '' or $(RuntimeIdentifier.StartsWith('osx-')))">
     <PropertyGroup>
       <_ApplePqcSource>$(MSBuildProjectDirectory)/Native/MinnexApplePqc.swift</_ApplePqcSource>
-      <_ApplePqcOutDir>$(IntermediateOutputPath)native</_ApplePqcOutDir>
-      <_ApplePqcDylib>$(_ApplePqcOutDir)/libMinnexApplePqc.dylib</_ApplePqcDylib>
       <_ApplePqcArch Condition="'$(RuntimeIdentifier)' == 'osx-x64'">x86_64</_ApplePqcArch>
       <_ApplePqcArch Condition="'$(RuntimeIdentifier)' == 'osx-arm64'">arm64</_ApplePqcArch>
       <_ApplePqcArch Condition="'$(_ApplePqcArch)' == '' and '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">arm64</_ApplePqcArch>
       <_ApplePqcArch Condition="'$(_ApplePqcArch)' == ''">x86_64</_ApplePqcArch>
+      <_ApplePqcOutDir>$(IntermediateOutputPath)native/$(_ApplePqcArch)</_ApplePqcOutDir>
+      <_ApplePqcDylib>$(_ApplePqcOutDir)/libMinnexApplePqc.dylib</_ApplePqcDylib>
     </PropertyGroup>
-    <Exec Command="/bin/sh -c 'set -e; SRC=&quot;$(_ApplePqcSource)&quot;; OUT=&quot;$(_ApplePqcDylib)&quot;; ARCH=&quot;$(_ApplePqcArch)&quot;; if ! command -v swiftc &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; if [ -f &quot;$OUT&quot; ] &amp;&amp; [ &quot;$OUT&quot; -nt &quot;$SRC&quot; ]; then exit 0; fi; mkdir -p &quot;$(_ApplePqcOutDir)&quot;; TMP=&quot;$OUT.tmp&quot;; if swiftc -emit-library -O -target &quot;${ARCH}-apple-macos15.0&quot; -Xlinker -install_name -Xlinker @rpath/libMinnexApplePqc.dylib &quot;$SRC&quot; -o &quot;$TMP&quot; 2&gt;/dev/null; then codesign -s - --force &quot;$TMP&quot; &gt;/dev/null 2&gt;&amp;1 || true; mv -f &quot;$TMP&quot; &quot;$OUT&quot;; else rm -f &quot;$TMP&quot;; fi'"
-          IgnoreExitCode="true" />
+    <Exec Command="/bin/sh -c 'set -eu; SRC=&quot;$(_ApplePqcSource)&quot;; OUT=&quot;$(_ApplePqcDylib)&quot;; ARCH=&quot;$(_ApplePqcArch)&quot;; if ! command -v swiftc &gt;/dev/null 2&gt;&amp;1; then rm -f &quot;$OUT&quot;; exit 0; fi; if ! (echo &quot;import CryptoKit&quot;; echo &quot;func _p() { if #available(macOS 26.0, *) { _ = MLKEM768.PublicKey.self; _ = MLDSA65.PublicKey.self } }&quot;) | swiftc -typecheck -target &quot;${ARCH}-apple-macos15.0&quot; - &gt;/dev/null 2&gt;&amp;1; then rm -f &quot;$OUT&quot;; exit 0; fi; if [ -f &quot;$OUT&quot; ] &amp;&amp; [ &quot;$OUT&quot; -nt &quot;$SRC&quot; ]; then exit 0; fi; mkdir -p &quot;$(_ApplePqcOutDir)&quot;; TMP=&quot;$OUT.tmp&quot;; rm -f &quot;$TMP&quot;; swiftc -emit-library -O -target &quot;${ARCH}-apple-macos15.0&quot; -Xlinker -install_name -Xlinker @rpath/libMinnexApplePqc.dylib &quot;$SRC&quot; -o &quot;$TMP&quot;; codesign -s - --force &quot;$TMP&quot; &gt;/dev/null 2&gt;&amp;1; mv -f &quot;$TMP&quot; &quot;$OUT&quot;'"
+          StandardOutputImportance="Low"
+          StandardErrorImportance="Low" />
     <ItemGroup Condition="Exists('$(_ApplePqcDylib)')">
       <Content Include="$(_ApplePqcDylib)">
         <Link>libMinnexApplePqc.dylib</Link>
@@ -50,6 +53,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Broker\food-blend.json" LogicalName="Minnex.Node.Host.food-blend.json" />
+    <EmbeddedResource Include="..\..\storage-contract.json" LogicalName="Minnex.Node.Host.storage-contract.json" />
     <InternalsVisibleTo Include="Minnex.Node.Host.Tests" />
   </ItemGroup>
 

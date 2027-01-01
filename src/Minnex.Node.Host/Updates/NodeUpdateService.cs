@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 using Minnex.Node.Host.Crypto;
 using Minnex.Node.Host.Network;
 using Minnex.Node.Host.Transports;
+using Tjalve.Minnex.Storage;
 
 namespace Minnex.Node.Host.Updates;
 
@@ -112,7 +113,8 @@ public sealed record RemoteUpdateResult(
     string? PrevBackupPath = null,
     bool Drained = false,
     bool Swapped = false,
-    bool RolledBack = false);
+    bool RolledBack = false,
+    string? MigrationSnapshotDir = null);
 
 /// <summary>Executes post-swap restart and 15-second /health verification, returning true when healthy.</summary>
 public interface IUpdateRestartVerifier
@@ -142,7 +144,9 @@ public sealed record NodeUpdateEnvironment(
     IReadOnlyList<ColdRootTrustAnchor>? TrustAnchors = null,
     bool AllowLoopbackHttpFeed = false,
     string PackageName = "minnex-node",
-    PqcBackend PqcBackend = PqcBackend.Auto)
+    PqcBackend PqcBackend = PqcBackend.Auto,
+    StorageContract? StorageContract = null,
+    MigrationFsOps? MigrationFsOps = null)
 {
     public static NodeUpdateEnvironment DetectDefault()
     {
@@ -468,9 +472,50 @@ public sealed class NodeUpdateService : IDisposable
             // Locate the extracted root (handles single top-level directory inside tar.gz or flat files).
             var payloadSourceDir = ResolveExtractedPayloadRoot(extractDir);
 
-            // 2. Drain active leases/work before swapping binary on disk.
+            // 2. Drain active leases/work before snapshotting data and swapping binary on disk.
             _drain.Start();
             await WaitForDrainAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+
+            // 2b. When category == "migration" (or schema versions increase), snapshot ~/Minnex/Node
+            //     (or MINNEX_HOME/Node) via Minnex.Storage.MigrationSnapshot before touching binaries.
+            string? migrationSnapshotDir = null;
+            var requiresMigrationSnapshot = plan.RequiresMigrationSnapshot
+                || string.Equals(plan.EffectiveCategory, "migration", StringComparison.Ordinal)
+                || NodeMigrationHook.HasSchemaIncrease(plan.MigrationMeta);
+            if (requiresMigrationSnapshot)
+            {
+                try
+                {
+                    var snap = await NodeMigrationHook.CreatePreUpdateSnapshotAsync(
+                        _paths,
+                        _env.InstalledVersion,
+                        plan.TargetVersion!,
+                        _env.StorageContract,
+                        _env.MigrationFsOps,
+                        () => _time.GetUtcNow(),
+                        ct).ConfigureAwait(false);
+                    migrationSnapshotDir = snap.SnapshotDir;
+                }
+                catch (MigrationInsufficientDiskSpaceException ex)
+                {
+                    TryDeleteDirectory(stagingRoot);
+                    return new RemoteUpdateResult(507, "failed", ex.Code, ex.Message,
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                }
+                catch (MigrationLockBusyException ex)
+                {
+                    TryDeleteDirectory(stagingRoot);
+                    return new RemoteUpdateResult(409, "busy", ex.Code, ex.Message,
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                }
+                catch (Exception ex) when (ex is IOException or StorageContractException or MigrationSnapshotCorruptException or UnauthorizedAccessException)
+                {
+                    TryDeleteDirectory(stagingRoot);
+                    return new RemoteUpdateResult(500, "failed", "migration_snapshot_failed",
+                        $"Could not create pre-migration snapshot of {_paths.Data}: {ex.Message}",
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                }
+            }
 
             // 3. Atomic swap preserving <installDir>.prev for instant offline rollback.
             var installDir = _env.InstallDirectory;
@@ -503,7 +548,8 @@ public sealed class NodeUpdateService : IDisposable
                 TryDeleteDirectory(stagingRoot);
                 return new RemoteUpdateResult(500, "failed", "swap_failed",
                     $"Could not swap update into place: {ex.Message}",
-                    _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                    _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true,
+                    MigrationSnapshotDir: migrationSnapshotDir);
             }
 
             TryDeleteDirectory(stagingRoot);
@@ -540,7 +586,8 @@ public sealed class NodeUpdateService : IDisposable
                 return new RemoteUpdateResult(500, "rolled_back", "update_health_failed",
                     $"Update {plan.TargetVersion} failed post-swap health verification; restored previous version {_env.InstalledVersion} from .prev.",
                     _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind,
-                    PrevBackupPath: prevDir, Drained: true, Swapped: true, RolledBack: true);
+                    PrevBackupPath: prevDir, Drained: true, Swapped: true, RolledBack: true,
+                    MigrationSnapshotDir: migrationSnapshotDir);
             }
 
             return new RemoteUpdateResult(202, "updating",
@@ -551,7 +598,8 @@ public sealed class NodeUpdateService : IDisposable
                 InstallKind: _env.InstallKind,
                 PrevBackupPath: prevDir,
                 Drained: true,
-                Swapped: true);
+                Swapped: true,
+                MigrationSnapshotDir: migrationSnapshotDir);
         }
         finally
         {

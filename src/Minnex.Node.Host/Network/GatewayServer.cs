@@ -1393,6 +1393,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                     manualCommand = result.ManualCommand,
                     drained = result.Drained,
                     swapped = result.Swapped,
+                    migrationSnapshotDir = result.MigrationSnapshotDir,
                 }, NodeJson.Options, ctx.RequestAborted);
             }
             else

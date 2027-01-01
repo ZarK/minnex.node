@@ -1370,3 +1370,26 @@ test("macOS DMG packages Minnex Node.app bundle with Info.plist, icon, Applicati
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("macOS app bundle stages libMinnexApplePqc.dylib into Contents/MacOS alongside minnex-node for codesign", () => {
+  const tmp = makeTempDir("minnex-apple-pqc-dmg-");
+  try {
+    for (const target of ["osx-arm64", "osx-x64"]) {
+      const payload = path.join(tmp, `payload-${target}`);
+      makeFakePayload(payload, target, "0.9.1");
+      fs.writeFileSync(path.join(payload, "libMinnexApplePqc.dylib"), "fake-apple-pqc-macho");
+      const out = path.join(tmp, `out-${target}`);
+      const res = buildStandalonePackages({ target, from: payload, out, format: "dmg", stageOnly: true });
+      const dmg = res.results[0];
+      assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "minnex-node")));
+      assert.ok(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "MacOS", "libMinnexApplePqc.dylib")));
+      assert.equal(fs.existsSync(path.join(dmg.appBundleDir, "Contents", "Resources", "libMinnexApplePqc.dylib")), false);
+    }
+
+    const releaseYml = fs.readFileSync(path.join(repo, ".github", "workflows", "release.yml"), "utf8");
+    assert.match(releaseYml, /signMachOInDirectory\(`\$\{appDir\}\/Contents\/MacOS`/);
+    assert.match(releaseYml, /codesign --verify --strict --verbose=2 "\$\{app_bundle\}\/Contents\/MacOS\/libMinnexApplePqc\.dylib"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
