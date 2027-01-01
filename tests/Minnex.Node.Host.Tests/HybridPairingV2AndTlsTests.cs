@@ -307,10 +307,13 @@ public class HybridPairingV2AndTlsTests
             });
             """;
 
+        var utf8 = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var psi = new ProcessStartInfo("node", ["-e", nodeScript, port.ToString(), session.Code, expectedCertSha])
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = utf8,
+            StandardErrorEncoding = utf8,
             UseShellExecute = false,
             CreateNoWindow = true,
         };

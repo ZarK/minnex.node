@@ -15,11 +15,15 @@ public class PqcCryptoAndInteropTests
 {
     static string RunNodeScript(string js, string? stdin = null)
     {
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var psi = new ProcessStartInfo("node", ["-e", js])
         {
             RedirectStandardInput = stdin is not null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardInputEncoding = stdin is not null ? utf8 : null,
+            StandardOutputEncoding = utf8,
+            StandardErrorEncoding = utf8,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
