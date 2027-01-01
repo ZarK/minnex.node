@@ -9,7 +9,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
     <!-- The reference test decodes the public corpus pictures with libvips, as Minnex Photos does: NetVips (MIT) and
          NetVips.Native (libvips, LGPL-3.0-or-later), the same versions as Photos. Tests only; the runtime decodes no files. -->
     <PackageReference Include="NetVips" Version="3.2.0" />
