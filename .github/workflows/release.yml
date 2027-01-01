@@ -234,6 +234,9 @@ jobs:
                 if (res.status !== 0) process.exit(res.status ?? 1);
               ' "$app_bundle" "$entitlements"
               codesign --verify --deep --strict --verbose=2 "$app_bundle"
+              if [ -f "${app_bundle}/Contents/MacOS/libMinnexApplePqc.dylib" ]; then
+                codesign --verify --strict --verbose=2 "${app_bundle}/Contents/MacOS/libMinnexApplePqc.dylib"
+              fi
             fi
 
             hdiutil create -volname "Minnex Node ${VERSION}" -srcfolder "$dmg_root" -ov -format UDZO "$dmg_path"

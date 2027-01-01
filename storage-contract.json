@@ -1,0 +1,14 @@
+{
+  "format": "minnex.storage-contract/1",
+  "app": "node",
+  "dataSchemaVersion": 1,
+  "sqliteDatabases": [],
+  "noteFormatVersion": 0,
+  "backupGlobs": [
+    "settings.json",
+    "acceptances.json"
+  ],
+  "excludeGlobs": [
+    ".backups/**"
+  ]
+}

@@ -9,7 +9,9 @@ using System.Threading.RateLimiting;
 using Minnex.Node.Host.Broker;
 using Minnex.Node.Host.Packs;
 using Minnex.Node.Host.Pool;
+using Minnex.Node.Host.Updates;
 using Minnex.Node.Runtime;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Tjalve.Minnex.Storage;
@@ -32,6 +34,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
     readonly Func<IPAddress?> _tailscaleAddress;
     readonly Func<string?> _localMdnsHost;
     readonly GatewayRateLimitOptions _rateLimits;
+    readonly Func<bool, SslProtocols?, (string? TlsProtocol, string? TlsKeyExchangeGroup, bool PostQuantumTlsActive)> _tlsInfoResolver;
     readonly SemaphoreSlim _lifecycleGate = new(1, 1);
 
     NodeSettings _settings;
@@ -45,8 +48,10 @@ public sealed class NetworkGatewayService : IAsyncDisposable
     string? _listeningBindAddress;
     string? _localMdnsHostName;
     string? _gatewayUrl;
+    SslProtocols? _lastObservedTlsProtocol;
     ComputePoolManager? _pool;
     PackStore? _packs;
+    NodeUpdateService? _updates;
 
     public NetworkGatewayService(
         NodePaths paths,
@@ -60,7 +65,8 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         Func<string, CancellationToken, Task<bool>>? startAppOnDemand = null,
         Func<IPAddress?>? tailscaleAddress = null,
         GatewayRateLimitOptions? rateLimits = null,
-        Func<string?>? localMdnsHost = null)
+        Func<string?>? localMdnsHost = null,
+        Func<bool, SslProtocols?, (string? TlsProtocol, string? TlsKeyExchangeGroup, bool PostQuantumTlsActive)>? tlsInfoResolver = null)
     {
         _paths = paths;
         _settings = settings;
@@ -70,6 +76,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         _tailscaleAddress = tailscaleAddress ?? HostAddresses.GetTailscaleAddress;
         _localMdnsHost = localMdnsHost ?? HostAddresses.ResolveLocalMdnsHost;
         _rateLimits = rateLimits ?? GatewayRateLimitOptions.Default;
+        _tlsInfoResolver = tlsInfoResolver ?? ((listening, observed) => TlsDefaults.DescribeGatewayTls(listening, observed));
         StateStore = new NetworkStateStore(paths.State, _time, defaultComputerName);
         _tlsManager = new GatewayTlsManager(paths.State, _time, tailscale);
         _proxy = new GatewayProxy(paths.Apps, startAppOnDemand);
@@ -100,6 +107,9 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
     /// <summary>Attaches the host's pack store so authenticated peer calls to /node/v1/packs/* inspect and ensure catalog packs.</summary>
     public void AttachPackStore(PackStore packs) => _packs = packs;
+
+    /// <summary>Attaches the host's update service for /node/v1/status forwarding, /node/v1/admin/update, and pausePeerListenerUntilUpdated.</summary>
+    public void AttachUpdateService(NodeUpdateService updates) => _updates = updates;
 
     public async Task<bool> SetTrayEnabledAsync(bool enabled, CancellationToken ct = default)
     {
@@ -467,23 +477,31 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         return options;
     }
 
-    public NetworkStatusView GetStatus() => new(
-        _settings.Network.Enabled,
-        IsListening,
-        _listeningPort ?? _settings.Network.Port ?? StateStore.GatewayPort,
-        _listeningBindAddress ?? _settings.Network.BindAddress,
-        _gatewayUrl,
-        StateStore.ComputerName,
-        TlsMode,
-        TrustedByDefault,
-        _settings.Network.RemoteCompute,
-        Pairing.GetStatus(),
-        StateStore.ListDevices(),
-        _mdns.IsActive,
-        _settings.Network.TailscaleEnabled,
-        _settings.Network.TailscaleOnly,
-        _settings.Network.RequireHttps ? null : (_listeningHttpPort ?? StateStore.HttpGatewayPort),
-        _settings.Network.RequireHttps);
+    public NetworkStatusView GetStatus()
+    {
+        var (tlsProtocol, tlsGroup, pqTlsActive) = _tlsInfoResolver(IsListening, _lastObservedTlsProtocol);
+        return new(
+            _settings.Network.Enabled,
+            IsListening,
+            _listeningPort ?? _settings.Network.Port ?? StateStore.GatewayPort,
+            _listeningBindAddress ?? _settings.Network.BindAddress,
+            _gatewayUrl,
+            StateStore.ComputerName,
+            TlsMode,
+            TrustedByDefault,
+            _settings.Network.RemoteCompute,
+            Pairing.GetStatus(),
+            StateStore.ListDevices(),
+            _mdns.IsActive,
+            _settings.Network.TailscaleEnabled,
+            _settings.Network.TailscaleOnly,
+            _settings.Network.RequireHttps ? null : (_listeningHttpPort ?? StateStore.HttpGatewayPort),
+            _settings.Network.RequireHttps,
+            tlsProtocol,
+            tlsGroup,
+            pqTlsActive,
+            Spake2.PairingProtocolV2);
+    }
 
     public async Task StopAsync()
     {
@@ -686,6 +704,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         _listeningBindAddress = null;
         _localMdnsHostName = null;
         _gatewayUrl = null;
+        _lastObservedTlsProtocol = null;
     }
 
     void StartMdnsIfListening()
@@ -700,13 +719,31 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
     void MapGatewayRoutes(WebApplication app, GatewayTlsMaterial tls)
     {
-        // Apply per-IP rate limiting on unauthenticated /pair/* routes (excluding /pair/session which is authenticated).
+        // Record negotiated TLS protocol version on incoming HTTPS connections for /v1/network/status visibility.
+        app.Use(async (ctx, next) =>
+        {
+            if (ctx.Request.IsHttps)
+            {
+                var tlsFeature = ctx.Features.Get<ITlsHandshakeFeature>();
+                if (tlsFeature is not null && tlsFeature.Protocol != SslProtocols.None)
+                    _lastObservedTlsProtocol = tlsFeature.Protocol;
+            }
+            await next();
+        });
+
+        // Apply per-IP rate limiting on unauthenticated /pair/* routes (excluding /pair/session which is authenticated)
+        // and pause unauthenticated pairing routes when pausePeerListenerUntilUpdated circuit breaker is active.
         app.Use(async (ctx, next) =>
         {
             var path = ctx.Request.Path.Value ?? "";
             if (path.StartsWith("/pair", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(path, "/pair/session", StringComparison.OrdinalIgnoreCase))
             {
+                if (_updates?.PeerListenerPause is { } pause)
+                {
+                    await WriteNodeUpdateRequiredAsync(ctx, pause);
+                    return;
+                }
                 var ipKey = $"ip:{ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"}";
                 if (!await TryAcquireRateLimitAsync(ctx, _ipRateLimiter, ipKey))
                     return;
@@ -1027,16 +1064,25 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             }, NodeJson.Options);
         });
 
-        app.MapGet("/pair/info", () => Results.Json(new
+        app.MapGet("/pair/info", (HttpContext ctx) =>
         {
-            computerName = StateStore.ComputerName,
-            tlsMode = tls.Mode,
-            trustedByDefault = tls.TrustedByDefault,
-            pairing = Pairing.GetStatus(),
-            apps = _proxy.DiscoverAvailableApps(),
-        }, NodeJson.Options));
+            var presentedCertSha = tls.TailscaleCertSha256 is { Length: > 0 } tsSha
+                && ctx.Request.Host.Host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase)
+                    ? tsSha
+                    : tls.ServerCertSha256;
+            return Results.Json(new
+            {
+                computerName = StateStore.ComputerName,
+                tlsMode = tls.Mode,
+                trustedByDefault = tls.TrustedByDefault,
+                tlsCertSha256 = presentedCertSha,
+                supportedPairingProtocols = Spake2.SupportedPairingProtocols,
+                pairing = Pairing.GetStatus(),
+                apps = _proxy.DiscoverAvailableApps(),
+            }, NodeJson.Options);
+        });
 
-        // 3. SPAKE2 pairing endpoints (strictly HTTPS only).
+        // 3. Hybrid PQC (minnex-pair-v2) & legacy SPAKE2 (minnex-pair-v1) pairing endpoints (strictly HTTPS only).
         app.MapPost("/pair/start", async (HttpContext ctx) =>
         {
             if (!ctx.Request.IsHttps)
@@ -1048,10 +1094,48 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             if (req is null || string.IsNullOrWhiteSpace(req.PA))
                 return NodeErrors.Result(400, "invalid_input", "pA is required.");
 
+            var presentedCertSha = tls.TailscaleCertSha256 is { Length: > 0 } tsSha
+                && ctx.Request.Host.Host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase)
+                    ? tsSha
+                    : tls.ServerCertSha256;
+
             try
             {
-                var result = Pairing.StartHandshake(req.PA, req.DeviceLabel ?? "Paired device", req.DeviceKind ?? "browser");
-                return Results.Json(new { sessionId = result.SessionId, pB = result.PublicShareBBase64 }, NodeJson.Options);
+                var requestedProtocol = req.Protocol?.Trim();
+                if (string.Equals(requestedProtocol, Spake2.PairingProtocolV2, StringComparison.Ordinal)
+                    || (requestedProtocol is null && req.Mlkem768Ek is not null))
+                {
+                    var v2 = Pairing.StartHandshakeV2(
+                        req.PA,
+                        req.Mlkem768Ek ?? "",
+                        presentedCertSha,
+                        req.DeviceLabel ?? "Paired device",
+                        req.DeviceKind ?? "desktop");
+                    return Results.Json(new
+                    {
+                        sessionId = v2.SessionId,
+                        protocol = v2.Protocol,
+                        pB = v2.PublicShareBBase64,
+                        mlkem768Ct = v2.MlKem768CtBase64,
+                        tlsCertSha256 = v2.ServerCertSha256,
+                    }, NodeJson.Options);
+                }
+
+                if (requestedProtocol is null || string.Equals(requestedProtocol, Spake2.PairingProtocolV1, StringComparison.Ordinal))
+                {
+                    if (req.Mlkem768Ek is not null)
+                        return NodeErrors.Result(400, "invalid_input", "mlkem768Ek is only valid with protocol minnex-pair-v2.");
+                    var v1 = Pairing.StartHandshake(req.PA, req.DeviceLabel ?? "Paired device", req.DeviceKind ?? "browser");
+                    return Results.Json(new
+                    {
+                        sessionId = v1.SessionId,
+                        protocol = Spake2.PairingProtocolV1,
+                        pB = v1.PublicShareBBase64,
+                        tlsCertSha256 = presentedCertSha,
+                    }, NodeJson.Options);
+                }
+
+                return NodeErrors.Result(400, "invalid_input", $"Unsupported pairing protocol '{requestedProtocol}'.");
             }
             catch (PairingManager.PairingException e)
             {
@@ -1076,12 +1160,12 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                     && ctx.Request.Host.Host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase)
                         ? tsSha
                         : tls.ServerCertSha256;
-                var result = Pairing.FinishHandshake(req.SessionId, req.Confirmation, presentedCertSha);
-                // The bearer token never travels in clear: it is sealed under the SPAKE2 session key Ke with the
-                // TLS certificate digest and session id as associated data, so a TLS-terminating MITM that relays
-                // the SPAKE2 messages can neither read the token nor swap the certificate pin.
+                var result = Pairing.FinishHandshake(req.SessionId, req.Confirmation, presentedCertSha, req.Protocol?.Trim());
+                // The bearer token never travels in clear: sealed under the SPAKE2 (v1) or hybrid SPAKE2+ML-KEM-768 (v2)
+                // sealKey with the TLS certificate digest and session id bound as associated data.
                 return Results.Json(new
                 {
+                    protocol = result.Protocol,
                     confirmation = result.ServerConfirmationBase64,
                     device = result.Device,
                     sealedToken = result.SealedTokenBase64,
@@ -1193,9 +1277,19 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             if (!await TryAcquireRateLimitAsync(ctx, limiter, $"{keyPrefix}{device.Id}"))
                 return;
 
+            // pausePeerListenerUntilUpdated circuit breaker (Spec §4.2):
+            // Blocks non-loopback compute and reverse-proxy routes with 503 node_update_required
+            // while keeping authenticated /node/health, /node/v1/status, and /node/v1/admin/update reachable.
+            if (_updates?.PeerListenerPause is { } pause
+                && !IsAllowedWhilePeerListenerPaused(appId, subPath, ctx.Request.Method))
+            {
+                await WriteNodeUpdateRequiredAsync(ctx, pause);
+                return;
+            }
+
             if (appId == "node")
             {
-                await HandleNodeGatewayRoute(ctx, subPath);
+                await HandleNodeGatewayRoute(ctx, subPath, device, usedBearer: bearer is not null);
                 return;
             }
 
@@ -1203,7 +1297,30 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         });
     }
 
-    async Task HandleNodeGatewayRoute(HttpContext ctx, string subPath)
+    static bool IsAllowedWhilePeerListenerPaused(string appId, string subPath, string method) =>
+        string.Equals(appId, "node", StringComparison.Ordinal)
+        && ((HttpMethods.IsGet(method) && (string.Equals(subPath, "/health", StringComparison.Ordinal)
+                || string.Equals(subPath, "/v1/status", StringComparison.Ordinal)))
+            || (HttpMethods.IsPost(method) && string.Equals(subPath, "/v1/admin/update", StringComparison.Ordinal)));
+
+    static Task WriteNodeUpdateRequiredAsync(HttpContext ctx, PeerListenerPauseState pause)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        return ctx.Response.WriteAsJsonAsync(new
+        {
+            error = new
+            {
+                code = "node_update_required",
+                message = pause.Reason,
+                hint = "Update this Minnex Node via POST /node/v1/admin/update or locally.",
+            },
+            requiredVersion = pause.RequiredVersion,
+            advisoryId = pause.AdvisoryId,
+        }, NodeJson.Options, ctx.RequestAborted);
+    }
+
+    async Task HandleNodeGatewayRoute(HttpContext ctx, string subPath, PairedDeviceView device, bool usedBearer)
     {
         if (string.Equals(subPath, "/health", StringComparison.Ordinal) && HttpMethods.IsGet(ctx.Request.Method))
         {
@@ -1218,7 +1335,86 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 pool = _pool.GetPoolStatus(),
                 remoteCompute = _settings.Network.RemoteCompute,
                 paused = _pool.Pause.IsPaused,
+                updateStatus = _updates?.CurrentStatus,
             }, NodeJson.Options);
+            return;
+        }
+        if (string.Equals(subPath, "/v1/admin/update", StringComparison.Ordinal) && HttpMethods.IsPost(ctx.Request.Method))
+        {
+            // Strictly require a paired desktop/node device Bearer token; reject browser read-only sessions.
+            if (!usedBearer || device.Kind is not ("desktop" or "node"))
+            {
+                await NodeErrors.Write(ctx, 403, "device_scope_forbidden",
+                    "Remote node updates require a paired desktop device Bearer token.");
+                return;
+            }
+            if (_updates is null)
+            {
+                await NodeErrors.Write(ctx, 503, "updates_unavailable", "Update service is not attached on this Minnex Node.");
+                return;
+            }
+
+            AdminUpdateRequest? req = null;
+            if (ctx.Request.ContentLength > 0 || ctx.Request.Headers.TransferEncoding.Count > 0)
+            {
+                try
+                {
+                    var strictJson = new JsonSerializerOptions(NodeJson.Options)
+                    {
+                        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+                    };
+                    req = await ctx.Request.ReadFromJsonAsync<AdminUpdateRequest>(strictJson, ctx.RequestAborted);
+                }
+                catch (JsonException e)
+                {
+                    await NodeErrors.Write(ctx, 400, "invalid_input",
+                        $"Admin update request only accepts optional targetVersion (client URLs are never trusted): {e.Message}");
+                    return;
+                }
+                catch (InvalidOperationException)
+                {
+                    await NodeErrors.Write(ctx, 400, "invalid_input", "Request body must be JSON.");
+                    return;
+                }
+            }
+
+            var result = await _updates.ApplyRemoteUpdateAsync(req?.TargetVersion, ctx.RequestAborted);
+            ctx.Response.StatusCode = result.HttpStatus;
+            if (result.HttpStatus is >= 200 and <= 299)
+            {
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    status = result.Status,
+                    message = result.Message,
+                    installedVersion = result.InstalledVersion,
+                    targetVersion = result.TargetVersion,
+                    canSelfUpdate = result.CanSelfUpdate,
+                    installKind = result.InstallKind,
+                    manualCommand = result.ManualCommand,
+                    drained = result.Drained,
+                    swapped = result.Swapped,
+                    migrationSnapshotDir = result.MigrationSnapshotDir,
+                }, NodeJson.Options, ctx.RequestAborted);
+            }
+            else
+            {
+                await ctx.Response.WriteAsJsonAsync(new
+                {
+                    error = new
+                    {
+                        code = result.Code ?? "update_failed",
+                        message = result.Message ?? "Remote update failed.",
+                        hint = result.ManualCommand,
+                    },
+                    status = result.Status,
+                    installedVersion = result.InstalledVersion,
+                    targetVersion = result.TargetVersion,
+                    canSelfUpdate = result.CanSelfUpdate,
+                    installKind = result.InstallKind,
+                    manualCommand = result.ManualCommand,
+                    rolledBack = result.RolledBack,
+                }, NodeJson.Options, ctx.RequestAborted);
+            }
             return;
         }
         if (string.Equals(subPath, "/v1/library/analyze", StringComparison.Ordinal) && HttpMethods.IsPost(ctx.Request.Method) && _pool is not null)
@@ -1659,8 +1855,9 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         return accept.Contains("text/html", StringComparison.OrdinalIgnoreCase);
     }
 
-    sealed record PairStartRequest(string PA, string? DeviceLabel, string? DeviceKind);
-    sealed record PairFinishRequest(string SessionId, string Confirmation);
+    sealed record PairStartRequest(string PA, string? DeviceLabel, string? DeviceKind, string? Protocol = null, string? Mlkem768Ek = null);
+    sealed record PairFinishRequest(string SessionId, string Confirmation, string? Protocol = null);
+    sealed record AdminUpdateRequest(string? TargetVersion = null);
     sealed record PairRedeemRequest(string? Code, string? DeviceName, string? DeviceKind, string? App, string? Label = null);
     sealed record PairSessionCookieRequest(string? App);
     sealed record EnsurePacksRequest(IReadOnlyList<string>? PackIds);
@@ -1748,7 +1945,11 @@ public sealed record NetworkStatusView(
     bool TailscaleEnabled = false,
     bool TailscaleOnly = false,
     int? HttpPort = null,
-    bool RequireHttps = false);
+    bool RequireHttps = false,
+    string? TlsProtocol = null,
+    string? TlsKeyExchangeGroup = null,
+    bool PostQuantumTlsActive = false,
+    string PairingProtocol = Spake2.PairingProtocolV2);
 
 public sealed record PairingAddressOption(
     string Address,

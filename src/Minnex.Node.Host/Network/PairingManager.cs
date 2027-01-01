@@ -4,7 +4,8 @@ using System.Text;
 namespace Minnex.Node.Host.Network;
 
 /// <summary>
-/// Manages active 10-minute SPAKE2 pairing windows with strict 5-wrong-attempt lockout.
+/// Manages active 10-minute SPAKE2 (v1) and hybrid SPAKE2 + ML-KEM-768 (<c>minnex-pair-v2</c>) pairing windows
+/// with strict 5-wrong-attempt lockout (including malformed pA or invalid ML-KEM-768 encapsulation keys).
 /// When a pairing window opens, optional on-demand mDNS advertising starts; when it closes, expires,
 /// or locks out on the 5th failed attempt, mDNS stops immediately.
 /// </summary>
@@ -31,13 +32,27 @@ public sealed class PairingManager(
         public DateTime ExpiresAt { get; } = expiresAt;
         public int WrongAttempts { get; set; }
         public Dictionary<string, PendingHandshake> Handshakes { get; } = new(StringComparer.Ordinal);
+
+        public void ZeroAllSecrets()
+        {
+            foreach (var hs in Handshakes.Values)
+                hs.ZeroSecrets();
+            Handshakes.Clear();
+        }
     }
 
     sealed record PendingHandshake(
+        string Protocol,
         string DeviceLabel,
         string DeviceKind,
-        Spake2.ServerChallenge Challenge,
-        DateTime ExpiresAt);
+        byte[] ExpectedClientConfirmation,
+        byte[] ServerConfirmation,
+        byte[] SealKey,
+        string? BoundCertSha256,
+        DateTime ExpiresAt)
+    {
+        public void ZeroSecrets() => CryptographicOperations.ZeroMemory(SealKey);
+    }
 
     public sealed record ActivePairingWindow(
         string WindowId,
@@ -52,14 +67,18 @@ public sealed class PairingManager(
 
     public sealed record StartHandshakeResult(
         string SessionId,
-        string PublicShareBBase64);
+        string PublicShareBBase64,
+        string Protocol = Spake2.PairingProtocolV1,
+        string? MlKem768CtBase64 = null,
+        string? ServerCertSha256 = null);
 
     public sealed record FinishHandshakeResult(
         string ServerConfirmationBase64,
         PairedDeviceView Device,
         string Token,
         string ServerCertSha256,
-        string SealedTokenBase64);
+        string SealedTokenBase64,
+        string Protocol = Spake2.PairingProtocolV1);
 
     public sealed record RedeemCodeResult(
         PairedDeviceView Device,
@@ -80,6 +99,7 @@ public sealed class PairingManager(
         ActivePairingWindow opened;
         lock (_gate)
         {
+            _active?.ZeroAllSecrets();
             var id = "pair_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
             var code = GenerateCode();
             var expires = _time.GetUtcNow().UtcDateTime + ttl;
@@ -98,6 +118,7 @@ public sealed class PairingManager(
         {
             if (_active is not null)
             {
+                _active.ZeroAllSecrets();
                 _active = null;
                 hadActive = true;
             }
@@ -135,6 +156,7 @@ public sealed class PairingManager(
         return active;
     }
 
+    /// <summary>Starts a classical SPAKE2 (<c>minnex-pair-v1</c>) handshake for backward compatibility.</summary>
     public StartHandshakeResult StartHandshake(string publicShareABase64, string deviceLabel, string deviceKind)
     {
         byte[] pA;
@@ -150,9 +172,7 @@ public sealed class PairingManager(
                 if (_active is null)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
 
-                var now = _time.GetUtcNow().UtcDateTime;
-                foreach (var expired in _active.Handshakes.Where(kv => kv.Value.ExpiresAt <= now).Select(kv => kv.Key).ToArray())
-                    _active.Handshakes.Remove(expired);
+                PruneExpiredHandshakesLocked();
                 if (_active.Handshakes.Count >= 64)
                     throw new PairingException(429, "pairing_busy", "Too many pairing handshakes are in progress. Try again shortly.");
 
@@ -171,12 +191,16 @@ public sealed class PairingManager(
 
                 var sessionId = "hs_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
                 _active.Handshakes[sessionId] = new PendingHandshake(
+                    Spake2.PairingProtocolV1,
                     string.IsNullOrWhiteSpace(deviceLabel) ? "Paired device" : deviceLabel.Trim(),
                     string.IsNullOrWhiteSpace(deviceKind) ? "browser" : deviceKind.Trim(),
-                    challenge,
+                    challenge.ExpectedClientConfirmation,
+                    challenge.ServerConfirmation,
+                    challenge.SharedKey,
+                    BoundCertSha256: null,
                     _time.GetUtcNow().UtcDateTime + TimeSpan.FromMinutes(2));
 
-                return new StartHandshakeResult(sessionId, Convert.ToBase64String(challenge.PublicShareB));
+                return new StartHandshakeResult(sessionId, Convert.ToBase64String(challenge.PublicShareB), Spake2.PairingProtocolV1);
             }
         }
         finally
@@ -185,7 +209,110 @@ public sealed class PairingManager(
         }
     }
 
-    public FinishHandshakeResult FinishHandshake(string sessionId, string clientConfirmationBase64, string? serverCertSha256)
+    /// <summary>
+    /// Starts a hybrid post-quantum <c>minnex-pair-v2</c> handshake (SPAKE2 P-256 + FIPS 203 ML-KEM-768).
+    /// Counts malformed or invalid <paramref name="mlkem768EkBase64"/> and <paramref name="publicShareABase64"/>
+    /// against the 5-wrong-attempt lockout limit.
+    /// </summary>
+    public StartHandshakeResult StartHandshakeV2(
+        string publicShareABase64,
+        string mlkem768EkBase64,
+        string? serverCertSha256,
+        string deviceLabel,
+        string deviceKind)
+    {
+        if (!Spake2.IsSha256Hex(serverCertSha256))
+            throw new PairingException(500, "tls_unavailable", "The gateway TLS certificate digest is unavailable; pairing cannot bind the certificate pin.");
+
+        var closed = false;
+        try
+        {
+            lock (_gate)
+            {
+                closed = ExpireLockedIfNeeded();
+                if (_active is null)
+                    throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
+
+                PruneExpiredHandshakesLocked();
+                if (_active.Handshakes.Count >= 64)
+                    throw new PairingException(429, "pairing_busy", "Too many pairing handshakes are in progress. Try again shortly.");
+
+                byte[] pA;
+                byte[] mlkemEk;
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(publicShareABase64))
+                        throw new CryptographicException("pA is required.");
+                    pA = Convert.FromBase64String(publicShareABase64);
+                }
+                catch (Exception e) when (e is FormatException or CryptographicException)
+                {
+                    RecordWrongAttemptLocked(out var lockedOut);
+                    if (lockedOut) closed = true;
+                    throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "invalid_spake2",
+                        lockedOut ? "Pairing closed after 5 failed attempts." : "pA must be valid base64.");
+                }
+
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(mlkem768EkBase64))
+                        throw new CryptographicException("mlkem768Ek is required.");
+                    mlkemEk = Convert.FromBase64String(mlkem768EkBase64);
+                }
+                catch (Exception e) when (e is FormatException or CryptographicException)
+                {
+                    RecordWrongAttemptLocked(out var lockedOut);
+                    if (lockedOut) closed = true;
+                    throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "invalid_mlkem768",
+                        lockedOut ? "Pairing closed after 5 failed attempts." : "mlkem768Ek must be valid base64.");
+                }
+
+                Spake2.ServerChallengeV2 challenge;
+                try
+                {
+                    challenge = Spake2.RespondServerV2(_active.Code, pA, mlkemEk, serverCertSha256!);
+                }
+                catch (CryptographicException e)
+                {
+                    RecordWrongAttemptLocked(out var lockedOut);
+                    if (lockedOut) closed = true;
+                    var isKemError = e.Message.Contains("ML-KEM", StringComparison.OrdinalIgnoreCase);
+                    throw new PairingException(
+                        lockedOut ? 429 : 400,
+                        lockedOut ? "pairing_locked" : (isKemError ? "invalid_mlkem768" : "invalid_spake2"),
+                        lockedOut ? "Pairing closed after 5 failed attempts." : e.Message);
+                }
+
+                var sessionId = "hs_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
+                _active.Handshakes[sessionId] = new PendingHandshake(
+                    Spake2.PairingProtocolV2,
+                    string.IsNullOrWhiteSpace(deviceLabel) ? "Paired device" : deviceLabel.Trim(),
+                    string.IsNullOrWhiteSpace(deviceKind) ? "desktop" : deviceKind.Trim(),
+                    challenge.ExpectedClientConfirmation,
+                    challenge.ServerConfirmation,
+                    challenge.SealKey,
+                    serverCertSha256!,
+                    _time.GetUtcNow().UtcDateTime + TimeSpan.FromMinutes(2));
+
+                return new StartHandshakeResult(
+                    sessionId,
+                    Convert.ToBase64String(challenge.PublicShareB),
+                    Spake2.PairingProtocolV2,
+                    Convert.ToBase64String(challenge.MlKem768Ct),
+                    serverCertSha256!);
+            }
+        }
+        finally
+        {
+            if (closed) onWindowClosed?.Invoke();
+        }
+    }
+
+    public FinishHandshakeResult FinishHandshake(
+        string sessionId,
+        string clientConfirmationBase64,
+        string? serverCertSha256,
+        string? requestedProtocol = null)
     {
         byte[] cA;
         try { cA = Convert.FromBase64String(clientConfirmationBase64 ?? ""); }
@@ -194,16 +321,16 @@ public sealed class PairingManager(
             throw new PairingException(500, "tls_unavailable", "The gateway TLS certificate digest is unavailable; pairing cannot bind the certificate pin.");
 
         var closed = false;
+        PendingHandshake? handshake = null;
         try
         {
-            PendingHandshake handshake;
             lock (_gate)
             {
                 closed = ExpireLockedIfNeeded();
                 if (_active is null)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
 
-                if (string.IsNullOrWhiteSpace(sessionId) || !_active.Handshakes.Remove(sessionId, out handshake!))
+                if (string.IsNullOrWhiteSpace(sessionId) || !_active.Handshakes.Remove(sessionId, out handshake))
                 {
                     RecordWrongAttemptLocked(out var lockedOut);
                     if (lockedOut) closed = true;
@@ -211,8 +338,29 @@ public sealed class PairingManager(
                         lockedOut ? "Pairing closed after 5 failed attempts." : "Pairing handshake session is unknown or expired.");
                 }
 
+                // Enforce strict protocol consistency between /pair/start and /pair/finish.
+                var protocolOk = handshake.Protocol == Spake2.PairingProtocolV2
+                    ? string.Equals(requestedProtocol, Spake2.PairingProtocolV2, StringComparison.Ordinal)
+                    : (requestedProtocol is null || string.Equals(requestedProtocol, Spake2.PairingProtocolV1, StringComparison.Ordinal));
+                if (!protocolOk)
+                {
+                    RecordWrongAttemptLocked(out var lockedOut);
+                    if (lockedOut) closed = true;
+                    throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "protocol_mismatch",
+                        lockedOut ? "Pairing closed after 5 failed attempts." : $"Handshake protocol mismatch: expected {handshake.Protocol}.");
+                }
+
+                if (handshake.BoundCertSha256 is not null
+                    && !string.Equals(handshake.BoundCertSha256, serverCertSha256, StringComparison.Ordinal))
+                {
+                    RecordWrongAttemptLocked(out var lockedOut);
+                    if (lockedOut) closed = true;
+                    throw new PairingException(lockedOut ? 429 : 403, lockedOut ? "pairing_locked" : "tls_mismatch",
+                        lockedOut ? "Pairing closed after 5 failed attempts." : "Gateway TLS certificate changed during pairing handshake.");
+                }
+
                 if (_time.GetUtcNow().UtcDateTime > handshake.ExpiresAt
-                    || !Spake2.VerifyConfirmation(handshake.Challenge.ExpectedClientConfirmation, cA))
+                    || !Spake2.VerifyConfirmation(handshake.ExpectedClientConfirmation, cA))
                 {
                     RecordWrongAttemptLocked(out var lockedOut);
                     if (lockedOut) closed = true;
@@ -226,16 +374,20 @@ public sealed class PairingManager(
             }
 
             var (device, token) = stateStore.AddDevice(handshake.DeviceLabel, handshake.DeviceKind);
-            var sealedToken = Spake2.SealPairingSecret(handshake.Challenge.SharedKey, sessionId, serverCertSha256!, token);
+            var sealedToken = handshake.Protocol == Spake2.PairingProtocolV2
+                ? Spake2.SealPairingV2Secret(handshake.SealKey, sessionId, serverCertSha256!, token)
+                : Spake2.SealPairingSecret(handshake.SealKey, sessionId, serverCertSha256!, token);
             return new FinishHandshakeResult(
-                Convert.ToBase64String(handshake.Challenge.ServerConfirmation),
+                Convert.ToBase64String(handshake.ServerConfirmation),
                 device,
                 token,
                 serverCertSha256!,
-                sealedToken);
+                sealedToken,
+                handshake.Protocol);
         }
         finally
         {
+            handshake?.ZeroSecrets();
             if (closed) onWindowClosed?.Invoke();
         }
     }
@@ -276,6 +428,17 @@ public sealed class PairingManager(
         }
     }
 
+    void PruneExpiredHandshakesLocked()
+    {
+        if (_active is null) return;
+        var now = _time.GetUtcNow().UtcDateTime;
+        foreach (var expired in _active.Handshakes.Where(kv => kv.Value.ExpiresAt <= now).Select(kv => kv.Key).ToArray())
+        {
+            if (_active.Handshakes.Remove(expired, out var hs))
+                hs.ZeroSecrets();
+        }
+    }
+
     static string NormalizeCode(string? rawCode)
     {
         if (string.IsNullOrWhiteSpace(rawCode)) return string.Empty;
@@ -312,6 +475,7 @@ public sealed class PairingManager(
         _active.WrongAttempts++;
         if (_active.WrongAttempts >= MaxWrongAttempts)
         {
+            _active.ZeroAllSecrets();
             _active = null;
             lockedOut = true;
         }
@@ -321,6 +485,7 @@ public sealed class PairingManager(
     {
         if (_active is not null && _time.GetUtcNow().UtcDateTime >= _active.ExpiresAt)
         {
+            _active.ZeroAllSecrets();
             _active = null;
             return true;
         }
