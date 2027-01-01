@@ -8,6 +8,7 @@ using Minnex.Node.Host.Packs;
 using Minnex.Node.Host.Pool;
 using Minnex.Node.Host.Transports;
 using Minnex.Node.Host.Tray;
+using Minnex.Node.Host.Updates;
 
 namespace Minnex.Node.Host;
 
@@ -39,7 +40,11 @@ public static class NodeHost
         IPeerAnalysisClient? peerClient = null,
         IHardwareProbe? hardwareProbe = null,
         AutostartEnvironment? autostartEnvironment = null,
-        ISystemTrayAdapter? trayAdapter = null)
+        ISystemTrayAdapter? trayAdapter = null,
+        NodeUpdateEnvironment? updateEnvironment = null,
+        HttpClient? updateHttpClient = null,
+        IUpdateRestartVerifier? updateRestartVerifier = null,
+        Func<double>? updateRandom01 = null)
     {
         time ??= TimeProvider.System;
         devices ??= () => NodeDevices.Current;
@@ -75,6 +80,16 @@ public static class NodeHost
             deviceMemory: id => devices().FirstOrDefault(d => d.Id == id)?.MemoryBytes));
         builder.Services.AddSingleton(new NodeRun());
         builder.Services.AddSingleton(new NodeDrain(time, tracker, releaseInstance ?? (() => { })));
+        builder.Services.AddSingleton(services => new NodeUpdateService(
+            paths,
+            settings,
+            services.GetRequiredService<NodeDrain>(),
+            tracker,
+            updateEnvironment,
+            time,
+            updateHttpClient,
+            updateRandom01,
+            updateRestartVerifier ?? new DefaultUpdateRestartVerifier(services.GetRequiredService<IHostApplicationLifetime>())));
         var gateway = new NetworkGatewayService(
             paths,
             settings,
@@ -126,6 +141,7 @@ public static class NodeHost
         builder.Services.AddHostedService(services => services.GetRequiredService<SystemTrayHostedService>());
         builder.Services.AddHostedService<IdleWatcher>();
         builder.Services.AddHostedService<DrainWatcher>();
+        builder.Services.AddHostedService<NodeUpdateHostedService>();
         transport.Configure(builder);
 
         var app = builder.Build();
@@ -220,9 +236,11 @@ public static class NodeHost
         var trayController = app.Services.GetRequiredService<TrayController>();
         var resolvedTray = app.Services.GetRequiredService<ISystemTrayAdapter>();
         var dashboard = app.Services.GetRequiredService<DashboardService>();
+        var updateService = app.Services.GetRequiredService<NodeUpdateService>();
         gateway.AttachComputePool(pool);
         gateway.AttachPackStore(packStore);
-        app.MapGet("/v1/status", () => BuildStatus(startedAt, broker, devices(), leases, pool, autostart, resolvedTray, gateway.CurrentSettings.TrayEnabled));
+        gateway.AttachUpdateService(updateService);
+        app.MapGet("/v1/status", () => BuildStatus(startedAt, broker, devices(), leases, pool, autostart, resolvedTray, gateway.CurrentSettings.TrayEnabled, updateService.CurrentStatus));
         app.MapPost("/v1/ui/open", async (HttpContext ctx) =>
         {
             UiOpenRequest? req = null;
@@ -273,7 +291,8 @@ public static class NodeHost
         SchedulerStatus? Scheduler = null,
         NodeHardwareStatusView? Node = null,
         ComputePoolStatusView? Pool = null,
-        NodeControlsView? Controls = null);
+        NodeControlsView? Controls = null,
+        NodeUpdateStatusView? UpdateStatus = null);
 
     public sealed record LaneCounts(int Running, int Waiting);
 
@@ -291,7 +310,8 @@ public static class NodeHost
         ComputePoolManager pool,
         AutostartManager autostart,
         ISystemTrayAdapter trayAdapter,
-        bool trayEnabled = true)
+        bool trayEnabled = true,
+        NodeUpdateStatusView? updateStatus = null)
     {
         var counts = leases.CountsByLane();
         var work = broker.Scheduler.CountsByLane();
@@ -306,7 +326,8 @@ public static class NodeHost
             Scheduler: broker.Scheduler.Status(),
             Node: pool.GetLocalHardwareStatus(),
             Pool: pool.GetPoolStatus(),
-            Controls: PoolEndpoints.ReadControls(pool, autostart, trayAdapter, trayEnabled));
+            Controls: PoolEndpoints.ReadControls(pool, autostart, trayAdapter, trayEnabled),
+            UpdateStatus: updateStatus);
     }
 
     static string ReadVersion()

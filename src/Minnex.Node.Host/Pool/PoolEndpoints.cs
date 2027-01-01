@@ -247,107 +247,253 @@ public static class PoolEndpoints
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
         var token = timeoutCts.Token;
 
-        var spake = Spake2.StartClient(formattedCode);
-        JsonObject? startObj;
+        // Probe /pair/info to negotiate minnex-pair-v2 whenever supported (refusing downgrade if advertised).
+        var useV2 = false;
+        string? infoCertSha256 = null;
         try
         {
-            using var startResp = await client.PostAsJsonAsync($"{baseUrl}/pair/start", new
+            using var infoResp = await client.GetAsync($"{baseUrl}/pair/info", token);
+            if (infoResp.IsSuccessStatusCode)
             {
-                pA = Convert.ToBase64String(spake.PublicShareA),
-                deviceLabel = localDeviceLabel,
-                deviceKind = "node",
-            }, NodeJson.Options, token);
-            var startBody = await ReadBoundedTextAsync(startResp.Content, 65536, token);
-            if (!startResp.IsSuccessStatusCode)
-            {
-                var errObj = TryParseObj(startBody)?["error"];
-                var errCode = (string?)errObj?["code"] ?? "pair_failed";
-                var errMsg = (string?)errObj?["message"];
-                if (string.Equals(errCode, "pairing_closed", StringComparison.Ordinal))
+                var infoObj = TryParseObj(await ReadBoundedTextAsync(infoResp.Content, 65536, token));
+                if (infoObj?["supportedPairingProtocols"] is JsonArray protos
+                    && protos.Any(p => string.Equals((string?)p, Spake2.PairingProtocolV2, StringComparison.Ordinal)))
                 {
-                    errMsg = "No pairing session is currently open on that computer. Generate a compute invite code there first.";
+                    useV2 = true;
+                    infoCertSha256 = ((string?)infoObj["tlsCertSha256"])?.Trim().ToLowerInvariant();
                 }
-                else if (string.IsNullOrWhiteSpace(errMsg))
-                {
-                    errMsg = $"Remote Node rejected pairing start ({(int)startResp.StatusCode}).";
-                }
-                throw new NodeFailure((int)startResp.StatusCode, errCode, errMsg);
             }
-            startObj = TryParseObj(startBody);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
         {
             throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
         }
 
-        var sessionId = (string?)startObj?["sessionId"];
-        var pBBase64 = (string?)startObj?["pB"];
-        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(pBBase64))
-            throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete SPAKE2 challenge.");
-
-        byte[] pB;
-        try { pB = Convert.FromBase64String(pBBase64); }
-        catch (FormatException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid base64 in SPAKE2 challenge."); }
-
-        Spake2.ClientFinished finishClient;
-        try { finishClient = Spake2.FinishClient(spake, pB); }
-        catch (CryptographicException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an invalid SPAKE2 public share."); }
-        System.Net.HttpStatusCode finishStatus;
-        string finishBody;
-        try
-        {
-            using var finishResp = await client.PostAsJsonAsync($"{baseUrl}/pair/finish", new
-            {
-                sessionId,
-                confirmation = Convert.ToBase64String(finishClient.ClientConfirmation),
-            }, NodeJson.Options, token);
-            finishStatus = finishResp.StatusCode;
-            finishBody = await ReadBoundedTextAsync(finishResp.Content, 65536, token);
-        }
-        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
-        {
-            throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
-        }
-
-        if ((int)finishStatus is < 200 or > 299)
-        {
-            var errCode = (string?)TryParseObj(finishBody)?["error"]?["code"] ?? "invalid_pairing_code";
-            var errMsg = (string?)TryParseObj(finishBody)?["error"]?["message"] ?? "Pairing confirmation failed.";
-            throw new NodeFailure((int)finishStatus, errCode, errMsg);
-        }
-
-        var finishObj = TryParseObj(finishBody);
-        var serverConfirmB64 = (string?)finishObj?["confirmation"];
-        var sealedToken = (string?)finishObj?["sealedToken"];
-        var reportedCertSha = ((string?)finishObj?["tlsCertSha256"])?.Trim().ToLowerInvariant();
-        if (string.IsNullOrWhiteSpace(serverConfirmB64) || string.IsNullOrWhiteSpace(sealedToken))
-            throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete pairing completion.");
-
-        byte[] serverConfirm;
-        try { serverConfirm = Convert.FromBase64String(serverConfirmB64); }
-        catch (FormatException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid server confirmation."); }
-
-        if (!Spake2.VerifyConfirmation(finishClient.ExpectedServerConfirmation, serverConfirm))
-            throw new NodeFailure(403, "invalid_pairing_code", "Remote Node failed SPAKE2 mutual confirmation.");
-
-        // The certificate pin must come from the peer and match the TLS session we actually spoke over; never fall
-        // back to the observed certificate, which a LAN MITM controls.
-        if (!Spake2.IsSha256Hex(reportedCertSha))
-            throw new NodeFailure(502, "invalid_peer_response", "Remote Node did not report a valid 64-hex tlsCertSha256.");
-        if (observedCertSha256 is null)
-            throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate could not be observed.");
-        var expectedBytes = Encoding.ASCII.GetBytes(reportedCertSha!);
-        var actualBytes = Encoding.ASCII.GetBytes(observedCertSha256.ToLowerInvariant());
-        if (expectedBytes.Length != actualBytes.Length || !CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
-            throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate did not match the SPAKE2-verified certificate digest.");
-
-        // The token and the certificate digest are authenticated under the SPAKE2 session key Ke: opening fails if a
-        // relay swapped the certificate digest or the token, or did not complete the same SPAKE2 transcript.
+        string sessionId;
         string pairedToken;
-        try { pairedToken = Spake2.OpenPairingSecret(finishClient.SharedKey, sessionId, reportedCertSha!, sealedToken); }
-        catch (CryptographicException) { throw new NodeFailure(502, "tls_mismatch", "Remote Node pairing token is not bound to the SPAKE2 session and TLS certificate."); }
-        if (string.IsNullOrWhiteSpace(pairedToken))
-            throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an empty pairing token.");
+        string reportedCertSha;
+
+        if (useV2)
+        {
+            using var spakeV2 = Spake2.StartClientV2(formattedCode);
+            JsonObject? startObj;
+            try
+            {
+                using var startResp = await client.PostAsJsonAsync($"{baseUrl}/pair/start", new
+                {
+                    protocol = Spake2.PairingProtocolV2,
+                    pA = Convert.ToBase64String(spakeV2.PublicShareA),
+                    mlkem768Ek = Convert.ToBase64String(spakeV2.MlKem768Ek),
+                    deviceLabel = localDeviceLabel,
+                    deviceKind = "node",
+                }, NodeJson.Options, token);
+                var startBody = await ReadBoundedTextAsync(startResp.Content, 65536, token);
+                if (!startResp.IsSuccessStatusCode)
+                {
+                    var errObj = TryParseObj(startBody)?["error"];
+                    var errCode = (string?)errObj?["code"] ?? "pair_failed";
+                    var errMsg = (string?)errObj?["message"];
+                    if (string.Equals(errCode, "pairing_closed", StringComparison.Ordinal))
+                        errMsg = "No pairing session is currently open on that computer. Generate a compute invite code there first.";
+                    else if (string.IsNullOrWhiteSpace(errMsg))
+                        errMsg = $"Remote Node rejected pairing start ({(int)startResp.StatusCode}).";
+                    throw new NodeFailure((int)startResp.StatusCode, errCode, errMsg);
+                }
+                startObj = TryParseObj(startBody);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
+            }
+
+            if (!string.Equals((string?)startObj?["protocol"], Spake2.PairingProtocolV2, StringComparison.Ordinal))
+                throw new NodeFailure(502, "pairing_downgrade_refused", "Remote Node attempted to downgrade minnex-pair-v2.");
+
+            sessionId = (string?)startObj?["sessionId"] ?? "";
+            var pBBase64 = (string?)startObj?["pB"];
+            var ctBase64 = (string?)startObj?["mlkem768Ct"];
+            var startCertSha = ((string?)startObj?["tlsCertSha256"])?.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(pBBase64) || string.IsNullOrWhiteSpace(ctBase64))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete minnex-pair-v2 challenge.");
+            if (!Spake2.IsSha256Hex(startCertSha))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node did not report a valid 64-hex tlsCertSha256.");
+            if (infoCertSha256 is not null && !string.Equals(infoCertSha256, startCertSha, StringComparison.Ordinal))
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate fingerprint changed between /pair/info and /pair/start.");
+            if (observedCertSha256 is null)
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate could not be observed.");
+            if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(startCertSha!), Encoding.ASCII.GetBytes(observedCertSha256.ToLowerInvariant())))
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate did not match the reported certificate digest.");
+
+            byte[] pB;
+            byte[] mlkemCt;
+            try
+            {
+                pB = Convert.FromBase64String(pBBase64);
+                mlkemCt = Convert.FromBase64String(ctBase64);
+            }
+            catch (FormatException)
+            {
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid base64 in minnex-pair-v2 challenge.");
+            }
+
+            using var finishClientV2 = TryFinishV2(spakeV2, pB, mlkemCt, startCertSha!);
+            System.Net.HttpStatusCode finishStatus;
+            string finishBody;
+            try
+            {
+                using var finishResp = await client.PostAsJsonAsync($"{baseUrl}/pair/finish", new
+                {
+                    sessionId,
+                    protocol = Spake2.PairingProtocolV2,
+                    confirmation = Convert.ToBase64String(finishClientV2.ClientConfirmation),
+                }, NodeJson.Options, token);
+                finishStatus = finishResp.StatusCode;
+                finishBody = await ReadBoundedTextAsync(finishResp.Content, 65536, token);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
+            }
+
+            if ((int)finishStatus is < 200 or > 299)
+            {
+                var errCode = (string?)TryParseObj(finishBody)?["error"]?["code"] ?? "invalid_pairing_code";
+                var errMsg = (string?)TryParseObj(finishBody)?["error"]?["message"] ?? "Pairing confirmation failed.";
+                throw new NodeFailure((int)finishStatus, errCode, errMsg);
+            }
+
+            var finishObj = TryParseObj(finishBody);
+            if (!string.Equals((string?)finishObj?["protocol"], Spake2.PairingProtocolV2, StringComparison.Ordinal))
+                throw new NodeFailure(502, "pairing_downgrade_refused", "Remote Node attempted to downgrade minnex-pair-v2 on /pair/finish.");
+            var serverConfirmB64 = (string?)finishObj?["confirmation"];
+            var sealedToken = (string?)finishObj?["sealedToken"];
+            reportedCertSha = ((string?)finishObj?["tlsCertSha256"])?.Trim().ToLowerInvariant() ?? "";
+            if (string.IsNullOrWhiteSpace(serverConfirmB64) || string.IsNullOrWhiteSpace(sealedToken))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete pairing completion.");
+            if (!string.Equals(reportedCertSha, startCertSha, StringComparison.Ordinal))
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate digest changed between /pair/start and /pair/finish.");
+
+            byte[] serverConfirm;
+            try { serverConfirm = Convert.FromBase64String(serverConfirmB64); }
+            catch (FormatException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid server confirmation."); }
+
+            if (!Spake2.VerifyConfirmation(finishClientV2.ExpectedServerConfirmation, serverConfirm))
+                throw new NodeFailure(403, "invalid_pairing_code", "Remote Node failed hybrid pairing mutual confirmation.");
+
+            try { pairedToken = Spake2.OpenPairingV2Secret(finishClientV2.SealKey, sessionId, reportedCertSha, sealedToken); }
+            catch (CryptographicException) { throw new NodeFailure(502, "tls_mismatch", "Remote Node pairing token is not bound to the hybrid pairing session and TLS certificate."); }
+            if (string.IsNullOrWhiteSpace(pairedToken))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an empty pairing token.");
+        }
+        else
+        {
+            var spake = Spake2.StartClient(formattedCode);
+            JsonObject? startObj;
+            try
+            {
+                using var startResp = await client.PostAsJsonAsync($"{baseUrl}/pair/start", new
+                {
+                    pA = Convert.ToBase64String(spake.PublicShareA),
+                    deviceLabel = localDeviceLabel,
+                    deviceKind = "node",
+                }, NodeJson.Options, token);
+                var startBody = await ReadBoundedTextAsync(startResp.Content, 65536, token);
+                if (!startResp.IsSuccessStatusCode)
+                {
+                    var errObj = TryParseObj(startBody)?["error"];
+                    var errCode = (string?)errObj?["code"] ?? "pair_failed";
+                    var errMsg = (string?)errObj?["message"];
+                    if (string.Equals(errCode, "pairing_closed", StringComparison.Ordinal))
+                    {
+                        errMsg = "No pairing session is currently open on that computer. Generate a compute invite code there first.";
+                    }
+                    else if (string.IsNullOrWhiteSpace(errMsg))
+                    {
+                        errMsg = $"Remote Node rejected pairing start ({(int)startResp.StatusCode}).";
+                    }
+                    throw new NodeFailure((int)startResp.StatusCode, errCode, errMsg);
+                }
+                startObj = TryParseObj(startBody);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
+            }
+
+            sessionId = (string?)startObj?["sessionId"] ?? "";
+            var pBBase64 = (string?)startObj?["pB"];
+            if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(pBBase64))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete SPAKE2 challenge.");
+
+            byte[] pB;
+            try { pB = Convert.FromBase64String(pBBase64); }
+            catch (FormatException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid base64 in SPAKE2 challenge."); }
+
+            Spake2.ClientFinished finishClient;
+            try { finishClient = Spake2.FinishClient(spake, pB); }
+            catch (CryptographicException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an invalid SPAKE2 public share."); }
+            System.Net.HttpStatusCode finishStatus;
+            string finishBody;
+            try
+            {
+                using var finishResp = await client.PostAsJsonAsync($"{baseUrl}/pair/finish", new
+                {
+                    sessionId,
+                    confirmation = Convert.ToBase64String(finishClient.ClientConfirmation),
+                }, NodeJson.Options, token);
+                finishStatus = finishResp.StatusCode;
+                finishBody = await ReadBoundedTextAsync(finishResp.Content, 65536, token);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                throw new NodeFailure(502, "peer_unreachable", $"Could not connect to {baseUrl}: {e.Message}");
+            }
+
+            if ((int)finishStatus is < 200 or > 299)
+            {
+                var errCode = (string?)TryParseObj(finishBody)?["error"]?["code"] ?? "invalid_pairing_code";
+                var errMsg = (string?)TryParseObj(finishBody)?["error"]?["message"] ?? "Pairing confirmation failed.";
+                throw new NodeFailure((int)finishStatus, errCode, errMsg);
+            }
+
+            var finishObj = TryParseObj(finishBody);
+            var serverConfirmB64 = (string?)finishObj?["confirmation"];
+            var sealedToken = (string?)finishObj?["sealedToken"];
+            reportedCertSha = ((string?)finishObj?["tlsCertSha256"])?.Trim().ToLowerInvariant() ?? "";
+            if (string.IsNullOrWhiteSpace(serverConfirmB64) || string.IsNullOrWhiteSpace(sealedToken))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an incomplete pairing completion.");
+
+            byte[] serverConfirm;
+            try { serverConfirm = Convert.FromBase64String(serverConfirmB64); }
+            catch (FormatException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned invalid server confirmation."); }
+
+            if (!Spake2.VerifyConfirmation(finishClient.ExpectedServerConfirmation, serverConfirm))
+                throw new NodeFailure(403, "invalid_pairing_code", "Remote Node failed SPAKE2 mutual confirmation.");
+
+            // The certificate pin must come from the peer and match the TLS session we actually spoke over; never fall
+            // back to the observed certificate, which a LAN MITM controls.
+            if (!Spake2.IsSha256Hex(reportedCertSha))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node did not report a valid 64-hex tlsCertSha256.");
+            if (observedCertSha256 is null)
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate could not be observed.");
+            var expectedBytes = Encoding.ASCII.GetBytes(reportedCertSha);
+            var actualBytes = Encoding.ASCII.GetBytes(observedCertSha256.ToLowerInvariant());
+            if (expectedBytes.Length != actualBytes.Length || !CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+                throw new NodeFailure(502, "tls_mismatch", "Remote TLS certificate did not match the SPAKE2-verified certificate digest.");
+
+            // The token and the certificate digest are authenticated under the SPAKE2 session key Ke: opening fails if a
+            // relay swapped the certificate digest or the token, or did not complete the same SPAKE2 transcript.
+            try { pairedToken = Spake2.OpenPairingSecret(finishClient.SharedKey, sessionId, reportedCertSha, sealedToken); }
+            catch (CryptographicException) { throw new NodeFailure(502, "tls_mismatch", "Remote Node pairing token is not bound to the SPAKE2 session and TLS certificate."); }
+            if (string.IsNullOrWhiteSpace(pairedToken))
+                throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an empty pairing token.");
+        }
+
+        static Spake2.ClientFinishedV2 TryFinishV2(Spake2.ClientSessionV2 s, byte[] pBBytes, byte[] ctBytes, string certSha)
+        {
+            try { return Spake2.FinishClientV2(s, pBBytes, ctBytes, certSha); }
+            catch (CryptographicException) { throw new NodeFailure(502, "invalid_peer_response", "Remote Node returned an invalid minnex-pair-v2 challenge."); }
+        }
 
         // Probe remote /node/v1/status to populate hardware details when available.
         string? peerName = string.IsNullOrWhiteSpace(req.Name) ? null : req.Name.Trim();

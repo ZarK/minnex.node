@@ -5,7 +5,7 @@ using Minnex.Node.Host.Network;
 using Minnex.Node.Host.Packs;
 using Minnex.Node.Host.Transports;
 
-// Use Apple Network.framework on macOS so .NET 10 supports full TLS 1.3 (SecureTransport maxes out at TLS 1.2).
+// Apply platform TLS defaults (keeps UseNetworkFramework disabled on .NET 10 macOS; see TlsDefaults).
 TlsDefaults.ConfigurePlatformTls();
 
 // Exit codes as for the Minnex CLIs: 0 success, 1 failure, 2 usage error.

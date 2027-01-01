@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Minnex.Node.Host.Network;
+using Minnex.Node.Host.Updates;
 
 namespace Minnex.Node.Host;
 
@@ -16,6 +17,9 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
 
     /// <summary>Network gateway settings (<c>network</c> in settings.json). Off by default.</summary>
     public NetworkSettings Network { get; set; } = new();
+
+    /// <summary>Standalone update check settings (<c>updates</c> in settings.json).</summary>
+    public NodeUpdateSettings Updates { get; set; } = new();
 
     /// <summary>Whether the native system tray or menu bar icon is enabled (<c>tray.enabled</c> in settings.json). True by default.</summary>
     public bool TrayEnabled { get; set; } = true;
@@ -67,6 +71,14 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
             network = NetworkSettings.FromJson(netObj, path);
         }
 
+        NodeUpdateSettings updates = new();
+        if (obj["updates"] is { } updatesNode && updatesNode.GetValueKind() != JsonValueKind.Null)
+        {
+            if (updatesNode is not JsonObject updatesObj)
+                throw new NodeSettingsException($"{path}: \"updates\" must be an object.");
+            updates = NodeUpdateSettings.FromJson(updatesObj, path);
+        }
+
         var trayEnabled = true;
         if (obj["tray"] is { } trayNode && trayNode.GetValueKind() != JsonValueKind.Null)
         {
@@ -87,6 +99,7 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
         {
             Scheduler = (obj["scheduler"] as JsonObject)?.DeepClone().AsObject(),
             Network = network,
+            Updates = updates,
             TrayEnabled = trayEnabled,
         };
     }
@@ -108,6 +121,7 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
         if (IdleTimeoutSeconds is { } idle) json["idleTimeoutSeconds"] = idle;
         if (Scheduler is not null) json["scheduler"] = Scheduler.DeepClone();
         if (Network != new NetworkSettings()) json["network"] = Network.ToJson();
+        if (Updates != new NodeUpdateSettings()) json["updates"] = Updates.ToJson();
         if (!TrayEnabled) json["tray"] = new JsonObject { ["enabled"] = false };
         var temp = $"{path}.{Environment.ProcessId}-{Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4))}.tmp";
         File.WriteAllText(temp, json.ToJsonString(NodeJson.Indented) + "\n");

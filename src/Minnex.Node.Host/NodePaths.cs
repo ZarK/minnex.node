@@ -22,7 +22,7 @@ public sealed record NodePaths(string Data, string Cache, string Logs, string St
         Resolve(
             CurrentPlatform,
             name => Environment.GetEnvironmentVariable(name),
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify),
             dataFlag);
 
     /// <summary>

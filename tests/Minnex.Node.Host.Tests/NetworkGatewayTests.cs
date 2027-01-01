@@ -803,7 +803,7 @@ public class NetworkGatewayTests
     }
 
     [Fact]
-    public void Platform_tls_switch_enables_network_framework_on_macos()
+    public void Platform_tls_switch_keeps_network_framework_disabled_on_macos()
     {
         var hadPrevious = AppContext.TryGetSwitch(TlsDefaults.MacOsNetworkFrameworkSwitch, out var previous);
         try
@@ -813,9 +813,12 @@ public class NetworkGatewayTests
             Assert.True(AppContext.TryGetSwitch(TlsDefaults.MacOsNetworkFrameworkSwitch, out var afterNonMac));
             Assert.False(afterNonMac);
 
+            // Even if previously turned on, ConfigurePlatformTls must keep UseNetworkFramework disabled on .NET 10 macOS
+            // to avoid dotnet/runtime#136439 (SIGABRT in SafeDeleteNwContext callback after Dispose).
+            AppContext.SetSwitch(TlsDefaults.MacOsNetworkFrameworkSwitch, true);
             TlsDefaults.ConfigurePlatformTls(isMacOs: true);
             Assert.True(AppContext.TryGetSwitch(TlsDefaults.MacOsNetworkFrameworkSwitch, out var afterMac));
-            Assert.True(afterMac);
+            Assert.False(afterMac);
         }
         finally
         {
