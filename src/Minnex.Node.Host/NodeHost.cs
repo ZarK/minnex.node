@@ -44,7 +44,8 @@ public static class NodeHost
         NodeUpdateEnvironment? updateEnvironment = null,
         HttpClient? updateHttpClient = null,
         IUpdateRestartVerifier? updateRestartVerifier = null,
-        Func<double>? updateRandom01 = null)
+        Func<double>? updateRandom01 = null,
+        INodeUpgradeSupervisorLauncher? upgradeSupervisorLauncher = null)
     {
         time ??= TimeProvider.System;
         devices ??= () => NodeDevices.Current;
@@ -89,7 +90,11 @@ public static class NodeHost
             time,
             updateHttpClient,
             updateRandom01,
-            updateRestartVerifier ?? new DefaultUpdateRestartVerifier(services.GetRequiredService<IHostApplicationLifetime>())));
+            updateRestartVerifier,
+            supervisorLauncher: upgradeSupervisorLauncher
+                ?? (updateRestartVerifier is null
+                    ? new ProcessNodeUpgradeSupervisorLauncher(services.GetRequiredService<IHostApplicationLifetime>())
+                    : null)));
         var gateway = new NetworkGatewayService(
             paths,
             settings,

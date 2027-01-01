@@ -23,6 +23,10 @@ if (args.Length > 0 && args[0] == "pair")
 {
     return await PairCommand.Run(args[1..]);
 }
+if (args.Length > 0 && args[0] == "supervise-upgrade")
+{
+    return await NodeUpgradeSupervisor.RunCliAsync(args[1..]);
+}
 if (args.Length > 0 && args[0] == "serve")
 {
     args = args[1..];
@@ -101,6 +105,21 @@ async Task<int> ServeAsync(string[] args)
             ? $"Minnex Node already runs for this user (process {p}). Clients find it through {record}."
             : $"Minnex Node already runs for this user. Clients find it through {record}.");
         return 0;
+    }
+
+    // Boot-time convergence if an earlier external upgrade supervisor was interrupted mid-rename
+    // with no live supervisor PID.
+    try
+    {
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(
+            paths,
+            NodeHost.Version,
+            log: Console.Error.WriteLine);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or StorageContractException or MigrationSnapshotCorruptException)
+    {
+        Console.Error.WriteLine($"Minnex Node boot upgrade convergence failed: {e.Message}");
+        return 1;
     }
 
     // Boot crash-recovery & guarded schema migration on ~/Minnex/Node (or MINNEX_HOME/Node)

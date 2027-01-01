@@ -109,12 +109,32 @@ public static class NodeMigrationHook
         var migrationPaths = new MigrationPaths(paths.Data, paths.State, paths.Logs);
         var nowFn = now ?? (() => DateTimeOffset.UtcNow);
 
+        // 0. If this process IS the restored previous version booting after a coordinated rollback,
+        //    do not escalate the rolled_back journal to AutoFallbackPrev; preserve it for diagnostics
+        //    and let the restored version start cleanly.
+        var preExistingJournal = await MigrationJournal.ReadAsync(MigrationSnapshot.JournalPath(paths.State), ct).ConfigureAwait(false);
+        if (preExistingJournal is not null
+            && preExistingJournal.Phase == MigrationPhase.RolledBack
+            && string.Equals(currentAppVersion, preExistingJournal.FromVersion, StringComparison.Ordinal))
+        {
+            var currentSchema = ReadRecordedSchemaState(paths.State, paths.Data, resolvedContract).SchemaVersion;
+            return new StartupMigrationResult(
+                MigrationRecoveryOutcome.RolledBack,
+                MigrationRan: false,
+                MigrationOutcome: null,
+                SnapshotDir: preExistingJournal.SnapshotDir,
+                RollbackLogPath: preExistingJournal.RollbackLogPath,
+                PreviousSchemaVersion: currentSchema,
+                TargetSchemaVersion: resolvedContract.DataSchemaVersion);
+        }
+
         // 1. Recover any pending interrupted migration or rollback from a prior crash.
         var recovery = await MigrationSnapshot.RecoverPendingMigrationOnBootAsync(
             new RecoverPendingMigrationOptions
             {
                 App = NodePaths.AppId,
                 Paths = migrationPaths,
+                Contract = resolvedContract,
                 SkipAppLock = true,
                 FsOps = fsOps,
                 Now = nowFn,
@@ -214,7 +234,7 @@ public static class NodeMigrationHook
         return Task.CompletedTask;
     }
 
-    static (int SchemaVersion, string? AppVersion, bool HasExistingData) ReadRecordedSchemaState(
+    internal static (int SchemaVersion, string? AppVersion, bool HasExistingData) ReadRecordedSchemaState(
         string stateDir,
         string dataDir,
         StorageContract contract)
@@ -277,7 +297,7 @@ public static class NodeMigrationHook
         return null;
     }
 
-    static void WriteSchemaState(
+    internal static void WriteSchemaState(
         string stateDir,
         int dataSchemaVersion,
         string appVersion,

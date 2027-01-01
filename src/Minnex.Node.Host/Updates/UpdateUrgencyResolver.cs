@@ -46,7 +46,9 @@ public sealed record ResolvedUpdatePlan(
     string? ManualCommand = null,
     MergedMigrationMeta? MigrationMeta = null,
     FeedArtifactEntry? Artifact = null,
-    IReadOnlyList<ReleaseManifest>? ApplicableReleases = null);
+    IReadOnlyList<ReleaseManifest>? ApplicableReleases = null,
+    string? SecurityRequiredVersion = null,
+    IReadOnlyList<string>? PauseSurfaces = null);
 
 /// <summary>
 /// Deterministic 5-category effective urgency resolver across skipped releases
@@ -90,23 +92,21 @@ public static class UpdateUrgencyResolver
         var targetVersion = channelHead.Version;
 
         if (SemVer.Compare(targetVersion, ctx.InstalledVersion) <= 0)
-            return new ResolvedUpdatePlan("up_to_date", ctx.InstalledVersion, TargetVersion: targetVersion, InstallKind: ctx.InstallKind, CanSelfUpdate: !IsOsPackageInstall(ctx.InstallKind));
-
-        if (ctx.RolledBackVersions is { Count: > 0 })
-        {
-            var maxRolledBack = ctx.RolledBackVersions.Keys.First();
-            foreach (var v in ctx.RolledBackVersions.Keys.Skip(1))
-            {
-                if (SemVer.Compare(v, maxRolledBack) > 0)
-                    maxRolledBack = v;
-            }
-            if (SemVer.Compare(targetVersion, maxRolledBack) <= 0)
-                return new ResolvedUpdatePlan("suppressed_rolled_back", ctx.InstalledVersion, TargetVersion: targetVersion, InstallKind: ctx.InstallKind);
-        }
+            return new ResolvedUpdatePlan("up_to_date", ctx.InstalledVersion, TargetVersion: targetVersion, InstallKind: ctx.InstallKind, CanSelfUpdate: !IsOsPackageInstall(ctx.InstallKind), PauseSurfaces: []);
 
         // Collect all releases in (installedVersion, targetVersion] sorted ascending by SemVer.
+        // On the stable "latest" channel, exclude prerelease manifests (e.g. 0.9.8-beta.1) so beta-only
+        // experiments never alter stable policy or migration classification.
+        var isLatestChannel = string.Equals(ctx.Channel, "latest", StringComparison.Ordinal);
         var range = feed.Releases
-            .Where(r => SemVer.Compare(r.Version, ctx.InstalledVersion) > 0 && SemVer.Compare(r.Version, targetVersion) <= 0)
+            .Where(r =>
+            {
+                if (SemVer.Compare(r.Version, ctx.InstalledVersion) <= 0 || SemVer.Compare(r.Version, targetVersion) > 0)
+                    return false;
+                if (isLatestChannel && SemVer.TryParse(r.Version, out var sv) && sv.Prerelease.Length > 0)
+                    return false;
+                return true;
+            })
             .OrderBy(r => r.Version, Comparer<string>.Create(SemVer.Compare))
             .ToList();
 
@@ -116,6 +116,8 @@ public static class UpdateUrgencyResolver
         var pausePeerListener = false;
         string? securityScope = null;
         string? advisoryId = null;
+        string? securityRequiredVersion = null;
+        var pauseSurfaces = new List<string>();
         string? manualReason = null;
         var manualCommand = PackageManagerUpgradeCommand(ctx.InstallKind, ctx.PackageName);
         MergedMigrationMeta? migrationMeta = null;
@@ -129,6 +131,13 @@ public static class UpdateUrgencyResolver
 
         foreach (var r in range)
         {
+            // Apply platform filtering BEFORE any release-specific policy (including manualInstallBelowVersion).
+            var platformApplies = r.Platforms.Contains("all", StringComparer.Ordinal)
+                || r.Platforms.Contains(ctx.TargetRid, StringComparer.Ordinal);
+            if (!platformApplies) continue;
+
+            applicable.Add(r);
+
             if (r.ManualInstallBelowVersion is not null
                 && SemVer.Compare(ctx.InstalledVersion, r.ManualInstallBelowVersion) < 0)
             {
@@ -136,21 +145,19 @@ public static class UpdateUrgencyResolver
                 manualReason = r.ManualReason ?? manualReason;
             }
 
-            var platformApplies = r.Platforms.Contains("all", StringComparer.Ordinal)
-                || r.Platforms.Contains(ctx.TargetRid, StringComparer.Ordinal);
-            if (!platformApplies) continue;
-
-            applicable.Add(r);
-
-            if (r.Category == "migration")
+            // Any applicable release carrying migration metadata or category == "migration" enforces backup & .prev retention,
+            // independent of its UI category (e.g. a "manual" release with a schema migration).
+            if (r.Category == "migration" || r.Migration is not null)
             {
                 requiresMigrationSnapshot = true;
                 requiresPrevBinaryRetention = true;
-                effectiveCategory = MaxCategory(effectiveCategory, "migration");
+                if (r.Category == "migration")
+                    effectiveCategory = MaxCategory(effectiveCategory, "migration");
                 if (r.Migration is not null)
                     migrationMeta = MergeMigration(migrationMeta, r.Migration);
             }
-            else if (r.Category == "security" && r.Security is not null)
+
+            if (r.Category == "security" && r.Security is not null)
             {
                 var scope = r.Security.Scope;
                 var active = scope == "always"
@@ -161,8 +168,15 @@ public static class UpdateUrgencyResolver
                     effectiveCategory = MaxCategory(effectiveCategory, "security");
                     securityScope = scope;
                     if (r.Security.AdvisoryId is not null) advisoryId = r.Security.AdvisoryId;
-                    if (r.Security.PauseSurfaceUntilUpdated && scope is "node" or "always")
-                        pausePeerListener = true;
+                    if (r.Security.PauseSurfaceUntilUpdated)
+                    {
+                        if (!pauseSurfaces.Contains(scope, StringComparer.Ordinal))
+                            pauseSurfaces.Add(scope);
+                        if (securityRequiredVersion is null || SemVer.Compare(r.Version, securityRequiredVersion) > 0)
+                            securityRequiredVersion = r.Version;
+                        if (scope is "node" or "always")
+                            pausePeerListener = true;
+                    }
                 }
                 else
                 {
@@ -172,6 +186,31 @@ public static class UpdateUrgencyResolver
             else if (r.Category == "recommended")
             {
                 effectiveCategory = MaxCategory(effectiveCategory, "recommended");
+            }
+        }
+
+        // Evaluate rollback suppression AFTER active security pauses so suppression never reopens a paused surface.
+        if (ctx.RolledBackVersions is { Count: > 0 })
+        {
+            var maxRolledBack = ctx.RolledBackVersions.Keys.First();
+            foreach (var v in ctx.RolledBackVersions.Keys.Skip(1))
+            {
+                if (SemVer.Compare(v, maxRolledBack) > 0)
+                    maxRolledBack = v;
+            }
+            if (SemVer.Compare(targetVersion, maxRolledBack) <= 0)
+            {
+                return new ResolvedUpdatePlan(
+                    Action: "suppressed_rolled_back",
+                    InstalledVersion: ctx.InstalledVersion,
+                    TargetVersion: targetVersion,
+                    SecurityScope: securityScope,
+                    AdvisoryId: advisoryId,
+                    PausePeerListenerUntilUpdated: pausePeerListener,
+                    InstallKind: ctx.InstallKind,
+                    ApplicableReleases: applicable,
+                    SecurityRequiredVersion: securityRequiredVersion,
+                    PauseSurfaces: pauseSurfaces);
             }
         }
 
@@ -208,7 +247,9 @@ public static class UpdateUrgencyResolver
             ManualCommand: manualCommand,
             MigrationMeta: migrationMeta,
             Artifact: artifact,
-            ApplicableReleases: applicable);
+            ApplicableReleases: applicable,
+            SecurityRequiredVersion: securityRequiredVersion,
+            PauseSurfaces: pauseSurfaces);
     }
 
     static string MaxCategory(string current, string candidate) =>
