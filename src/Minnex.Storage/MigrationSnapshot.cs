@@ -1106,6 +1106,10 @@ public static partial class MigrationSnapshot
         for (var i = 0; i < manifest.Files.Count; i++)
         {
             var entry = manifest.Files[i];
+            if (protectedFilter.IsProtectedFile(entry.RelativePath))
+            {
+                continue;
+            }
             var srcPath = CombineRelativePosix(options.SnapshotDir, entry.RelativePath);
             var dstPath = CombineRelativePosix(options.DataDir, entry.RelativePath);
             var dstParent = Path.GetDirectoryName(dstPath)!;

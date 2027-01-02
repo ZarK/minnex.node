@@ -87,6 +87,9 @@ public sealed partial record StorageContract
     [GeneratedRegex(@"^migration-rollback-[0-9]{8}T[0-9]{6}Z(?:-[0-9a-f]{4})?\.log$")]
     private static partial Regex RollbackLogFilePattern();
 
+    [GeneratedRegex(@"^locks/[0-9a-f]{16}\.lock$")]
+    private static partial Regex AppLockRelFilePattern();
+
     /// <summary>
     /// Validates a relative POSIX path inside <c>paths.data</c> (no leading/trailing slash, no backslashes,
     /// no drive prefix, no <c>.</c> or <c>..</c> segments, no NUL bytes).
@@ -491,6 +494,7 @@ public sealed partial record StorageContract
             "migration.lock",
         };
         readonly HashSet<string> _protectedAncestors = new(StringComparer.Ordinal);
+        readonly bool _protectRootLocks;
         readonly bool _protectRootRollbackLogs;
 
         public ProtectedPathFilter(string dataDir, string? stateDir = null, string? logsDir = null, string? app = null)
@@ -498,11 +502,16 @@ public sealed partial record StorageContract
             var dataFull = NormalizeFullDir(dataDir);
             var comp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
-            // Always protect the app lock path at <dataDir>/locks/<hash>.lock when stateDir is absent or equals dataDir.
+            // Always protect app lock paths at <dataDir>/locks/<16hex>.lock when stateDir is absent or equals dataDir.
             var stateSameAsData = stateDir is null || string.Equals(dataFull, NormalizeFullDir(stateDir), comp);
-            if (!string.IsNullOrEmpty(app) && stateSameAsData)
+            if (stateSameAsData)
             {
-                AddExactFile(ToRelativePosixIfInside(dataFull, MinnexStorage.AppLockPath(app, dataFull, dataFull), comp));
+                _protectRootLocks = true;
+                _protectedAncestors.Add("locks");
+                if (!string.IsNullOrEmpty(app))
+                {
+                    AddExactFile(ToRelativePosixIfInside(dataFull, MinnexStorage.AppLockPath(app, dataFull, dataFull), comp));
+                }
             }
             else if (stateDir is not null)
             {
@@ -601,6 +610,8 @@ public sealed partial record StorageContract
                 return true;
             if (relFile.StartsWith($"{MigrationJournal.FileName}.", StringComparison.Ordinal)
                 && !relFile.Contains('/'))
+                return true;
+            if (_protectRootLocks && AppLockRelFilePattern().IsMatch(relFile))
                 return true;
             if (_protectRootRollbackLogs && !relFile.Contains('/') && RollbackLogFilePattern().IsMatch(relFile))
                 return true;

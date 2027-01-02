@@ -1867,6 +1867,94 @@ public sealed class MigrationSnapshotTests : IDisposable
         Assert.True(File.Exists(MigrationSnapshot.JournalPath(nestedPaths.State)));
         Assert.NotNull(nestedRes.RollbackLogPath);
         Assert.True(File.Exists(nestedRes.RollbackLogPath!));
+
+        // Verify consecutive migrations with nested stateDir/logsDir inside dataDir (migration 1 commits,
+        // migration 2 fails & rolls back) never capture state/migration-journal.json in manifest.Files!
+        var nested2Root = Path.Combine(root, "sec5-nested-consecutive");
+        var nested2Paths = new MigrationPaths(
+            Data: nested2Root,
+            State: Path.Combine(nested2Root, "state"),
+            Logs: Path.Combine(nested2Root, "logs"));
+        Directory.CreateDirectory(nested2Paths.Data);
+        Directory.CreateDirectory(nested2Paths.State);
+        Directory.CreateDirectory(nested2Paths.Logs);
+        await File.WriteAllTextAsync(Path.Combine(nested2Paths.Data, "note.md"), "V1-DATA\n");
+
+        var mig1 = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "study",
+            Paths = nested2Paths,
+            Contract = contract,
+            FromVersion = "0.9.6",
+            ToVersion = "0.9.7",
+            ForceStreamingFallback = true,
+            MigrateAsync = async (ctx, ct) =>
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "V2-COMMITTED\n", ct),
+        });
+        Assert.Equal(GuardedMigrationOutcome.Committed, mig1.Outcome);
+        Assert.DoesNotContain(mig1.Manifest.Files, f => f.RelativePath.StartsWith("state/", StringComparison.Ordinal));
+
+        var mig2 = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "study",
+            Paths = nested2Paths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            ForceStreamingFallback = true,
+            MigrateAsync = async (ctx, ct) =>
+            {
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "V3-CORRUPTED\n", ct);
+                throw new InvalidOperationException("migration 2 failed");
+            },
+        });
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, mig2.Outcome);
+        Assert.DoesNotContain(mig2.Manifest.Files, f => f.RelativePath.StartsWith("state/", StringComparison.Ordinal));
+        Assert.DoesNotContain(mig2.Manifest.Files, f => f.RelativePath.StartsWith("logs/", StringComparison.Ordinal));
+        Assert.Equal("V2-COMMITTED\n", await File.ReadAllTextAsync(Path.Combine(nested2Paths.Data, "note.md")));
+
+        // Verify SkipAppLock=false when stateDir == dataDir never snapshots or leaves behind locks/<hash>.lock!
+        var lockSharedRoot = Path.Combine(root, "sec5-applock-shared");
+        Directory.CreateDirectory(lockSharedRoot);
+        var lockSharedPaths = new MigrationPaths(Data: lockSharedRoot, State: lockSharedRoot, Logs: lockSharedRoot);
+        await File.WriteAllTextAsync(Path.Combine(lockSharedRoot, "note.md"), "LOCK-SAFE-ORIG\n");
+
+        var lockCrash = await Assert.ThrowsAsync<MigrationFailpointException>(() =>
+            MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+            {
+                App = "study",
+                Paths = lockSharedPaths,
+                Contract = contract,
+                FromVersion = "0.9.7",
+                ToVersion = "0.9.8",
+                SkipAppLock = false,
+                ForceStreamingFallback = true,
+                OnFailpoint = (fp, _) =>
+                {
+                    if (fp == FailpointBarrier.DuringRollbackCopy)
+                        throw new MigrationFailpointException(fp);
+                    return Task.CompletedTask;
+                },
+                MigrateAsync = async (ctx, ct) =>
+                {
+                    Assert.DoesNotContain(ctx.Manifest.Files, f => f.RelativePath.StartsWith("locks/", StringComparison.Ordinal));
+                    await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "LOCK-CORRUPT\n", ct);
+                    throw new InvalidOperationException("fail under live app lock");
+                },
+            }));
+        Assert.Equal(FailpointBarrier.DuringRollbackCopy, lockCrash.Failpoint);
+
+        var lockRecovered = await MigrationSnapshot.RecoverPendingMigrationOnBootAsync(new RecoverPendingMigrationOptions
+        {
+            App = "study",
+            Paths = lockSharedPaths,
+            SkipAppLock = false,
+            ForceStreamingFallback = true,
+        });
+        Assert.NotEqual(MigrationRecoveryOutcome.None, lockRecovered.Outcome);
+        Assert.Equal("LOCK-SAFE-ORIG\n", await File.ReadAllTextAsync(Path.Combine(lockSharedRoot, "note.md")));
+        var lockFilePath = MinnexStorage.AppLockPath("study", lockSharedPaths.Data, lockSharedPaths.State);
+        Assert.False(File.Exists(lockFilePath), "App lock file must be cleanly released without being overwritten by rollback!");
     }
 
     [Fact]
