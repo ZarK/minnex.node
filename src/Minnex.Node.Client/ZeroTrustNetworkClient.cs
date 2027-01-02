@@ -136,10 +136,6 @@ public sealed partial class NodeApi
         return SecurityPolicy.FromJson(json);
     }
 
-    /// <summary>Atomically merges a scoped partial patch onto the host's zero-trust policy (<c>PATCH /v1/network/policy</c>).</summary>
-    public Task<SecurityPolicy> PatchNetworkPolicyAsync(JsonObject patch, CancellationToken ct = default) =>
-        PatchPolicyAsync(patch, ct);
-
     /// <summary>
     /// Atomically updates or removes a single <c>capabilities.shareApps[shareKey]</c> entry (and optional transport
     /// or computerName fields) via <c>PATCH /v1/network/policy</c> without touching any other app shares or capabilities.

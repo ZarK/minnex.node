@@ -63,6 +63,8 @@ public sealed class NetworkGatewayService : IAsyncDisposable
     readonly bool _ownsCancellationHub;
     readonly TimeSpan _tailscaleWatchdogInterval;
     readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    readonly Dictionary<string, long> _shareGenerationFloors = new(StringComparer.Ordinal);
+    readonly Dictionary<string, long> _peerGenerationFloors = new(StringComparer.Ordinal);
 
     NodeSettings _settings;
     WebApplication? _gatewayApp;
@@ -145,6 +147,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             _time,
             onWindowOpened: _ => StartMdnsIfListening(),
             onWindowClosed: () => _mdns.Stop());
+        RecordGenerationFloorsLocked(CurrentPolicy);
     }
 
     public NetworkStateStore StateStore { get; }
@@ -292,7 +295,9 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         await _lifecycleGate.WaitAsync(ct);
         try
         {
-            var merged = ZeroTrustPolicy.ApplyPatch(CurrentPolicy, patchBody);
+            var current = CurrentPolicy;
+            RecordGenerationFloorsLocked(current);
+            var merged = ZeroTrustPolicy.ApplyPatch(current, patchBody, _shareGenerationFloors, _peerGenerationFloors);
             string? computerName = null;
             if (patchBody.TryGetPropertyValue("computerName", out var cnNode)
                 && cnNode is not null
@@ -301,6 +306,57 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 computerName = NetworkStateStore.ValidateComputerName(cnNode.GetValue<string>());
             }
             return await ApplyPolicyTransactionLockedAsync(merged, computerName, ct);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Atomically enables <c>sendCompute</c> and records or rotates the conservative default outbound peer privacy
+    /// policy (<c>photos</c> + <c>media_vision</c>) under <c>_lifecycleGate</c>, advancing <c>PeerGeneration</c>
+    /// monotonically on every pairing or re-pairing without touching sibling app shares or capabilities.
+    /// </summary>
+    public async Task<SecurityPolicy> RecordPairedOutboundPeerAsync(
+        string peerId,
+        string label,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(peerId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(label);
+        await _lifecycleGate.WaitAsync(ct);
+        try
+        {
+            var current = CurrentPolicy;
+            RecordGenerationFloorsLocked(current);
+            var prevGen = current.OutboundPeers.TryGetValue(peerId, out var prevPeer)
+                ? prevPeer.PeerGeneration
+                : (_peerGenerationFloors.TryGetValue(peerId, out var floor) ? floor : 0);
+            if (prevGen >= ZeroTrustPolicy.MaxPolicyGeneration)
+                throw new GatewayPolicyException(400, "invalid_policy", $"peerGeneration overflow on outboundPeer '{peerId}'.");
+
+            var peerPatch = new JsonObject
+            {
+                ["capabilities"] = new JsonObject
+                {
+                    ["sendCompute"] = new JsonObject { ["enabled"] = true },
+                },
+                ["outboundPeers"] = new JsonObject
+                {
+                    [peerId] = new JsonObject
+                    {
+                        ["peerId"] = peerId,
+                        ["label"] = label,
+                        ["enabled"] = true,
+                        ["allowedApps"] = new JsonArray("photos"),
+                        ["allowedDataCategories"] = new JsonArray(DataCategories.MediaVision),
+                        ["peerGeneration"] = prevGen + 1,
+                    },
+                },
+            };
+            var merged = ZeroTrustPolicy.ApplyPatch(current, peerPatch, _shareGenerationFloors, _peerGenerationFloors);
+            return await ApplyPolicyTransactionLockedAsync(merged, computerName: null, ct);
         }
         finally
         {
@@ -566,7 +622,12 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         }
 
         var previousPolicy = CurrentPolicy;
-        var nextPolicy = NormalizePolicyGenerations(previousPolicy, requestedPolicy);
+        RecordGenerationFloorsLocked(previousPolicy);
+        var nextPolicy = ZeroTrustPolicy.NormalizeGenerations(
+            previousPolicy,
+            requestedPolicy,
+            _shareGenerationFloors,
+            _peerGenerationFloors);
         var isRestriction = ZeroTrustPolicy.IsRestrictionTransition(previousPolicy, nextPolicy);
         var shouldRun = ZeroTrustPolicy.ShouldRunHttpsListener(nextPolicy);
 
@@ -585,6 +646,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                     await StopGatewayLockedAsync();
                     _lastError = bindRes.Code ?? "tailscale_interface_unavailable";
                     lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+                    RecordGenerationFloorsLocked(nextPolicy);
                     try { _saveSettings(_settings, _paths.Data); } catch { /* live state stays fail-closed */ }
                 }
                 throw new GatewayPolicyException(
@@ -599,6 +661,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         if (!shouldRun)
         {
             lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+            RecordGenerationFloorsLocked(nextPolicy);
             ApplyCapabilityRevocationSideEffects(previousPolicy, nextPolicy, nextShouldRun: false);
             Pairing.CloseWindow();
             _cancellationHub.CancelAllInboundGateway();
@@ -641,6 +704,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 if (computerName is not null)
                     StateStore.CommitGatewayState(computerName: computerName);
                 _saveSettings(_settings, _paths.Data);
+                RecordGenerationFloorsLocked(nextPolicy);
                 _lastError = null;
                 UpdateTailscaleMonitorLocked(nextPolicy);
                 return nextPolicy;
@@ -651,6 +715,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 // when saveSettings fails during a restriction (e.g. disabling a share or tightening privacy)!
                 if (isRestriction)
                 {
+                    RecordGenerationFloorsLocked(nextPolicy);
                     _lastError = "settings_save_failed";
                 }
                 else
@@ -690,6 +755,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             StateStore.CommitGatewayState(computerName: computerName, gatewayPort: started.Port);
             lock (_settings.Gate) _settings.SecurityPolicy = committedPolicy;
             _saveSettings(_settings, _paths.Data);
+            RecordGenerationFloorsLocked(committedPolicy);
 
             InstallStartedListenerLocked(started, committedPolicy);
             _lastError = null;
@@ -712,6 +778,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 // Finding 11 restriction safety: NEVER restart the broader previous listener or revert to previousPolicy!
                 // Keep restricted policy active and networking stopped (listening: false) with factual error.
                 lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+                RecordGenerationFloorsLocked(nextPolicy);
                 throw;
             }
 
@@ -816,7 +883,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 else if (!nextPeer!.Enabled
                     || !prevPeer!.AllowedApps.Equals(nextPeer.AllowedApps)
                     || !prevPeer.AllowedDataCategories.Equals(nextPeer.AllowedDataCategories)
-                    || !SameStringSet(prevPeer.DeniedDataCategories, nextPeer.DeniedDataCategories)
+                    || !ZeroTrustPolicy.SameStringSet(prevPeer.DeniedDataCategories, nextPeer.DeniedDataCategories)
                     || nextPeer.PeerGeneration != prevPeer.PeerGeneration)
                 {
                     _cancellationHub.CancelAndRotateOutboundPeer(peerId);
@@ -828,78 +895,18 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             Pairing.CloseWindow();
     }
 
-    static bool SameStringSet(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    void RecordGenerationFloorsLocked(SecurityPolicy policy)
     {
-        var countA = a?.Count ?? 0;
-        var countB = b?.Count ?? 0;
-        if (countA != countB) return false;
-        if (countA == 0) return true;
-        var setA = new HashSet<string>(a!, StringComparer.Ordinal);
-        return setA.SetEquals(b!);
-    }
-
-    static SecurityPolicy NormalizePolicyGenerations(SecurityPolicy previous, SecurityPolicy requested)
-    {
-        var shares = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal);
-        foreach (var (key, entry) in requested.Capabilities.ShareApps)
+        foreach (var (key, entry) in policy.Capabilities.ShareApps)
         {
-            if (previous.Capabilities.ShareApps.TryGetValue(key, out var prev))
-            {
-                if ((prev.Enabled != entry.Enabled || prev.AllowEdits != entry.AllowEdits)
-                    && entry.ShareGeneration <= prev.ShareGeneration)
-                {
-                    shares[key] = entry with { ShareGeneration = prev.ShareGeneration + 1 };
-                }
-                else if (entry.ShareGeneration < prev.ShareGeneration)
-                {
-                    shares[key] = entry with { ShareGeneration = prev.ShareGeneration };
-                }
-                else
-                {
-                    shares[key] = entry;
-                }
-            }
-            else
-            {
-                shares[key] = entry;
-            }
+            if (!_shareGenerationFloors.TryGetValue(key, out var prev) || entry.ShareGeneration > prev)
+                _shareGenerationFloors[key] = entry.ShareGeneration;
         }
-
-        var peers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal);
-        foreach (var (peerId, entry) in requested.OutboundPeers)
+        foreach (var (peerId, peer) in policy.OutboundPeers)
         {
-            if (previous.OutboundPeers.TryGetValue(peerId, out var prev))
-            {
-                if ((prev.Enabled != entry.Enabled
-                        || !prev.AllowedApps.Equals(entry.AllowedApps)
-                        || !prev.AllowedDataCategories.Equals(entry.AllowedDataCategories)
-                        || !SameStringSet(prev.DeniedDataCategories, entry.DeniedDataCategories))
-                    && entry.PeerGeneration <= prev.PeerGeneration)
-                {
-                    peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration + 1 };
-                }
-                else if (entry.PeerGeneration < prev.PeerGeneration)
-                {
-                    peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration };
-                }
-                else
-                {
-                    peers[peerId] = entry;
-                }
-            }
-            else
-            {
-                peers[peerId] = entry;
-            }
+            if (!_peerGenerationFloors.TryGetValue(peerId, out var prev) || peer.PeerGeneration > prev)
+                _peerGenerationFloors[peerId] = peer.PeerGeneration;
         }
-
-        var nextVersion = previous.PolicyVersion + 1;
-        return requested with
-        {
-            PolicyVersion = nextVersion,
-            Capabilities = requested.Capabilities with { ShareApps = shares },
-            OutboundPeers = peers,
-        };
     }
 
     static IReadOnlyList<ApprovedGrantTemplate> ResolveAndValidateInviteGrants(

@@ -212,24 +212,88 @@ public sealed class ZeroTrustPolicyPatchTests
     }
 
     [Fact]
-    public void ApplyPatch_expectedPolicyVersion_mismatch_throws_409_policy_version_conflict()
+    public void ApplyPatch_expectedPolicyVersion_mismatch_throws_409_even_when_stale_patch_conflicts_cross_field()
     {
-        var current = SeedPolicy(); // PolicyVersion == 3
-        var stalePatch = JsonNode.Parse("""
+        var v3 = SeedPolicy(); // PolicyVersion == 3, both tlsCertPath and tlsKeyPath set
+
+        // Another writer clears both TLS paths first -> PolicyVersion becomes 4.
+        var v4 = ZeroTrustPolicy.ApplyPatch(v3, JsonNode.Parse("""
         {
-          "expectedPolicyVersion": 2,
-          "capabilities": {
-            "allowRemoteAdmin": { "enabled": false }
+          "transport": {
+            "tlsCertPath": null,
+            "tlsKeyPath": null
+          }
+        }
+        """)!.AsObject());
+        Assert.Equal(4, v4.PolicyVersion);
+        Assert.Null(v4.Transport.TlsCertPath);
+        Assert.Null(v4.Transport.TlsKeyPath);
+
+        // Stale writer built against v3 updates only tlsKeyPath with expectedPolicyVersion: 3.
+        // Merged onto v4, tlsCertPath would be null while tlsKeyPath is non-null, so expectedPolicyVersion
+        // MUST be checked first and report 409 policy_version_conflict (retryable) rather than 400 invalid_policy!
+        var staleCrossFieldPatch = JsonNode.Parse("""
+        {
+          "expectedPolicyVersion": 3,
+          "transport": {
+            "tlsKeyPath": "/etc/minnex/rotated-key.pem"
           }
         }
         """)!.AsObject();
 
-        var ex = Assert.Throws<ZeroTrustPolicyException>(() => ZeroTrustPolicy.ApplyPatch(current, stalePatch));
+        var ex = Assert.Throws<ZeroTrustPolicyException>(() => ZeroTrustPolicy.ApplyPatch(v4, staleCrossFieldPatch));
         Assert.Equal(409, ex.Status);
         Assert.Equal("policy_version_conflict", ex.Code);
         Assert.Equal("expectedPolicyVersion", ex.Field);
-        Assert.True(current.Capabilities.AllowRemoteAdmin.Enabled);
-        Assert.Equal(3, current.PolicyVersion);
+        Assert.Null(v4.Transport.TlsKeyPath);
+        Assert.Equal(4, v4.PolicyVersion);
+    }
+
+    [Fact]
+    public void ApplyPatch_with_generation_floors_advances_generations_across_remove_and_readd()
+    {
+        var current = SeedPolicy(); // photos: ShareGeneration 2, peer_alpha: PeerGeneration 5
+        var shareFloors = new Dictionary<string, long>(StringComparer.Ordinal) { ["photos"] = 2 };
+        var peerFloors = new Dictionary<string, long>(StringComparer.Ordinal) { ["peer_alpha"] = 5 };
+
+        var removed = ZeroTrustPolicy.ApplyPatch(
+            current,
+            JsonNode.Parse("""
+            {
+              "capabilities": { "shareApps": { "photos": null } },
+              "outboundPeers": { "peer_alpha": null }
+            }
+            """)!.AsObject(),
+            shareFloors,
+            peerFloors);
+        Assert.False(removed.Capabilities.ShareApps.ContainsKey("photos"));
+        Assert.False(removed.OutboundPeers.ContainsKey("peer_alpha"));
+
+        var readded = ZeroTrustPolicy.ApplyPatch(
+            removed,
+            JsonNode.Parse("""
+            {
+              "capabilities": {
+                "shareApps": {
+                  "photos": { "enabled": true, "app": "photos", "allowEdits": false }
+                }
+              },
+              "outboundPeers": {
+                "peer_alpha": {
+                  "peerId": "peer_alpha",
+                  "label": "Studio GPU",
+                  "enabled": true,
+                  "allowedApps": ["photos"],
+                  "allowedDataCategories": ["media_vision"]
+                }
+              }
+            }
+            """)!.AsObject(),
+            shareFloors,
+            peerFloors);
+
+        Assert.Equal(3, readded.Capabilities.ShareApps["photos"].ShareGeneration);
+        Assert.Equal(6, readded.OutboundPeers["peer_alpha"].PeerGeneration);
     }
 
     [Theory]
@@ -248,11 +312,13 @@ public sealed class ZeroTrustPolicyPatchTests
     [InlineData("""{"capabilities":{"shareApps":{"__proto__":null}}}""", 400, "invalid_policy")]
     [InlineData("""{"capabilities":{"shareApps":{"photos":{"enabled":true,"app":"photos","allowEdits":false,"unknown":1}}}}""", 400, "invalid_policy")]
     [InlineData("""{"capabilities":{"shareApps":{"photos":{"enabled":true,"app":"photos","allowEdits":false,"shareGeneration":0}}}}""", 400, "invalid_policy")]
+    [InlineData("""{"capabilities":{"shareApps":{"photos":{"enabled":true,"app":"photos","allowEdits":false,"shareGeneration":9223372036854775807}}}}""", 400, "invalid_policy")]
     [InlineData("""{"transport":{"requireHttps":false}}""", 400, "https_required")]
     [InlineData("""{"transport":{"unknownTransportKey":true}}""", 400, "invalid_policy")]
     [InlineData("""{"transport":{"tlsCertPath":null}}""", 400, "invalid_policy")]
     [InlineData("""{"outboundPeers":{"__proto__":null}}""", 400, "invalid_policy")]
     [InlineData("""{"outboundPeers":{"peer_alpha":{"peerId":"peer_alpha","label":"X","enabled":true,"allowedApps":"*","allowedDataCategories":"*","extra":1}}}""", 400, "invalid_policy")]
+    [InlineData("""{"outboundPeers":{"peer_alpha":{"peerId":"peer_alpha","label":"X","enabled":true,"allowedApps":"*","allowedDataCategories":"*","peerGeneration":9223372036854775807}}}""", 400, "invalid_policy")]
     [InlineData("""{"computerName":"   "}""", 400, "invalid_policy")]
     public void ApplyPatch_rejects_unknown_keys_invalid_types_and_requireHttps_false_fail_closed(
         string patchJson,

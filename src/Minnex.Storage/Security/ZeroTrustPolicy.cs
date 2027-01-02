@@ -770,6 +770,12 @@ public static partial class ZeroTrustPolicy
     const int MinUnprivilegedPort = 1024;
     const int MaxPort = 65535;
 
+    /// <summary>
+    /// Upper bound for persisted <c>shareGeneration</c> and <c>peerGeneration</c> values so subsequent
+    /// permission-narrowing or revocation transitions can always increment monotonically without 64-bit overflow.
+    /// </summary>
+    public const long MaxPolicyGeneration = long.MaxValue / 2;
+
     [GeneratedRegex("^[a-z][a-z0-9]*$")]
     private static partial Regex AppIdRegex();
 
@@ -1934,8 +1940,8 @@ public static partial class ZeroTrustPolicy
                 throw new ZeroTrustPolicyException($"Invalid libraryId in shareApps['{key}'].", $"capabilities.shareApps.{key}.libraryId");
             if (!string.Equals(entry.Key, key, StringComparison.Ordinal))
                 throw new ZeroTrustPolicyException($"shareApps key '{key}' does not match entry app/libraryId '{entry.Key}'.", $"capabilities.shareApps.{key}");
-            if (entry.ShareGeneration < 1)
-                throw new ZeroTrustPolicyException($"shareGeneration must be >= 1 in shareApps['{key}'].", $"capabilities.shareApps.{key}.shareGeneration");
+            if (entry.ShareGeneration < 1 || entry.ShareGeneration > MaxPolicyGeneration)
+                throw new ZeroTrustPolicyException($"shareGeneration must be between 1 and {MaxPolicyGeneration} in shareApps['{key}'].", $"capabilities.shareApps.{key}.shareGeneration");
         }
 
         if (!policy.Transport.RequireHttps)
@@ -1969,8 +1975,8 @@ public static partial class ZeroTrustPolicy
                         throw new ZeroTrustPolicyException($"Duplicate data category '{denied}' in outboundPeers.{peerKey}.deniedDataCategories.", $"outboundPeers.{peerKey}.deniedDataCategories");
                 }
             }
-            if (peer.PeerGeneration < 1)
-                throw new ZeroTrustPolicyException($"peerGeneration must be >= 1 on outboundPeer '{peerKey}'.", $"outboundPeers.{peerKey}.peerGeneration");
+            if (peer.PeerGeneration < 1 || peer.PeerGeneration > MaxPolicyGeneration)
+                throw new ZeroTrustPolicyException($"peerGeneration must be between 1 and {MaxPolicyGeneration} on outboundPeer '{peerKey}'.", $"outboundPeers.{peerKey}.peerGeneration");
         }
     }
 
@@ -2200,9 +2206,16 @@ public static partial class ZeroTrustPolicy
         return policy;
     }
 
-    /// <summary>Parses a single <see cref="OutboundPeerPolicy"/> from JSON.</summary>
-    public static OutboundPeerPolicy ParseOutboundPeerPolicy(JsonObject obj, string prefix = "peer")
+    /// <summary>
+    /// Parses a single <see cref="OutboundPeerPolicy"/> from JSON. When <paramref name="defaultPeerGeneration"/>
+    /// is provided (for <c>PATCH</c> entries), an omitted or null <c>peerGeneration</c> defaults to that value.
+    /// </summary>
+    public static OutboundPeerPolicy ParseOutboundPeerPolicy(
+        JsonObject obj,
+        string prefix = "peer",
+        long? defaultPeerGeneration = null)
     {
+        ArgumentNullException.ThrowIfNull(obj);
         RejectUnknownKeys(obj, OutboundPeerKeys, prefix);
         var peerId = ReadRequiredString(obj, "peerId", prefix);
         var label = ReadRequiredString(obj, "label", prefix);
@@ -2214,17 +2227,122 @@ public static partial class ZeroTrustPolicy
         {
             deniedCats = ReadUniqueStringArray(obj, "deniedDataCategories", prefix, DataCategories.IsValid, "must be a canonical data category");
         }
-        var peerGen = ReadRequiredLong(obj, "peerGeneration", prefix);
+
+        long peerGen;
+        if (defaultPeerGeneration is { } fallbackGen
+            && (!obj.TryGetPropertyValue("peerGeneration", out var pgNode) || pgNode is null || pgNode.GetValueKind() == JsonValueKind.Null))
+        {
+            peerGen = fallbackGen;
+        }
+        else
+        {
+            peerGen = ReadRequiredLong(obj, "peerGeneration", prefix);
+        }
+
+        if (peerGen < 1 || peerGen > MaxPolicyGeneration)
+        {
+            throw new ZeroTrustPolicyException(
+                $"peerGeneration must be between 1 and {MaxPolicyGeneration} on {prefix}.",
+                $"{prefix}.peerGeneration");
+        }
+
         return new OutboundPeerPolicy(peerId, label, enabled, allowedApps, allowedCats, deniedCats, peerGen);
+    }
+
+    /// <summary>
+    /// Normalizes <c>PolicyVersion</c> (<c>previous.PolicyVersion + 1</c>), <c>ShareGeneration</c>, and
+    /// <c>PeerGeneration</c> monotonically across a policy transition from <paramref name="previous"/> to
+    /// <paramref name="requested"/>. Optional <paramref name="shareGenerationFloors"/> and
+    /// <paramref name="peerGenerationFloors"/> retain high-water marks for keys removed and later re-added.
+    /// </summary>
+    public static SecurityPolicy NormalizeGenerations(
+        SecurityPolicy previous,
+        SecurityPolicy requested,
+        IReadOnlyDictionary<string, long>? shareGenerationFloors = null,
+        IReadOnlyDictionary<string, long>? peerGenerationFloors = null)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(requested);
+
+        var shares = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal);
+        foreach (var (key, entry) in requested.Capabilities.ShareApps)
+        {
+            long minGen = 1;
+            if (previous.Capabilities.ShareApps.TryGetValue(key, out var prev))
+            {
+                minGen = (prev.Enabled != entry.Enabled || prev.AllowEdits != entry.AllowEdits)
+                    ? IncrementGeneration(prev.ShareGeneration, $"capabilities.shareApps.{key}.shareGeneration")
+                    : prev.ShareGeneration;
+                if (shareGenerationFloors is not null && shareGenerationFloors.TryGetValue(key, out var floor) && floor > minGen)
+                    minGen = floor;
+            }
+            else if (shareGenerationFloors is not null && shareGenerationFloors.TryGetValue(key, out var removedFloor))
+            {
+                minGen = IncrementGeneration(removedFloor, $"capabilities.shareApps.{key}.shareGeneration");
+            }
+
+            shares[key] = entry.ShareGeneration < minGen
+                ? entry with { ShareGeneration = minGen }
+                : entry;
+        }
+
+        var peers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal);
+        foreach (var (peerId, entry) in requested.OutboundPeers)
+        {
+            long minGen = 1;
+            if (previous.OutboundPeers.TryGetValue(peerId, out var prev))
+            {
+                var permsChanged = prev.Enabled != entry.Enabled
+                    || !prev.AllowedApps.Equals(entry.AllowedApps)
+                    || !prev.AllowedDataCategories.Equals(entry.AllowedDataCategories)
+                    || !SameStringSet(prev.DeniedDataCategories, entry.DeniedDataCategories);
+                minGen = permsChanged
+                    ? IncrementGeneration(prev.PeerGeneration, $"outboundPeers.{peerId}.peerGeneration")
+                    : prev.PeerGeneration;
+                if (peerGenerationFloors is not null && peerGenerationFloors.TryGetValue(peerId, out var floor) && floor > minGen)
+                    minGen = floor;
+            }
+            else if (peerGenerationFloors is not null && peerGenerationFloors.TryGetValue(peerId, out var removedFloor))
+            {
+                minGen = IncrementGeneration(removedFloor, $"outboundPeers.{peerId}.peerGeneration");
+            }
+
+            peers[peerId] = entry.PeerGeneration < minGen
+                ? entry with { PeerGeneration = minGen }
+                : entry;
+        }
+
+        var nextVersion = previous.PolicyVersion < int.MaxValue
+            ? previous.PolicyVersion + 1
+            : throw new ZeroTrustPolicyException("policyVersion overflow.", "policyVersion");
+
+        return requested with
+        {
+            PolicyVersion = nextVersion,
+            Capabilities = requested.Capabilities with { ShareApps = shares },
+            OutboundPeers = peers,
+        };
+    }
+
+    static long IncrementGeneration(long generation, string field)
+    {
+        if (generation >= long.MaxValue)
+            throw new ZeroTrustPolicyException($"{field} overflow.", field);
+        return generation + 1;
     }
 
     /// <summary>
     /// Atomically merges a scoped partial patch object onto <paramref name="current"/> with fail-closed
     /// unknown-key rejection at every level, optional <c>expectedPolicyVersion</c> optimistic concurrency checking
-    /// (<c>409 policy_version_conflict</c>), monotonic <c>ShareGeneration</c>/<c>PeerGeneration</c>/<c>PolicyVersion</c>,
-    /// and full <see cref="ValidateSecurityPolicy"/> verification.
+    /// (<c>409 policy_version_conflict</c>), generation normalization via <see cref="NormalizeGenerations"/>
+    /// (monotonic relative to entries in <paramref name="current"/> and any supplied per-key floor maps for
+    /// previously removed entries), and full <see cref="ValidateSecurityPolicy"/> verification.
     /// </summary>
-    public static SecurityPolicy ApplyPatch(SecurityPolicy current, JsonObject? patchObj)
+    public static SecurityPolicy ApplyPatch(
+        SecurityPolicy current,
+        JsonObject? patchObj,
+        IReadOnlyDictionary<string, long>? shareGenerationFloors = null,
+        IReadOnlyDictionary<string, long>? peerGenerationFloors = null)
     {
         ArgumentNullException.ThrowIfNull(current);
         if (patchObj is null)
@@ -2329,25 +2447,16 @@ public static partial class ZeroTrustPolicy
                     if (entryObj.TryGetPropertyValue("shareGeneration", out var sgNode) && sgNode is not null && sgNode.GetValueKind() != JsonValueKind.Null)
                     {
                         shareGen = ReadRequiredLong(entryObj, "shareGeneration", $"capabilities.shareApps.{key}");
-                        if (shareGen < 1)
-                            throw new ZeroTrustPolicyException($"shareGeneration must be >= 1 in shareApps['{key}'].", $"capabilities.shareApps.{key}.shareGeneration");
+                        if (shareGen < 1 || shareGen > MaxPolicyGeneration)
+                        {
+                            throw new ZeroTrustPolicyException(
+                                $"shareGeneration must be between 1 and {MaxPolicyGeneration} in shareApps['{key}'].",
+                                $"capabilities.shareApps.{key}.shareGeneration");
+                        }
                     }
                     else
                     {
                         shareGen = prevEntry?.ShareGeneration ?? 1;
-                    }
-
-                    if (prevEntry is not null)
-                    {
-                        if (prevEntry.Enabled != enabled || prevEntry.AllowEdits != allowEdits)
-                        {
-                            if (shareGen <= prevEntry.ShareGeneration)
-                                shareGen = prevEntry.ShareGeneration + 1;
-                        }
-                        else if (shareGen < prevEntry.ShareGeneration)
-                        {
-                            shareGen = prevEntry.ShareGeneration;
-                        }
                     }
 
                     nextShares[key] = new ShareAppEntry(enabled, app, libraryId, allowEdits, shareGen);
@@ -2421,72 +2530,17 @@ public static partial class ZeroTrustPolicy
                 if (peerVal is not JsonObject peerObj)
                     throw new ZeroTrustPolicyException($"outboundPeers.{peerKey} must be an object or null.", $"outboundPeers.{peerKey}");
 
-                var prefix = $"outboundPeers.{peerKey}";
-                RejectUnknownKeys(peerObj, OutboundPeerKeys, prefix);
-                var peerId = ReadRequiredString(peerObj, "peerId", prefix);
-                var label = ReadRequiredString(peerObj, "label", prefix);
-                var enabled = ReadRequiredBool(peerObj, "enabled", prefix);
-                var allowedApps = ScopeAllowList.FromJson(peerObj["allowedApps"], $"{prefix}.allowedApps", IsValidAppId, "must be a valid app id");
-                var allowedCats = ScopeAllowList.FromJson(peerObj["allowedDataCategories"], $"{prefix}.allowedDataCategories", DataCategories.IsValid, "must be a canonical data category");
-                IReadOnlyList<string>? deniedCats = null;
-                if (peerObj["deniedDataCategories"] is not null && peerObj["deniedDataCategories"]!.GetValueKind() != JsonValueKind.Null)
-                {
-                    deniedCats = ReadUniqueStringArray(peerObj, "deniedDataCategories", prefix, DataCategories.IsValid, "must be a canonical data category");
-                }
-
                 current.OutboundPeers.TryGetValue(peerKey, out var prevPeer);
-                long peerGen;
-                if (peerObj.TryGetPropertyValue("peerGeneration", out var pgNode) && pgNode is not null && pgNode.GetValueKind() != JsonValueKind.Null)
-                {
-                    peerGen = ReadRequiredLong(peerObj, "peerGeneration", prefix);
-                    if (peerGen < 1)
-                        throw new ZeroTrustPolicyException($"peerGeneration must be >= 1 on outboundPeer '{peerKey}'.", $"{prefix}.peerGeneration");
-                }
-                else
-                {
-                    peerGen = prevPeer?.PeerGeneration ?? 1;
-                }
-
-                if (prevPeer is not null)
-                {
-                    var permsChanged = prevPeer.Enabled != enabled
-                        || !prevPeer.AllowedApps.Equals(allowedApps)
-                        || !prevPeer.AllowedDataCategories.Equals(allowedCats)
-                        || !SameStringSet(prevPeer.DeniedDataCategories, deniedCats);
-                    if (permsChanged)
-                    {
-                        if (peerGen <= prevPeer.PeerGeneration)
-                            peerGen = prevPeer.PeerGeneration + 1;
-                    }
-                    else if (peerGen < prevPeer.PeerGeneration)
-                    {
-                        peerGen = prevPeer.PeerGeneration;
-                    }
-                }
-
-                nextPeers[peerKey] = new OutboundPeerPolicy(peerId, label, enabled, allowedApps, allowedCats, deniedCats, peerGen);
+                nextPeers[peerKey] = ParseOutboundPeerPolicy(
+                    peerObj,
+                    $"outboundPeers.{peerKey}",
+                    defaultPeerGeneration: prevPeer?.PeerGeneration ?? 1);
             }
             outboundPeers = nextPeers;
         }
 
-        var nextVersion = current.PolicyVersion < int.MaxValue
-            ? current.PolicyVersion + 1
-            : throw new ZeroTrustPolicyException("policyVersion overflow.", "policyVersion");
-
-        var candidate = new SecurityPolicy(
-            Format: current.Format,
-            PolicyVersion: nextVersion,
-            Capabilities: new SecurityCapabilities(
-                RunLocal: current.Capabilities.RunLocal,
-                SendCompute: sendCompute,
-                AcceptCompute: acceptCompute,
-                ShareApps: shareApps,
-                AllowRemoteAdmin: allowRemoteAdmin),
-            Transport: transport,
-            OutboundPeers: outboundPeers);
-
-        candidate.Validate();
-
+        // Check expectedPolicyVersion BEFORE cross-field candidate validation so stale patches against a modified
+        // policy snapshot deterministically report 409 policy_version_conflict rather than 400 invalid_policy.
         if (expectedPolicyVersion is { } expected && expected != current.PolicyVersion)
         {
             throw new ZeroTrustPolicyException(
@@ -2496,10 +2550,25 @@ public static partial class ZeroTrustPolicy
                 "policy_version_conflict");
         }
 
-        return candidate;
+        var rawCandidate = new SecurityPolicy(
+            Format: current.Format,
+            PolicyVersion: current.PolicyVersion,
+            Capabilities: new SecurityCapabilities(
+                RunLocal: current.Capabilities.RunLocal,
+                SendCompute: sendCompute,
+                AcceptCompute: acceptCompute,
+                ShareApps: shareApps,
+                AllowRemoteAdmin: allowRemoteAdmin),
+            Transport: transport,
+            OutboundPeers: outboundPeers);
+
+        var normalized = NormalizeGenerations(current, rawCandidate, shareGenerationFloors, peerGenerationFloors);
+        normalized.Validate();
+        return normalized;
     }
 
-    static bool SameStringSet(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    /// <summary>Returns true iff <paramref name="a"/> and <paramref name="b"/> contain the exact same ordinal string set.</summary>
+    public static bool SameStringSet(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
     {
         var countA = a?.Count ?? 0;
         var countB = b?.Count ?? 0;

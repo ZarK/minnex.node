@@ -289,6 +289,26 @@ public class PairingHardeningTests
         await using var peer = await FakePeer.StartAsync(PeerMode.Honest);
         await using var host = await LocalHost.StartAsync(scratch);
 
+        // Seed an unrelated outbound peer first to verify /v1/pool/pair merges atomically without clobbering existing peers.
+        using (var seedResp = await host.Client.PatchAsync(
+            "/v1/network/policy",
+            new StringContent("""
+            {
+              "outboundPeers": {
+                "peer_existing": {
+                  "peerId": "peer_existing",
+                  "label": "Existing Peer",
+                  "enabled": true,
+                  "allowedApps": ["study"],
+                  "allowedDataCategories": ["public_corpus"]
+                }
+              }
+            }
+            """, Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.OK, seedResp.StatusCode);
+        }
+
         using var resp = await host.Client.PostAsJsonAsync("/v1/pool/pair", new { pairUrl = peer.PairUrl, id = "peer_honest" });
         var body = await resp.Content.ReadAsStringAsync();
         Assert.True(resp.StatusCode == HttpStatusCode.Created, body);
@@ -297,6 +317,25 @@ public class PairingHardeningTests
         var persisted = JsonNode.Parse(File.ReadAllText(statePath))!["peers"]!.AsArray().Single(p => (string?)p!["id"] == "peer_honest")!;
         Assert.Equal(peer.CertSha, (string?)persisted["tlsCertSha256"]);
         Assert.Equal(FakePeer.Token, (string?)persisted["bearerToken"]);
+
+        var policyAfterFirstPair = Tjalve.Minnex.Storage.Security.SecurityPolicy.FromJson(
+            await host.Client.GetFromJsonAsync<JsonObject>("/v1/network/policy"));
+        Assert.True(policyAfterFirstPair.Capabilities.SendCompute.Enabled);
+        var honestPolicy = policyAfterFirstPair.OutboundPeers["peer_honest"];
+        Assert.True(honestPolicy.Enabled);
+        Assert.Equal(Tjalve.Minnex.Storage.Security.ScopeAllowList.Of(["photos"]), honestPolicy.AllowedApps);
+        Assert.Equal(Tjalve.Minnex.Storage.Security.ScopeAllowList.Of([Tjalve.Minnex.Storage.Security.DataCategories.MediaVision]), honestPolicy.AllowedDataCategories);
+        Assert.Equal(1, honestPolicy.PeerGeneration);
+        Assert.True(policyAfterFirstPair.OutboundPeers.ContainsKey("peer_existing"));
+        Assert.Equal(Tjalve.Minnex.Storage.Security.ScopeAllowList.Of(["study"]), policyAfterFirstPair.OutboundPeers["peer_existing"].AllowedApps);
+
+        // Re-pairing the same peer rotates PeerGeneration monotonically (1 -> 2) inside _lifecycleGate.
+        using var repairResp = await host.Client.PostAsJsonAsync("/v1/pool/pair", new { pairUrl = peer.PairUrl, id = "peer_honest" });
+        Assert.Equal(HttpStatusCode.Created, repairResp.StatusCode);
+        var policyAfterRepair = Tjalve.Minnex.Storage.Security.SecurityPolicy.FromJson(
+            await host.Client.GetFromJsonAsync<JsonObject>("/v1/network/policy"));
+        Assert.Equal(2, policyAfterRepair.OutboundPeers["peer_honest"].PeerGeneration);
+        Assert.True(policyAfterRepair.OutboundPeers.ContainsKey("peer_existing"));
     }
 
     // ---- detached host never shares the caller's stdio ------------------------------------------------------

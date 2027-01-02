@@ -588,29 +588,7 @@ public static class PoolEndpoints
         // Enable outbound sendCompute (0 inbound ports!) and record conservative default peer privacy policy atomically.
         if (gateway is not null)
         {
-            var nextPeerGen = gateway.CurrentPolicy.OutboundPeers.TryGetValue(config.Id, out var prevP)
-                ? prevP.PeerGeneration + 1
-                : 1;
-            var peerPatch = new JsonObject
-            {
-                ["capabilities"] = new JsonObject
-                {
-                    ["sendCompute"] = new JsonObject { ["enabled"] = true },
-                },
-                ["outboundPeers"] = new JsonObject
-                {
-                    [config.Id] = new JsonObject
-                    {
-                        ["peerId"] = config.Id,
-                        ["label"] = config.Name,
-                        ["enabled"] = true,
-                        ["allowedApps"] = new JsonArray("photos"),
-                        ["allowedDataCategories"] = new JsonArray(Tjalve.Minnex.Storage.Security.DataCategories.MediaVision),
-                        ["peerGeneration"] = nextPeerGen,
-                    },
-                },
-            };
-            await gateway.PatchPolicyAsync(peerPatch, ct: ct);
+            await gateway.RecordPairedOutboundPeerAsync(config.Id, config.Name, ct);
         }
         return view;
     }
