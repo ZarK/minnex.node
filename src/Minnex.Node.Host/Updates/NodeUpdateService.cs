@@ -215,6 +215,14 @@ public sealed class NodeUpdateService : IDisposable
     public static readonly TimeSpan JitterMax = TimeSpan.FromMinutes(30);
     public static readonly TimeSpan HealthVerifyTimeout = TimeSpan.FromSeconds(15);
 
+    static readonly HashSet<string> CanonicalTargetRids = new(
+        ["win-x64", "win-arm64", "osx-arm64", "osx-x64", "linux-x64", "linux-arm64"],
+        StringComparer.Ordinal);
+
+    static readonly HashSet<string> TrustedArtifactRedirectHosts = new(
+        ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"],
+        StringComparer.OrdinalIgnoreCase);
+
     readonly NodePaths _paths;
     readonly NodeSettings _settings;
     readonly NodeDrain _drain;
@@ -243,6 +251,7 @@ public sealed class NodeUpdateService : IDisposable
         public int LastTimestampSequence { get; set; }
         public string? LastTimestampSha256 { get; set; }
         public DateTimeOffset? LastCheckedAt { get; set; }
+        public bool InitialCheckSent { get; set; }
         public HashSet<string> CachedRevokedKeyIds { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, RolledBackVersionRecord> RolledBackVersions { get; set; } = new(StringComparer.Ordinal);
         public ActiveSecurityPauseRecord? ActiveSecurityPause { get; set; }
@@ -296,6 +305,10 @@ public sealed class NodeUpdateService : IDisposable
 
     public string UserAgent =>
         $"Minnex.Node/{_env.InstalledVersion} ({_env.TargetRid}; {(_env.IsStandalone ? "standalone" : "carried")})";
+
+    /// <summary>Canonical bounded target identifier (<c>&lt;rid&gt;:standalone</c>) sent on initial update origin requests.</summary>
+    public string TelemetryTarget =>
+        $"{(CanonicalTargetRids.Contains(_env.TargetRid) ? _env.TargetRid : NodeUpdateEnvironment.DetectRid())}:standalone";
 
     public bool IsPollingEnabled
     {
@@ -462,6 +475,7 @@ public sealed class NodeUpdateService : IDisposable
                 _state.LastTimestampSha256 = fetched.TimestampSha256;
             }
             _state.LastCheckedAt = checkedAt;
+            _state.InitialCheckSent = true;
             rolledBackSnapshot = new Dictionary<string, RolledBackVersionRecord>(_state.RolledBackVersions, StringComparer.Ordinal);
             SavePersistedStateLocked();
         }
@@ -1031,7 +1045,15 @@ public sealed class NodeUpdateService : IDisposable
 
         // Step 3: Fetch minnex-update.json raw bytes -> bind sizeBytes & sha256 to timestamp.Feed ->
         //         VerifyFeed against now & cachedRevoked -> verify feedSequence & anti-equivocation!
-        var feedFetch = await FetchBytesCheckedAsync(feedUrl, "feed_fetch_failed", ct).ConfigureAwait(false);
+        bool initialCheckSent;
+        lock (_gate)
+            initialCheckSent = _state.InitialCheckSent;
+
+        var feedFetch = await FetchBytesCheckedAsync(
+            feedUrl,
+            "feed_fetch_failed",
+            ct,
+            initialRequestHeaders: BuildInitialFeedCheckHeaders(initialCheckSent)).ConfigureAwait(false);
         if (!feedFetch.Ok || feedFetch.Bytes is null)
             return new VerifiedOnlineBundle(false, null, null, null, null, feedFetch.Code, feedFetch.Reason);
 
@@ -1086,11 +1108,17 @@ public sealed class NodeUpdateService : IDisposable
     async Task<(bool Ok, byte[]? Bytes, string? Code, string? Reason)> FetchBytesCheckedAsync(
         string initialUrl,
         string fetchFailedCode,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<(string Name, string Value)>? initialRequestHeaders = null)
     {
         try
         {
-            using var resp = await SendWithCheckedRedirectsAsync(initialUrl, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            using var resp = await SendWithCheckedRedirectsAsync(
+                initialUrl,
+                HttpCompletionOption.ResponseContentRead,
+                ct,
+                initialRequestHeaders: initialRequestHeaders,
+                allowTrustedArtifactRedirectHosts: false).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return (false, null, fetchFailedCode, $"Request to {initialUrl} returned HTTP {(int)resp.StatusCode}.");
             var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
@@ -1109,7 +1137,9 @@ public sealed class NodeUpdateService : IDisposable
     async Task<HttpResponseMessage> SendWithCheckedRedirectsAsync(
         string initialUrl,
         HttpCompletionOption completionOption,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<(string Name, string Value)>? initialRequestHeaders = null,
+        bool allowTrustedArtifactRedirectHosts = false)
     {
         if (!IsAllowedFeedUri(initialUrl) || !Uri.TryCreate(initialUrl, UriKind.Absolute, out var currentUri))
             throw new UpdateVerificationException("invalid_feed_url", "Request URI violates update transport policy.");
@@ -1120,6 +1150,11 @@ public sealed class NodeUpdateService : IDisposable
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, currentUri);
             req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+            if (hops == 0 && initialRequestHeaders is not null)
+            {
+                foreach (var (headerName, headerValue) in initialRequestHeaders)
+                    req.Headers.TryAddWithoutValidation(headerName, headerValue);
+            }
             var resp = await _http.SendAsync(req, completionOption, ct).ConfigureAwait(false);
 
             if (!IsRedirectStatus(resp.StatusCode))
@@ -1148,8 +1183,7 @@ public sealed class NodeUpdateService : IDisposable
                     "Redirect target violates update transport policy.");
             }
 
-            if (!string.Equals(nextUri.Host, pinnedUri.Host, StringComparison.OrdinalIgnoreCase)
-                || nextUri.Port != pinnedUri.Port)
+            if (!IsAllowedRedirectTarget(pinnedUri, nextUri, allowTrustedArtifactRedirectHosts))
             {
                 throw new UpdateVerificationException("redirect_cross_host",
                     $"Refusing cross-host redirect from \"{pinnedUri.Host}\" to \"{nextUri.Host}\".");
@@ -1161,6 +1195,67 @@ public sealed class NodeUpdateService : IDisposable
         throw new UpdateVerificationException("too_many_redirects", $"Exceeded maximum of {MaxCheckedRedirects} redirects.");
     }
 
+    bool IsAllowedRedirectTarget(Uri pinnedUri, Uri nextUri, bool allowTrustedArtifactRedirectHosts)
+    {
+        if (!string.IsNullOrEmpty(nextUri.UserInfo))
+            return false;
+        if (string.Equals(nextUri.Host, pinnedUri.Host, StringComparison.OrdinalIgnoreCase)
+            && nextUri.Port == pinnedUri.Port)
+        {
+            return true;
+        }
+        if (!allowTrustedArtifactRedirectHosts)
+            return false;
+        if (string.Equals(nextUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+            && nextUri.IsDefaultPort
+            && TrustedArtifactRedirectHosts.Contains(nextUri.Host))
+        {
+            return true;
+        }
+        return _env.AllowLoopbackHttpFeed && pinnedUri.IsLoopback && nextUri.IsLoopback;
+    }
+
+    IReadOnlyList<(string Name, string Value)>? BuildInitialFeedCheckHeaders(bool initialCheckSent)
+    {
+        if (!_env.IsStandalone || !SemVer.TryParse(_env.InstalledVersion, out _))
+            return null;
+        return
+        [
+            ("x-minnex-version", _env.InstalledVersion),
+            ("x-minnex-target", TelemetryTarget),
+            ("x-minnex-initial", initialCheckSent ? "0" : "1"),
+        ];
+    }
+
+    IReadOnlyList<(string Name, string Value)>? BuildInitialArtifactDownloadHeaders(string artifactUrl)
+    {
+        if (!_env.IsStandalone || !SemVer.TryParse(_env.InstalledVersion, out _))
+            return null;
+        if (!IsPinnedUpdateOriginUri(artifactUrl))
+            return null;
+        return
+        [
+            ("x-minnex-from-version", _env.InstalledVersion),
+            ("x-minnex-target", TelemetryTarget),
+        ];
+    }
+
+    bool IsPinnedUpdateOriginUri(string rawUrl)
+    {
+        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var targetUri))
+            return false;
+        if (Uri.TryCreate(ResolveFeedUrl(), UriKind.Absolute, out var feedUri)
+            && string.Equals(targetUri.Scheme, feedUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(targetUri.Host, feedUri.Host, StringComparison.OrdinalIgnoreCase)
+            && targetUri.Port == feedUri.Port)
+        {
+            return true;
+        }
+        return string.Equals(targetUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(targetUri.Host, "minnex.app", StringComparison.OrdinalIgnoreCase)
+            && targetUri.IsDefaultPort;
+    }
+
     static bool IsRedirectStatus(HttpStatusCode statusCode) => statusCode is
         HttpStatusCode.MovedPermanently
         or HttpStatusCode.Found
@@ -1170,7 +1265,12 @@ public sealed class NodeUpdateService : IDisposable
 
     async Task DownloadArtifactAndVerifyAsync(FeedArtifactEntry artifact, string destPath, CancellationToken ct)
     {
-        using var resp = await SendWithCheckedRedirectsAsync(artifact.Url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var resp = await SendWithCheckedRedirectsAsync(
+            artifact.Url,
+            HttpCompletionOption.ResponseHeadersRead,
+            ct,
+            initialRequestHeaders: BuildInitialArtifactDownloadHeaders(artifact.Url),
+            allowTrustedArtifactRedirectHosts: true).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
             throw new UpdateVerificationException("artifact_fetch_failed", $"Artifact download returned HTTP {(int)resp.StatusCode}.");
 
@@ -1479,6 +1579,10 @@ public sealed class NodeUpdateService : IDisposable
             if (root.TryGetProperty("lastCheckedAt", out var lc) && lc.ValueKind == JsonValueKind.String
                 && DateTimeOffset.TryParse(lc.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
                 state.LastCheckedAt = dto;
+            if (root.TryGetProperty("initialCheckSent", out var ics) && ics.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                state.InitialCheckSent = ics.GetBoolean();
+            else if (state.LastCheckedAt is not null || state.LastFeedSequence > 0)
+                state.InitialCheckSent = true;
             if (root.TryGetProperty("cachedRevokedKeyIds", out var rk) && rk.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in rk.EnumerateArray())
@@ -1551,6 +1655,7 @@ public sealed class NodeUpdateService : IDisposable
             ["lastTimestampSequence"] = state.LastTimestampSequence,
             ["lastTimestampSha256"] = state.LastTimestampSha256,
             ["lastCheckedAt"] = state.LastCheckedAt?.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+            ["initialCheckSent"] = state.InitialCheckSent,
             ["cachedRevokedKeyIds"] = revokedArr,
             ["rolledBackVersions"] = rbObj,
         };
