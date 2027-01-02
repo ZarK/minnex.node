@@ -320,9 +320,10 @@ public class NetworkGatewayTests
             await host.StartAsync();
 
             using var local = CreateLocalApiClient(transport, host);
-            var enableResp = await local.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" });
-            Assert.Equal(HttpStatusCode.OK, enableResp.StatusCode);
-            var status = await enableResp.Content.ReadFromJsonAsync<JsonObject>();
+            var policy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"], allowEdits: true);
+            var policyResp = await local.PutAsJsonAsync("/v1/network/policy", policy.ToJson(), NodeJson.Options);
+            Assert.Equal(HttpStatusCode.OK, policyResp.StatusCode);
+            var status = await local.GetFromJsonAsync<JsonObject>("/v1/network/status");
             Assert.True(status!["listening"]!.GetValue<bool>());
             persistedPort = status["port"]!.GetValue<int>();
             Assert.InRange(persistedPort, NetworkSettings.MinUnprivilegedPort, NetworkSettings.MaxPreferredPort);
@@ -339,8 +340,16 @@ public class NetworkGatewayTests
             var renameResp = await local.PutAsJsonAsync("/v1/network/computer-name", new { computerName = "Home GPU Server" });
             Assert.Equal(HttpStatusCode.OK, renameResp.StatusCode);
 
-            // Open pairing window -> mDNS fires once with computer name, gateway URL, and apps.
-            var pairResp = await local.PostAsync("/v1/network/pair", new StringContent("{}", Encoding.UTF8, "application/json"));
+            // Open scoped pairing window for photos (view + edit) -> mDNS fires once with computer name, gateway URL, and shared apps.
+            var pairPayload = new
+            {
+                approvedGrants = new object[]
+                {
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos").ToJson(),
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppEdit("photos").ToJson(),
+                },
+            };
+            var pairResp = await local.PostAsJsonAsync("/v1/network/pair", pairPayload, NodeJson.Options);
             Assert.Equal(HttpStatusCode.OK, pairResp.StatusCode);
             var pairJson = await pairResp.Content.ReadFromJsonAsync<JsonObject>();
             var code = pairJson!["code"]!.GetValue<string>();
@@ -438,18 +447,19 @@ public class NetworkGatewayTests
                 Assert.Contains("data: event-3 prefix=/photos", sse, StringComparison.Ordinal);
             }
 
-            // App-scoped cookie exchange (Path=/photos/) and cookie authentication.
+            // Single-app cookie exchange (Path=/photos/) emits ONLY minnex_photos_gw (never minnex_gw without an explicit suite grant).
             using (var req = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/session"))
             {
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", pairedToken);
                 req.Content = JsonContent.Create(new { app = "photos" });
                 var cookieResp = await gwClient.SendAsync(req);
                 Assert.Equal(HttpStatusCode.OK, cookieResp.StatusCode);
-                var setCookie = Assert.Single(cookieResp.Headers.GetValues("Set-Cookie"));
-                Assert.Contains("minnex_photos_gw=", setCookie, StringComparison.Ordinal);
+                var setCookies = cookieResp.Headers.GetValues("Set-Cookie").ToArray();
+                var setCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
                 Assert.Contains("path=/photos/", setCookie, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("secure", setCookie, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
 
                 using var cookieReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/hello");
                 cookieReq.Headers.Add("Cookie", $"minnex_photos_gw={pairedToken}");
@@ -534,7 +544,8 @@ public class NetworkGatewayTests
         await host.StartAsync();
 
         using var local = CreateLocalApiClient(transport, host);
-        await local.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" });
+        var policy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
+        Assert.Equal(HttpStatusCode.OK, (await local.PutAsJsonAsync("/v1/network/policy", policy.ToJson(), NodeJson.Options)).StatusCode);
         var pairResp = await local.PostAsync("/v1/network/pair", new StringContent("{}", Encoding.UTF8, "application/json"));
         var pairJson = await pairResp.Content.ReadFromJsonAsync<JsonObject>();
         var realCode = pairJson!["code"]!.GetValue<string>();
@@ -593,7 +604,8 @@ public class NetworkGatewayTests
         // 1. Plain LAN (local CA): serves valid Apple .mobileconfig and SAN leaf certificate.
         await using (var scratch = new ScratchHost())
         {
-            var settings = NodeSettings.Load(scratch.Paths.Data) with { Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1") };
+            var settings = NodeSettings.Load(scratch.Paths.Data);
+            settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
             settings.Save(scratch.Paths.Data);
             var transport = new LoopbackTokenTransport(scratch.Paths.State);
             await using var host = NodeHost.Build(
@@ -651,7 +663,8 @@ public class NetworkGatewayTests
         // 2. Trusted Tailscale certificate active: skips .mobileconfig prompt and returns 404 on /pair/ca.mobileconfig.
         await using (var scratch = new ScratchHost())
         {
-            var settings = NodeSettings.Load(scratch.Paths.Data) with { Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", TailscaleEnabled: true) };
+            var settings = NodeSettings.Load(scratch.Paths.Data);
+            settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", tailscaleEnabled: true, sharedApps: ["photos"]);
             settings.Save(scratch.Paths.Data);
             var transport = new LoopbackTokenTransport(scratch.Paths.State);
             await using var host = NodeHost.Build(
@@ -699,8 +712,9 @@ public class NetworkGatewayTests
         Assert.Equal(1, exitStopped);
         Assert.Contains("not running", errStopped.ToString(), StringComparison.OrdinalIgnoreCase);
 
-        // Start host and run minnex-node pair -> prints working ASCII QR and 8-char code that pairs via SPAKE2.
-        var settings = NodeSettings.Load(scratch.Paths.Data) with { Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1") };
+        // Start host with explicit shared app and run minnex-node pair -> prints working ASCII QR and 8-char code that pairs via SPAKE2.
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
         var transport = new LoopbackTokenTransport(scratch.Paths.State);
         await using var host = NodeHost.Build(
@@ -765,14 +779,12 @@ public class NetworkGatewayTests
         File.WriteAllText(certPath, cert.ExportCertificatePem() + "\n");
         File.WriteAllText(keyPath, key.ExportPkcs8PrivateKeyPem() + "\n");
 
-        var settings = NodeSettings.Load(scratch.Paths.Data) with
-        {
-            Network = new NetworkSettings(
-                Enabled: true,
-                BindAddress: "127.0.0.1",
-                TlsCertPath: certPath,
-                TlsKeyPath: keyPath),
-        };
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+            bindAddress: "127.0.0.1",
+            tlsCertPath: certPath,
+            tlsKeyPath: keyPath,
+            sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var transport = new LoopbackTokenTransport(scratch.Paths.State);
@@ -830,10 +842,8 @@ public class NetworkGatewayTests
     public async Task Gateway_tls_negotiates_http2_with_multiplexed_client()
     {
         await using var scratch = new ScratchHost();
-        var settings = NodeSettings.Load(scratch.Paths.Data) with
-        {
-            Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1"),
-        };
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var transport = new LoopbackTokenTransport(scratch.Paths.State);

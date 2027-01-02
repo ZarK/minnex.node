@@ -528,6 +528,17 @@ public sealed partial record MigrationJournal
 }
 
 /// <summary>
+/// Complete pre-migration non-excluded file and directory inventory of <c>paths.data</c> captured at
+/// snapshot creation time (<c>preMigrationInventory</c> in <c>minnex.snapshot-manifest/1</c>),
+/// wire-identical to <c>@tjalve/minnex-storage</c>.
+/// </summary>
+/// <param name="Files">Sorted POSIX relative paths of all non-excluded regular files inside <c>paths.data</c> at snapshot time.</param>
+/// <param name="Dirs">Sorted POSIX relative paths of all non-excluded directories inside <c>paths.data</c> at snapshot time.</param>
+public sealed record SnapshotPreMigrationInventory(
+    IReadOnlyList<string> Files,
+    IReadOnlyList<string> Dirs);
+
+/// <summary>
 /// Pre-migration snapshot manifest (<c>snapshot-manifest.json</c>, format <c>minnex.snapshot-manifest/1</c>),
 /// wire-identical to <c>@tjalve/minnex-storage</c>.
 /// </summary>
@@ -549,6 +560,14 @@ public sealed record SnapshotManifest
         "mode",
         "totalBytes",
         "files",
+        "contract",
+        "preMigrationInventory",
+    };
+
+    static readonly HashSet<string> AllowedInventoryKeys = new(StringComparer.Ordinal)
+    {
+        "files",
+        "dirs",
     };
 
     static readonly HashSet<string> AllowedFileKeys = new(StringComparer.Ordinal)
@@ -595,6 +614,16 @@ public sealed record SnapshotManifest
 
     /// <summary>All files recorded in this snapshot.</summary>
     public required IReadOnlyList<SnapshotManifestFile> Files { get; init; }
+
+    /// <summary>Optional validated storage contract captured when the snapshot was created, enabling whole-state inventory cleanup on rollback.</summary>
+    public StorageContract? Contract { get; init; }
+
+    /// <summary>
+    /// Optional complete pre-migration non-excluded file and directory inventory captured at snapshot time,
+    /// enabling whole-state rollback to remove newly created files/dirs outside <c>backupGlobs</c> while
+    /// preserving pre-existing empty directories and untouched pre-existing non-backed-up files.
+    /// </summary>
+    public SnapshotPreMigrationInventory? PreMigrationInventory { get; init; }
 
     /// <summary>Returns <c>&lt;snapshotFullPath&gt;/snapshot-manifest.json</c>.</summary>
     public static string PathIn(string snapshotFullPath) => Path.Combine(snapshotFullPath, FileName);
@@ -774,6 +803,84 @@ public sealed record SnapshotManifest
             });
         }
 
+        StorageContract? contract = null;
+        if (obj.ContainsKey("contract") && obj["contract"] is not null)
+        {
+            try
+            {
+                contract = StorageContract.Parse(obj["contract"], $"{file}.contract");
+            }
+            catch (StorageContractException ex)
+            {
+                throw Invalid($"contract is invalid: {ex.Message}");
+            }
+        }
+
+        SnapshotPreMigrationInventory? preMigrationInventory = null;
+        if (obj.ContainsKey("preMigrationInventory"))
+        {
+            if (obj["preMigrationInventory"] is not JsonObject invObj)
+            {
+                throw Invalid("preMigrationInventory must be an object");
+            }
+
+            foreach (var (key, _) in invObj)
+            {
+                if (!AllowedInventoryKeys.Contains(key))
+                {
+                    throw Invalid($"preMigrationInventory has unknown property \"{key}\"");
+                }
+            }
+
+            if (invObj["files"] is not JsonArray rawInvFiles)
+            {
+                throw Invalid("preMigrationInventory.files must be an array");
+            }
+
+            if (invObj["dirs"] is not JsonArray rawInvDirs)
+            {
+                throw Invalid("preMigrationInventory.dirs must be an array");
+            }
+
+            var seenInvFiles = new HashSet<string>(StringComparer.Ordinal);
+            var invFiles = new List<string>(rawInvFiles.Count);
+            for (var i = 0; i < rawInvFiles.Count; i++)
+            {
+                var rel = StorageContract.AssertSafeRelativePath(StorageContract.TryGetString(rawInvFiles[i]), $"preMigrationInventory.files[{i}]", Invalid);
+                if (rel == MigrationSnapshot.BackupsDirName || rel.StartsWith($"{MigrationSnapshot.BackupsDirName}/", StringComparison.Ordinal))
+                {
+                    throw Invalid($"preMigrationInventory.files[{i}] must not live inside .backups/");
+                }
+
+                if (!seenInvFiles.Add(rel))
+                {
+                    throw Invalid($"preMigrationInventory.files contains duplicate path \"{rel}\"");
+                }
+
+                invFiles.Add(rel);
+            }
+
+            var seenInvDirs = new HashSet<string>(StringComparer.Ordinal);
+            var invDirs = new List<string>(rawInvDirs.Count);
+            for (var i = 0; i < rawInvDirs.Count; i++)
+            {
+                var rel = StorageContract.AssertSafeRelativePath(StorageContract.TryGetString(rawInvDirs[i]), $"preMigrationInventory.dirs[{i}]", Invalid);
+                if (rel == MigrationSnapshot.BackupsDirName || rel.StartsWith($"{MigrationSnapshot.BackupsDirName}/", StringComparison.Ordinal))
+                {
+                    throw Invalid($"preMigrationInventory.dirs[{i}] must not live inside .backups/");
+                }
+
+                if (!seenInvDirs.Add(rel))
+                {
+                    throw Invalid($"preMigrationInventory.dirs contains duplicate path \"{rel}\"");
+                }
+
+                invDirs.Add(rel);
+            }
+
+            preMigrationInventory = new SnapshotPreMigrationInventory(invFiles, invDirs);
+        }
+
         return new SnapshotManifest
         {
             Format = FormatName,
@@ -784,6 +891,8 @@ public sealed record SnapshotManifest
             Mode = mode,
             TotalBytes = totalBytes,
             Files = files,
+            Contract = contract,
+            PreMigrationInventory = preMigrationInventory,
         };
     }
 
@@ -887,6 +996,24 @@ public sealed record SnapshotManifest
             ["totalBytes"] = TotalBytes,
             ["files"] = fileArr,
         };
+
+        if (Contract is not null)
+        {
+            obj["contract"] = Contract.ToJson();
+        }
+
+        if (PreMigrationInventory is not null)
+        {
+            var invFilesArr = new JsonArray();
+            foreach (var f in PreMigrationInventory.Files) invFilesArr.Add((JsonNode?)JsonValue.Create(f));
+            var invDirsArr = new JsonArray();
+            foreach (var d in PreMigrationInventory.Dirs) invDirsArr.Add((JsonNode?)JsonValue.Create(d));
+            obj["preMigrationInventory"] = new JsonObject
+            {
+                ["files"] = invFilesArr,
+                ["dirs"] = invDirsArr,
+            };
+        }
 
         _ = Parse(obj, file);
         return obj;

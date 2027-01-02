@@ -4,18 +4,21 @@ using System.Text.Json.Nodes;
 using Minnex.Node.Host.Broker;
 using Minnex.Node.Host.Packs;
 using Minnex.Node.Runtime;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host.Pool;
 
 /// <summary>One image item in a batch <c>library.analyze</c> call, carrying 512 px Medium and optional 1024 px Large thumbnail bytes.</summary>
 public sealed record LibraryAnalyzeItem(string Id, byte[] Medium512, byte[]? Large1024 = null);
 
-/// <summary>Request payload for batch <c>library.analyze</c>.</summary>
+/// <summary>Request payload for batch <c>library.analyze</c>, including zero-trust <c>sourceApp</c> and <c>dataCategory</c>.</summary>
 public sealed record LibraryAnalyzeRequest(
     IReadOnlyList<LibraryAnalyzeItem> Items,
     IReadOnlyList<string> Stages,
     IReadOnlyDictionary<string, ModelPin>? ModelPins = null,
-    string Lane = "background");
+    string Lane = "background",
+    string SourceApp = "photos",
+    string DataCategory = DataCategories.MediaVision);
 
 /// <summary>Result for one item from <c>library.analyze</c>.</summary>
 public sealed record LibraryAnalyzeItemResult(
@@ -29,6 +32,12 @@ public sealed record LibraryAnalyzeResponse(
     string NodeId,
     string Device);
 
+/// <summary>Exception thrown when an offloaded or local <c>library.analyze</c> response violates strict output invariants.</summary>
+public sealed class LibraryAnalyzeValidationException(string code, string message) : Exception(message)
+{
+    public string Code { get; } = code;
+}
+
 /// <summary>Executes batch <c>library.analyze</c> over 512 px / 1024 px thumbnails with strict ModelPin SHA-256 verification.</summary>
 public interface ILibraryAnalysisEngine
 {
@@ -40,8 +49,10 @@ public interface ILibraryAnalysisEngine
 }
 
 /// <summary>
-/// Validates <c>library.analyze</c> inputs and enforces exact <see cref="ModelPin"/> SHA-256 digest parity
-/// before local execution or remote peer dispatch.
+/// Validates <c>library.analyze</c> inputs and offloaded outputs (Finding 10, Spec §9.3):
+/// enforces unique request IDs (<c>400 duplicate_item_id</c>), exact response ID bijection, required stage outputs,
+/// finite numbers, expected embedding dimensions / L2 norms / score bounds, deterministic input-order reassembly,
+/// and cross-chunk model digest parity.
 /// </summary>
 public static class LibraryAnalyzeContract
 {
@@ -91,6 +102,20 @@ public static class LibraryAnalyzeContract
         return list;
     }
 
+    /// <summary>Validates that all item IDs in a request are non-empty and unique (<c>400 duplicate_item_id</c>).</summary>
+    public static void ValidateUniqueRequestIds(IReadOnlyList<LibraryAnalyzeItem> items)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < items.Count; i++)
+        {
+            var id = items[i].Id;
+            if (string.IsNullOrWhiteSpace(id) || id.Length > 200)
+                throw NodeFailure.Invalid("Each item needs an id (1..200 characters).", "items");
+            if (!seen.Add(id))
+                throw new NodeFailure(400, "duplicate_item_id", $"Duplicate item id '{id}' in library.analyze request.", "items");
+        }
+    }
+
     /// <summary>Verifies every caller-supplied ModelPin matches the exact model id and 64-hex SHA-256 digest.</summary>
     public static void VerifyModelPins(
         IReadOnlyDictionary<string, ModelPin>? pins,
@@ -115,19 +140,411 @@ public static class LibraryAnalyzeContract
         }
     }
 
-    public static LibraryAnalyzeRequest ParseJson(JsonObject? body)
+    /// <summary>Checks exact cross-chunk model parity across <c>(id, version, sha256)</c> tuples.</summary>
+    public static bool ModelsMatch(IReadOnlyList<ModelUsed> expected, IReadOnlyList<ModelUsed> candidate)
+    {
+        if (expected.Count != candidate.Count) return false;
+        var left = expected
+            .Select(m => (m.Id, m.Version, m.Sha256 ?? ""))
+            .OrderBy(t => t.Id, StringComparer.Ordinal)
+            .ThenBy(t => t.Version, StringComparer.Ordinal)
+            .ThenBy(t => t.Item3, StringComparer.Ordinal)
+            .ToArray();
+        var right = candidate
+            .Select(m => (m.Id, m.Version, m.Sha256 ?? ""))
+            .OrderBy(t => t.Id, StringComparer.Ordinal)
+            .ThenBy(t => t.Version, StringComparer.Ordinal)
+            .ThenBy(t => t.Item3, StringComparer.Ordinal)
+            .ToArray();
+
+        for (var i = 0; i < left.Length; i++)
+        {
+            if (!string.Equals(left[i].Id, right[i].Id, StringComparison.Ordinal)
+                || !string.Equals(left[i].Version, right[i].Version, StringComparison.Ordinal)
+                || !string.Equals(left[i].Item3, right[i].Item3, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Strictly validates an analysis response against its request (Spec §9.3):
+    /// exact unique ID bijection, required non-null outputs for every requested stage,
+    /// finite numbers, expected embedding dimensions / L2 norms, and score bounds.
+    /// </summary>
+    public static void ValidateResponse(LibraryAnalyzeRequest request, LibraryAnalyzeResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(response);
+
+        var requestedIds = new HashSet<string>(request.Items.Select(i => i.Id), StringComparer.Ordinal);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+
+        var visualDim = ResolveExpectedVisualDimension(response.Models);
+        var faceDim = ModelCatalog.Find(ModelCatalog.AuraFaceId).EmbeddingDimension ?? 512;
+        var copyDim = ModelCatalog.Find(ModelCatalog.CopyNceId).EmbeddingDimension ?? 512;
+        var petDim = ModelCatalog.Find(ModelCatalog.Dinov2SmallId).EmbeddingDimension ?? 384;
+
+        foreach (var item in response.Results)
+        {
+            if (string.IsNullOrWhiteSpace(item.Id))
+                throw new LibraryAnalyzeValidationException("extra_result_ids", "Response contains an item with an empty id.");
+            if (!seenIds.Add(item.Id))
+                throw new LibraryAnalyzeValidationException("duplicate_result_ids", $"Response contains duplicate result id '{item.Id}'.");
+            if (!requestedIds.Contains(item.Id))
+                throw new LibraryAnalyzeValidationException("extra_result_ids", $"Response contains unrequested result id '{item.Id}'.");
+            if (item.Outputs is null)
+                throw new LibraryAnalyzeValidationException("missing_stage_output", $"Response item '{item.Id}' is missing outputs.");
+
+            foreach (var stage in request.Stages)
+            {
+                if (!item.Outputs.TryGetPropertyValue(stage, out var stageNode)
+                    || stageNode is null
+                    || stageNode.GetValueKind() == JsonValueKind.Null)
+                {
+                    throw new LibraryAnalyzeValidationException("missing_stage_output", $"Response item '{item.Id}' is missing required output for stage '{stage}'.");
+                }
+                ValidateStageOutput(item.Id, stage, stageNode, visualDim, faceDim, copyDim, petDim);
+            }
+        }
+
+        if (seenIds.Count != requestedIds.Count)
+        {
+            var missing = requestedIds.Where(id => !seenIds.Contains(id)).Take(5);
+            throw new LibraryAnalyzeValidationException(
+                "missing_result_ids",
+                $"Response is missing {requestedIds.Count - seenIds.Count} requested item id(s): {string.Join(", ", missing)}.");
+        }
+    }
+
+    /// <summary>Reassembles validated results in exact request input order using duplicate-safe ID indexing.</summary>
+    public static LibraryAnalyzeItemResult[] ReassembleInRequestOrder(
+        LibraryAnalyzeRequest request,
+        IReadOnlyList<LibraryAnalyzeItemResult> validatedResults)
+    {
+        var byId = new Dictionary<string, LibraryAnalyzeItemResult>(validatedResults.Count, StringComparer.Ordinal);
+        foreach (var r in validatedResults)
+        {
+            if (!byId.TryAdd(r.Id, r))
+                throw new LibraryAnalyzeValidationException("duplicate_result_ids", $"Duplicate result id '{r.Id}' during reassembly.");
+        }
+        var ordered = new LibraryAnalyzeItemResult[request.Items.Count];
+        for (var i = 0; i < request.Items.Count; i++)
+        {
+            var id = request.Items[i].Id;
+            if (!byId.TryGetValue(id, out var matched))
+                throw new LibraryAnalyzeValidationException("missing_result_ids", $"Missing result id '{id}' during reassembly.");
+            ordered[i] = matched;
+        }
+        return ordered;
+    }
+
+    static int ResolveExpectedVisualDimension(IReadOnlyList<ModelUsed> models)
+    {
+        foreach (var m in models)
+        {
+            if (ModelCatalog.Models.FirstOrDefault(d => string.Equals(d.Id, m.Id, StringComparison.Ordinal) && d.Kind == ModelKind.ImageTextEncoder) is { EmbeddingDimension: { } dim })
+                return dim;
+        }
+        return ModelCatalog.Find(ModelCatalog.DefaultImageModelId).EmbeddingDimension ?? 768;
+    }
+
+    static void ValidateStageOutput(string itemId, string stage, JsonNode node, int visualDim, int faceDim, int copyDim, int petDim)
+    {
+        switch (stage)
+        {
+            case "visual":
+                ValidateVisualOutput(itemId, node, visualDim);
+                break;
+            case "sensitivity":
+                ValidateSensitivityOutput(itemId, node);
+                break;
+            case "copy":
+                ValidateCopyOutput(itemId, node, copyDim);
+                break;
+            case "faces":
+                ValidateFacesOutput(itemId, node, faceDim);
+                break;
+            case "pets":
+                ValidatePetsOutput(itemId, node, petDim);
+                break;
+            case "ocr":
+                ValidateStructuredObjectFinite(itemId, "ocr", node);
+                break;
+            case "food":
+                ValidateStructuredObjectFinite(itemId, "food", node);
+                break;
+            default:
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Unknown stage '{stage}' on item '{itemId}'.");
+        }
+    }
+
+    static void ValidateVisualOutput(string itemId, JsonNode node, int expectedDim)
+    {
+        if (node is not JsonObject obj)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual output must be an object.");
+        if (!obj.TryGetPropertyValue("embedding", out var embNode) || embNode is null)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual output is missing embedding.");
+
+        if (embNode is JsonArray directVec)
+        {
+            ValidateVector(itemId, "visual.embedding", directVec, expectedDim);
+        }
+        else if (embNode is JsonObject embObj)
+        {
+            if (embObj["dims"] is JsonValue dimsVal && dimsVal.TryGetValue<int>(out var dims))
+            {
+                if (dims != expectedDim)
+                    throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual.embedding.dims={dims} does not match expected {expectedDim}.");
+            }
+            if (embObj["vectors"] is not JsonArray vectors || vectors.Count == 0)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual.embedding.vectors must be a non-empty array.");
+            for (var i = 0; i < vectors.Count; i++)
+            {
+                if (vectors[i] is not JsonArray vec)
+                    throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual.embedding.vectors[{i}] must be a numeric array.");
+                ValidateVector(itemId, $"visual.embedding.vectors[{i}]", vec, expectedDim);
+            }
+        }
+        else
+        {
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual.embedding must be an array or vectors object.");
+        }
+
+        if (!obj.TryGetPropertyValue("tags", out var tagsNode) || tagsNode is null)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual output is missing tags.");
+        if (tagsNode is JsonArray tagsArr)
+        {
+            ValidateAllNumbersFinite(itemId, "visual.tags", tagsArr);
+        }
+        else if (tagsNode is JsonObject tagsObj && tagsObj["results"] is JsonArray resultsArr)
+        {
+            ValidateAllNumbersFinite(itemId, "visual.tags.results", resultsArr);
+        }
+        else
+        {
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' visual.tags must be an array or results object.");
+        }
+    }
+
+    static void ValidateSensitivityOutput(string itemId, JsonNode node)
+    {
+        if (node is not JsonObject obj)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' sensitivity output must be an object.");
+        var score = ReadRequiredFiniteNumber(itemId, "sensitivity.score", obj["score"]);
+        if (score < 0.0 || score > 1.0)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' sensitivity.score={score} is outside [0, 1].");
+    }
+
+    static void ValidateCopyOutput(string itemId, JsonNode node, int expectedDim)
+    {
+        if (node is not JsonObject obj)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' copy output must be an object.");
+        if (obj["descriptor"] is not JsonArray desc)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' copy.descriptor must be an array.");
+        var dims = ReadRequiredFiniteInt(itemId, "copy.dims", obj["dims"]);
+        if (dims != desc.Count || dims != expectedDim)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' copy.dims={dims} / length={desc.Count} does not match expected {expectedDim}.");
+        ValidateVector(itemId, "copy.descriptor", desc, expectedDim);
+    }
+
+    static void ValidateFacesOutput(string itemId, JsonNode node, int expectedFaceDim)
+    {
+        if (node is JsonArray directFaces)
+        {
+            ValidateFaceArray(itemId, "faces", directFaces, expectedFaceDim);
+            return;
+        }
+        if (node is JsonObject obj)
+        {
+            if (obj["faces"] is JsonArray objFaces)
+            {
+                ValidateFaceArray(itemId, "faces.faces", objFaces, expectedFaceDim);
+                return;
+            }
+            if (obj["results"] is JsonArray resultsArr)
+            {
+                for (var i = 0; i < resultsArr.Count; i++)
+                {
+                    if (resultsArr[i] is not JsonObject rObj || rObj["faces"] is not JsonArray facesArr)
+                        throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' faces.results[{i}].faces must be an array.");
+                    ValidateFaceArray(itemId, $"faces.results[{i}].faces", facesArr, expectedFaceDim);
+                }
+                return;
+            }
+        }
+        throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' faces output must be an array or results object.");
+    }
+
+    static void ValidateFaceArray(string itemId, string path, JsonArray faces, int expectedFaceDim)
+    {
+        for (var i = 0; i < faces.Count; i++)
+        {
+            if (faces[i] is not JsonObject faceObj)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path}[{i}] must be an object.");
+            ValidateBox(itemId, $"{path}[{i}].box", faceObj["box"]);
+            if (faceObj["score"] is { } scoreNode && scoreNode.GetValueKind() != JsonValueKind.Null)
+            {
+                var score = ReadRequiredFiniteNumber(itemId, $"{path}[{i}].score", scoreNode);
+                if (score < 0.0 || score > 1.0)
+                    throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path}[{i}].score={score} is outside [0, 1].");
+            }
+            var vecNode = faceObj["vector"] ?? faceObj["embedding"];
+            if (vecNode is not null && vecNode.GetValueKind() != JsonValueKind.Null)
+            {
+                if (vecNode is not JsonArray vecArr)
+                    throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path}[{i}] embedding must be an array.");
+                ValidateVector(itemId, $"{path}[{i}].embedding", vecArr, expectedFaceDim);
+            }
+            if (faceObj["landmarks"] is { } lmNode)
+                ValidateAllNumbersFinite(itemId, $"{path}[{i}].landmarks", lmNode);
+        }
+    }
+
+    static void ValidatePetsOutput(string itemId, JsonNode node, int expectedPetDim)
+    {
+        if (node is not JsonObject obj)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets output must be an object.");
+        if (obj["animals"] is not JsonArray animals)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets.animals must be an array.");
+        if (obj["persons"] is not JsonArray persons)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets.persons must be an array.");
+
+        for (var i = 0; i < animals.Count; i++)
+        {
+            if (animals[i] is not JsonObject aObj)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets.animals[{i}] must be an object.");
+            var score = ReadRequiredFiniteNumber(itemId, $"pets.animals[{i}].score", aObj["score"]);
+            if (score < 0.0 || score > 1.0)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets.animals[{i}].score={score} is outside [0, 1].");
+            ValidateBox(itemId, $"pets.animals[{i}].box", aObj["box"]);
+            if (aObj["embedding"] is not JsonArray embArr)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' pets.animals[{i}].embedding must be an array.");
+            ValidateVector(itemId, $"pets.animals[{i}].embedding", embArr, expectedPetDim);
+        }
+
+        for (var i = 0; i < persons.Count; i++)
+            ValidateBox(itemId, $"pets.persons[{i}]", persons[i]);
+    }
+
+    static void ValidateStructuredObjectFinite(string itemId, string stage, JsonNode node)
+    {
+        if (node is not JsonObject obj)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {stage} output must be an object.");
+        ValidateAllNumbersFinite(itemId, stage, obj);
+    }
+
+    static void ValidateBox(string itemId, string path, JsonNode? node)
+    {
+        if (node is JsonArray arr)
+        {
+            if (arr.Count != 4)
+                throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} must have 4 finite coordinates.");
+            for (var i = 0; i < 4; i++)
+                _ = ReadRequiredFiniteNumber(itemId, $"{path}[{i}]", arr[i]);
+            return;
+        }
+        if (node is JsonObject obj)
+        {
+            _ = ReadRequiredFiniteNumber(itemId, $"{path}.x", obj["x"]);
+            _ = ReadRequiredFiniteNumber(itemId, $"{path}.y", obj["y"]);
+            _ = ReadRequiredFiniteNumber(itemId, $"{path}.width", obj["width"]);
+            _ = ReadRequiredFiniteNumber(itemId, $"{path}.height", obj["height"]);
+            return;
+        }
+        throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} must be a box array or object.");
+    }
+
+    static void ValidateVector(string itemId, string path, JsonArray arr, int expectedDim)
+    {
+        if (arr.Count != expectedDim)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} length {arr.Count} does not match expected dimension {expectedDim}.");
+        double sumSq = 0;
+        for (var i = 0; i < arr.Count; i++)
+        {
+            var val = ReadRequiredFiniteNumber(itemId, $"{path}[{i}]", arr[i]);
+            sumSq += val * val;
+        }
+        var norm = Math.Sqrt(sumSq);
+        if (!double.IsFinite(norm) || norm <= 0.0)
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} has non-positive or non-finite L2 norm ({norm}).");
+    }
+
+    static void ValidateAllNumbersFinite(string itemId, string path, JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return;
+            case JsonValue v when v.GetValueKind() == JsonValueKind.Number:
+                if (!TryReadNumberAsDouble(v, out var d) || !double.IsFinite(d))
+                    throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} contains a non-finite number.");
+                return;
+            case JsonValue v when v.GetValueKind() == JsonValueKind.String:
+                // Guard against string-encoded NaN/Infinity tokens injected where numbers belong only if explicitly parsed elsewhere.
+                return;
+            case JsonArray arr:
+                for (var i = 0; i < arr.Count; i++) ValidateAllNumbersFinite(itemId, $"{path}[{i}]", arr[i]);
+                return;
+            case JsonObject obj:
+                foreach (var (k, child) in obj) ValidateAllNumbersFinite(itemId, $"{path}.{k}", child);
+                return;
+        }
+    }
+
+    static bool TryReadNumberAsDouble(JsonValue v, out double value)
+    {
+        if (v.TryGetValue<double>(out value)) return true;
+        if (v.TryGetValue<float>(out var f)) { value = f; return true; }
+        if (v.TryGetValue<decimal>(out var dec)) { value = (double)dec; return true; }
+        if (v.TryGetValue<long>(out var l)) { value = l; return true; }
+        if (v.TryGetValue<int>(out var i)) { value = i; return true; }
+        if (v.TryGetValue<JsonElement>(out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out value)) return true;
+        value = double.NaN;
+        return false;
+    }
+
+    static bool TryReadNumberAsInt(JsonValue v, out int value)
+    {
+        if (v.TryGetValue<int>(out value)) return true;
+        if (v.TryGetValue<long>(out var l) && l is >= int.MinValue and <= int.MaxValue) { value = (int)l; return true; }
+        if (v.TryGetValue<JsonElement>(out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out value)) return true;
+        value = 0;
+        return false;
+    }
+
+    static double ReadRequiredFiniteNumber(string itemId, string path, JsonNode? node)
+    {
+        if (node is not JsonValue v || v.GetValueKind() != JsonValueKind.Number || !TryReadNumberAsDouble(v, out var d) || !double.IsFinite(d))
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} must be a finite number.");
+        return d;
+    }
+
+    static int ReadRequiredFiniteInt(string itemId, string path, JsonNode? node)
+    {
+        if (node is not JsonValue v || v.GetValueKind() != JsonValueKind.Number || !TryReadNumberAsInt(v, out var n))
+            throw new LibraryAnalyzeValidationException("invalid_stage_output", $"Item '{itemId}' {path} must be an integer.");
+        return n;
+    }
+
+    public static LibraryAnalyzeRequest ParseJson(JsonObject? body, bool requireExplicitMetadata = false)
     {
         if (body is null) throw NodeFailure.Invalid("library.analyze payload is required.");
         if (body["items"] is not JsonArray itemsArr || itemsArr.Count < 1 || itemsArr.Count > MaxBatchItems)
             throw NodeFailure.Invalid($"items must contain 1 to {MaxBatchItems} entries.", "items");
 
         var items = new List<LibraryAnalyzeItem>(itemsArr.Count);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var node in itemsArr)
         {
             if (node is not JsonObject obj) throw NodeFailure.Invalid("Each item must be a JSON object.", "items");
             var id = (string?)obj["id"];
             if (string.IsNullOrWhiteSpace(id) || id.Length > 200)
                 throw NodeFailure.Invalid("Each item needs an id (1..200 characters).", "items");
+            if (!seenIds.Add(id))
+                throw new NodeFailure(400, "duplicate_item_id", $"Duplicate item id '{id}' in library.analyze request.", "items");
             var medium = DecodeThumbnail((string?)obj["medium512"], "medium512");
             var large = obj["large1024"] is JsonValue lv && lv.GetValueKind() == JsonValueKind.String
                 ? DecodeThumbnail(lv.GetValue<string>(), "large1024")
@@ -167,7 +584,21 @@ public static class LibraryAnalyzeContract
         var lane = (string?)body["lane"] ?? "background";
         if (!Ids.Lanes.Contains(lane)) throw NodeFailure.Invalid("lane must be live, interactive, background, or idle.", "lane");
 
-        return new LibraryAnalyzeRequest(items, stages, pins, lane);
+        var rawSourceApp = body["sourceApp"]?.GetValueKind() == JsonValueKind.String ? (string?)body["sourceApp"] : null;
+        var rawCategory = body["dataCategory"]?.GetValueKind() == JsonValueKind.String ? (string?)body["dataCategory"] : null;
+
+        if (requireExplicitMetadata)
+        {
+            if (!ZeroTrustPolicy.IsValidAppId(rawSourceApp))
+                throw NodeFailure.Invalid("Remote compute requests require a valid sourceApp.", "sourceApp");
+            if (!DataCategories.IsValid(rawCategory))
+                throw NodeFailure.Invalid("Remote compute requests require a canonical dataCategory.", "dataCategory");
+        }
+
+        var sourceApp = !string.IsNullOrWhiteSpace(rawSourceApp) ? rawSourceApp.Trim() : "photos";
+        var dataCategory = !string.IsNullOrWhiteSpace(rawCategory) ? rawCategory.Trim() : DataCategories.MediaVision;
+
+        return new LibraryAnalyzeRequest(items, stages, pins, lane, sourceApp, dataCategory);
     }
 
     public static JsonObject ToJson(LibraryAnalyzeRequest request)
@@ -188,6 +619,8 @@ public static class LibraryAnalyzeContract
             ["items"] = itemsArr,
             ["stages"] = new JsonArray(request.Stages.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
             ["lane"] = request.Lane,
+            ["sourceApp"] = request.SourceApp,
+            ["dataCategory"] = request.DataCategory,
         };
         if (request.ModelPins is { Count: > 0 })
         {
@@ -251,9 +684,12 @@ public static class LibraryAnalyzeContract
         foreach (var entry in resultsArr)
         {
             if (entry is not JsonObject obj) throw new InvalidOperationException("library.analyze result entry must be an object.");
-            var id = (string?)obj["id"] ?? throw new InvalidOperationException("library.analyze result entry is missing id.");
-            var outputs = obj["outputs"] is JsonObject o ? (JsonObject)o.DeepClone() : new JsonObject();
-            results.Add(new LibraryAnalyzeItemResult(id, outputs));
+            var id = (string?)obj["id"];
+            if (string.IsNullOrWhiteSpace(id))
+                throw new InvalidOperationException("library.analyze result entry is missing id.");
+            if (obj["outputs"] is not JsonObject o)
+                throw new InvalidOperationException($"library.analyze result entry '{id}' is missing outputs object.");
+            results.Add(new LibraryAnalyzeItemResult(id, (JsonObject)o.DeepClone()));
         }
 
         var models = new List<ModelUsed>(modelsArr.Count);
@@ -298,10 +734,10 @@ public sealed class RuntimeLibraryAnalysisEngine(PackStore packs, OnnxEngine? on
 
     public async Task<LibraryAnalyzeResponse> AnalyzeAsync(LibraryAnalyzeRequest request, string nodeId, CancellationToken ct)
     {
+        LibraryAnalyzeContract.ValidateUniqueRequestIds(request.Items);
         var models = ModelsForStages(request.Stages);
         LibraryAnalyzeContract.VerifyModelPins(request.ModelPins, models);
 
-        // Verify required packs are installed before executing ONNX sessions.
         foreach (var model in models)
         {
             string state;

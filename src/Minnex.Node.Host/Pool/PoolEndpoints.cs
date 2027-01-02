@@ -16,7 +16,8 @@ public sealed record NodeControlsView(
     PauseStatusView Pause,
     AutostartStatusView Autostart,
     bool AllowRemoteCompute,
-    TrayStatusView Tray);
+    TrayStatusView Tray,
+    bool LocalWorkerEnabled = true);
 
 /// <summary>Current platform tray adapter state and persisted preference.</summary>
 public sealed record TrayStatusView(string Backend, bool Active, bool Enabled = true);
@@ -70,7 +71,7 @@ public static class PoolEndpoints
             var req = await WorkEndpoints.Read<PairPeerNodeRequest>(context, "a peer pairing request");
             if (req is null) throw NodeFailure.Invalid("Peer pairing payload is required.");
             var localLabel = gateway?.StateStore.ComputerName ?? "Minnex Node";
-            var view = await PairPeerNodeAsync(pool, req, localLabel, aborted);
+            var view = await PairPeerNodeAsync(pool, req, localLabel, aborted, gateway);
             return Results.Json(view, NodeJson.Options, statusCode: 201);
         }));
 
@@ -184,24 +185,39 @@ public static class PoolEndpoints
             pool.Pause.GetStatus(),
             autostart.GetStatus(),
             pool.AllowRemoteCompute,
-            ReadTrayStatus(trayAdapter, trayEnabled));
+            ReadTrayStatus(trayAdapter, trayEnabled),
+            pool.LocalWorkerEnabled);
 
     public static async Task<PoolNodeView> PairPeerNodeAsync(
         ComputePoolManager pool,
         PairPeerNodeRequest req,
         string localDeviceLabel,
-        CancellationToken ct)
+        CancellationToken ct,
+        NetworkGatewayService? gateway = null)
     {
         if (string.IsNullOrWhiteSpace(req.PairUrl))
             throw NodeFailure.Invalid("pairUrl is required.", "pairUrl");
         if (!Uri.TryCreate(req.PairUrl.Trim(), UriKind.Absolute, out var uri) || !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
             throw NodeFailure.Invalid("pairUrl must be an https:// URL.", "pairUrl");
-        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
-            throw NodeFailure.Invalid("pairUrl must not include credentials or a fragment.", "pairUrl");
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw NodeFailure.Invalid("pairUrl must not include credentials.", "pairUrl");
         if (uri.Port is 80 or 443 or <= 0)
             throw NodeFailure.Invalid("pairUrl must include the unprivileged HTTPS port of the remote Node.", "pairUrl");
 
         var rawCode = req.Code;
+        // Prefer fragment (#code=XXXX-XXXX) per Spec §5.1, falling back to query string only for legacy pasted inputs.
+        if (string.IsNullOrWhiteSpace(rawCode) && !string.IsNullOrEmpty(uri.Fragment))
+        {
+            foreach (var part in uri.Fragment.TrimStart('#').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = part.Split('=', 2);
+                if (kv.Length == 2 && string.Equals(kv[0], "code", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawCode = Uri.UnescapeDataString(kv[1]);
+                    break;
+                }
+            }
+        }
         if (string.IsNullOrWhiteSpace(rawCode) && !string.IsNullOrEmpty(uri.Query))
         {
             foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
@@ -210,6 +226,19 @@ public static class PoolEndpoints
                 if (kv.Length == 2 && string.Equals(kv[0], "code", StringComparison.OrdinalIgnoreCase))
                 {
                     rawCode = Uri.UnescapeDataString(kv[1]);
+                    break;
+                }
+            }
+        }
+        string? inviteIdFromUrl = null;
+        if (!string.IsNullOrEmpty(uri.Query))
+        {
+            foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = part.Split('=', 2);
+                if (kv.Length == 2 && string.Equals(kv[0], "invite", StringComparison.OrdinalIgnoreCase))
+                {
+                    inviteIdFromUrl = Uri.UnescapeDataString(kv[1]);
                     break;
                 }
             }
@@ -286,6 +315,7 @@ public static class PoolEndpoints
                     mlkem768Ek = Convert.ToBase64String(spakeV2.MlKem768Ek),
                     deviceLabel = localDeviceLabel,
                     deviceKind = "node",
+                    inviteId = inviteIdFromUrl,
                 }, NodeJson.Options, token);
                 var startBody = await ReadBoundedTextAsync(startResp.Content, 65536, token);
                 if (!startResp.IsSuccessStatusCode)
@@ -396,6 +426,7 @@ public static class PoolEndpoints
                     pA = Convert.ToBase64String(spake.PublicShareA),
                     deviceLabel = localDeviceLabel,
                     deviceKind = "node",
+                    inviteId = inviteIdFromUrl,
                 }, NodeJson.Options, token);
                 var startBody = await ReadBoundedTextAsync(startResp.Content, 65536, token);
                 if (!startResp.IsSuccessStatusCode)
@@ -553,7 +584,33 @@ public static class PoolEndpoints
             GpuVramBytes: gpuVram,
             SystemMemoryBytes: systemMemoryBytes);
 
-        return pool.UpsertPeer(config);
+        var view = pool.UpsertPeer(config);
+        // Enable outbound sendCompute (0 inbound ports!) and record conservative default peer privacy policy.
+        if (gateway is not null)
+        {
+            var cur = gateway.CurrentPolicy;
+            var peers = new Dictionary<string, Tjalve.Minnex.Storage.Security.OutboundPeerPolicy>(cur.OutboundPeers, StringComparer.Ordinal)
+            {
+                [config.Id] = new Tjalve.Minnex.Storage.Security.OutboundPeerPolicy(
+                    PeerId: config.Id,
+                    Label: config.Name,
+                    Enabled: true,
+                    AllowedApps: Tjalve.Minnex.Storage.Security.ScopeAllowList.Of(["photos"]),
+                    AllowedDataCategories: Tjalve.Minnex.Storage.Security.ScopeAllowList.Of([Tjalve.Minnex.Storage.Security.DataCategories.MediaVision]),
+                    DeniedDataCategories: null,
+                    PeerGeneration: cur.OutboundPeers.TryGetValue(config.Id, out var prevP) ? prevP.PeerGeneration + 1 : 1),
+            };
+            var next = cur with
+            {
+                Capabilities = cur.Capabilities with
+                {
+                    SendCompute = cur.Capabilities.SendCompute with { Enabled = true },
+                },
+                OutboundPeers = peers,
+            };
+            await gateway.UpdatePolicyAsync(next, ct: ct);
+        }
+        return view;
     }
 
     static JsonObject? TryParseObj(string json)

@@ -37,7 +37,8 @@ public sealed class NodeNetHardeningAndHardwareTests
 
         public Task<LibraryAnalyzeResponse> AnalyzeAsync(LibraryAnalyzeRequest request, string nodeId, CancellationToken ct)
         {
-            var results = request.Items.Select(i => new LibraryAnalyzeItemResult(i.Id, new System.Text.Json.Nodes.JsonObject())).ToArray();
+            var results = request.Items.Select((i, idx) =>
+                new LibraryAnalyzeItemResult(i.Id, TestStageOutputs.BuildOutputsForStages(request.Stages, idx))).ToArray();
             return Task.FromResult(new LibraryAnalyzeResponse(results, ModelsForStages(request.Stages), nodeId, "cpu"));
         }
     }
@@ -118,6 +119,7 @@ public sealed class NodeNetHardeningAndHardwareTests
     {
         await using var scratch = new ScratchDir();
         var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(sendCompute: true);
         await using var gateway = new NetworkGatewayService(scratch.Paths, settings, mdnsPacketSink: _ => { });
         var pause = new PauseControl();
 
@@ -193,7 +195,7 @@ public sealed class NodeNetHardeningAndHardwareTests
     }
 
     [Fact]
-    public async Task Issue78_Tailscale_only_bind_mode_fails_cleanly_when_unavailable_and_binds_when_available()
+    public async Task Issue78_Tailscale_only_bind_mode_fails_cleanly_when_unavailable_and_rejects_non_tailscale_addresses()
     {
         await using var scratch = new ScratchDir();
         var settings = NodeSettings.Load(scratch.Paths.Data);
@@ -201,17 +203,22 @@ public sealed class NodeNetHardeningAndHardwareTests
         await using (var unavailable = new NetworkGatewayService(
             scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: new ThrowingTailscaleProvider(), tailscaleAddress: () => null))
         {
-            await Assert.ThrowsAsync<NodeSettingsException>(() =>
-                unavailable.UpdateSettingsAsync(new NetworkSettingsUpdate(Enabled: true, TailscaleOnly: true)));
+            var ex = await Assert.ThrowsAsync<GatewayPolicyException>(() =>
+                unavailable.UpdateSettingsAsync(new NetworkSettingsUpdate(RemoteCompute: true, TailscaleOnly: true)));
+            Assert.Equal(503, ex.Status);
+            Assert.Equal("tailscale_interface_unavailable", ex.Code);
+            Assert.False(unavailable.IsListening);
         }
 
-        await using (var available = new NetworkGatewayService(
-            scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: new ThrowingTailscaleProvider(), tailscaleAddress: () => IPAddress.Loopback))
+        // Strict Spec §5.2: tailscaleOnly rejects explicit non-Tailscale / wildcard bind addresses with 400 invalid_bind_conflict.
+        await using (var conflict = new NetworkGatewayService(
+            scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: new ThrowingTailscaleProvider(), tailscaleAddress: () => null))
         {
-            var status = await available.UpdateSettingsAsync(new NetworkSettingsUpdate(Enabled: true, TailscaleOnly: true));
-            Assert.True(status.Listening);
-            Assert.True(status.TailscaleOnly);
-            Assert.Equal("127.0.0.1", status.BindAddress);
+            var ex = await Assert.ThrowsAsync<GatewayPolicyException>(() =>
+                conflict.UpdateSettingsAsync(new NetworkSettingsUpdate(RemoteCompute: true, TailscaleOnly: true, BindAddress: "0.0.0.0")));
+            Assert.Equal(400, ex.Status);
+            Assert.Equal("invalid_bind_conflict", ex.Code);
+            Assert.False(conflict.IsListening);
         }
     }
 
@@ -233,10 +240,10 @@ public sealed class NodeNetHardeningAndHardwareTests
             tailscale: new ThrowingTailscaleProvider(),
             rateLimits: limits);
 
-        var status = await gateway.UpdateSettingsAsync(new NetworkSettingsUpdate(Enabled: true, BindAddress: "127.0.0.1"));
+        var status = await gateway.UpdateSettingsAsync(new NetworkSettingsUpdate(RemoteCompute: true, BindAddress: "127.0.0.1"));
         var baseUrl = $"https://127.0.0.1:{status.Port}";
-        var (_, tokenA) = gateway.StateStore.AddDevice("Device A", "node");
-        var (_, tokenB) = gateway.StateStore.AddDevice("Device B", "node");
+        var (_, tokenA) = gateway.StateStore.AddDevice("Device A", "node", approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
+        var (_, tokenB) = gateway.StateStore.AddDevice("Device B", "node", approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
 
         using var client = CreateInsecureLoopbackClient();
 

@@ -243,21 +243,33 @@ public sealed class GatewayFilesAndPackVersionsTests
     }
 
     [Fact]
-    public async Task Gateway_proxies_paths_with_file_extensions_over_http_and_https()
+    public async Task Gateway_proxies_paths_with_file_extensions_over_https()
     {
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            Capabilities = settings.SecurityPolicy.Capabilities with
+            {
+                ShareApps = new Dictionary<string, Tjalve.Minnex.Storage.Security.ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1),
+                },
+            },
+            Transport = settings.SecurityPolicy.Transport with { BindAddress = "127.0.0.1" },
+        };
         settings.Save(scratch.Paths.Data);
 
         await using var gateway = new NetworkGatewayService(
             scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: NoTailscaleProvider.Instance);
         await gateway.StartIfEnabledAsync();
 
-        var (_, token) = gateway.StateStore.AddDevice("Viewer Browser", "browser");
+        var (_, token) = gateway.StateStore.AddDevice(
+            "Viewer Browser",
+            "browser",
+            approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos")]);
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
-        var httpBase = $"http://127.0.0.1:{gateway.ListeningHttpPort}";
 
         using var client = CreateGatewayClient();
         var paths = new (string Path, string ExpectedMediaType, string ExpectedText)[]
@@ -268,18 +280,15 @@ public sealed class GatewayFilesAndPackVersionsTests
             ("/photos/api/app/items/1/thumb.jpg", "image/jpeg", "JPEG-1"),
         };
 
-        foreach (var (baseUrl, cookieName) in new[] { (httpsBase, "minnex_photos_gw"), (httpBase, "minnex_photos_gw_http") })
+        foreach (var (path, expectedType, expectedText) in paths)
         {
-            foreach (var (path, expectedType, expectedText) in paths)
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}{path}");
-                req.Headers.Add("Cookie", $"{cookieName}={token}");
-                using var resp = await client.SendAsync(req);
-                Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-                Assert.Equal(expectedType, resp.Content.Headers.ContentType?.MediaType);
-                var body = await resp.Content.ReadAsStringAsync();
-                Assert.Contains(expectedText, body, StringComparison.Ordinal);
-            }
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}{path}");
+            req.Headers.Add("Cookie", $"minnex_photos_gw={token}");
+            using var resp = await client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(expectedType, resp.Content.Headers.ContentType?.MediaType);
+            var body = await resp.Content.ReadAsStringAsync();
+            Assert.Contains(expectedText, body, StringComparison.Ordinal);
         }
     }
 
@@ -289,7 +298,17 @@ public sealed class GatewayFilesAndPackVersionsTests
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            Capabilities = settings.SecurityPolicy.Capabilities with
+            {
+                ShareApps = new Dictionary<string, Tjalve.Minnex.Storage.Security.ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1),
+                },
+            },
+            Transport = settings.SecurityPolicy.Transport with { BindAddress = "127.0.0.1" },
+        };
         settings.Save(scratch.Paths.Data);
 
         // Use GatewayRateLimitOptions.Default (no override).
@@ -297,7 +316,10 @@ public sealed class GatewayFilesAndPackVersionsTests
             scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: NoTailscaleProvider.Instance);
         await gateway.StartIfEnabledAsync();
 
-        var (_, token) = gateway.StateStore.AddDevice("iPhone Safari", "mobile-browser");
+        var (_, token) = gateway.StateStore.AddDevice(
+            "Phone Safari",
+            "mobile-browser",
+            approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos")]);
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
         using var client = CreateGatewayClient(http2: true);
 
@@ -326,36 +348,52 @@ public sealed class GatewayFilesAndPackVersionsTests
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            Capabilities = settings.SecurityPolicy.Capabilities with
+            {
+                ShareApps = new Dictionary<string, Tjalve.Minnex.Storage.Security.ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: true, ShareGeneration: 1),
+                },
+            },
+            Transport = settings.SecurityPolicy.Transport with { BindAddress = "127.0.0.1" },
+        };
         settings.Save(scratch.Paths.Data);
 
         await using var gateway = new NetworkGatewayService(
             scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: NoTailscaleProvider.Instance);
         await gateway.StartIfEnabledAsync();
 
-        var (_, token) = gateway.StateStore.AddDevice("Viewer Browser", "browser");
+        var (_, token) = gateway.StateStore.AddDevice(
+            "Viewer Browser",
+            "browser",
+            approvedGrants:
+            [
+                Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos"),
+                Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppEdit("photos"),
+            ]);
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
-        var httpBase = $"http://127.0.0.1:{gateway.ListeningHttpPort}";
 
-        // Test over HTTP/2 (HTTPS) and HTTP/1.1 (HTTP) for bodyless PATCH, POST, and PUT.
+        // Test over HTTP/2 and HTTP/1.1 (both over HTTPS) for bodyless PATCH, POST, and PUT.
         using var h2Client = CreateGatewayClient(http2: true);
         using var h1Client = CreateGatewayClient(http2: false);
 
-        foreach (var (client, baseUrl, cookieName) in new[] { (h2Client, httpsBase, "minnex_photos_gw"), (h1Client, httpBase, "minnex_photos_gw_http") })
+        foreach (var client in new[] { h2Client, h1Client })
         {
             foreach (var method in new[] { HttpMethod.Patch, HttpMethod.Post, HttpMethod.Put })
             {
-                using var req = new HttpRequestMessage(method, $"{baseUrl}/photos/api/app/jobs/1/pause")
+                using var req = new HttpRequestMessage(method, $"{httpsBase}/photos/api/app/jobs/1/pause")
                 {
                     Version = client.DefaultRequestVersion,
                     VersionPolicy = client.DefaultVersionPolicy,
                 };
-                req.Headers.Add("Cookie", $"{cookieName}={token}");
-                req.Headers.Add("Origin", baseUrl);
+                req.Headers.Add("Cookie", $"minnex_photos_gw={token}");
+                req.Headers.Add("Origin", httpsBase);
                 using var resp = await client.SendAsync(req);
 
                 Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-                Assert.True(string.IsNullOrEmpty(photos.LastTransferEncoding), $"Expected no Transfer-Encoding for bodyless {method} over {baseUrl}, got '{photos.LastTransferEncoding}'.");
+                Assert.True(string.IsNullOrEmpty(photos.LastTransferEncoding), $"Expected no Transfer-Encoding for bodyless {method} over {httpsBase}, got '{photos.LastTransferEncoding}'.");
                 Assert.True(photos.LastContentLength is null or 0, $"Expected null or 0 Content-Length for bodyless {method}, got {photos.LastContentLength}.");
                 Assert.Equal("", photos.LastBodyText);
             }
@@ -384,7 +422,7 @@ public sealed class GatewayFilesAndPackVersionsTests
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         await using var gateway = new NetworkGatewayService(
@@ -506,7 +544,10 @@ public sealed class GatewayFilesAndPackVersionsTests
         gateway.AttachPackStore(store);
         await gateway.StartIfEnabledAsync();
 
-        var (_, peerToken) = gateway.StateStore.AddDevice("Peer Compute Node", "node");
+        var (_, peerToken) = gateway.StateStore.AddDevice(
+            "Peer Compute Node",
+            "node",
+            approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
         using var client = CreateGatewayClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", peerToken);
@@ -578,7 +619,10 @@ public sealed class GatewayFilesAndPackVersionsTests
         try
         {
             var gateway = host.Services.GetRequiredService<NetworkGatewayService>();
-            var (_, peerToken) = gateway.StateStore.AddDevice("Peer Node", "node");
+            var (_, peerToken) = gateway.StateStore.AddDevice(
+                "Peer Node",
+                "node",
+                approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
             var payload = LibraryAnalyzeContract.ToJson(new LibraryAnalyzeRequest(
                 Items: [new LibraryAnalyzeItem("img-1", [0xFF, 0xD8, 0xFF, 0xE0])],
                 Stages: ["visual"]));

@@ -148,7 +148,7 @@ public sealed class MigrationSnapshotChaosTests : IDisposable
         foreach (var dir in Directory.GetDirectories(backupsDir))
         {
             var name = Path.GetFileName(dir);
-            if (name.StartsWith(".staging-", StringComparison.Ordinal)) continue;
+            if (name.StartsWith(".staging-", StringComparison.Ordinal) || name == MigrationSnapshot.TxRestoreDirName) continue;
             _ = SnapshotManifest.Read(MigrationSnapshot.ManifestPath(dir));
         }
     }
@@ -159,6 +159,7 @@ public sealed class MigrationSnapshotChaosTests : IDisposable
         if (Directory.Exists(backupsDir))
         {
             Assert.Empty(Directory.GetDirectories(backupsDir, ".staging-*"));
+            Assert.False(Directory.Exists(MigrationSnapshot.TxRestoreDir(dataDir)));
         }
 
         var restoring = new List<string>();
@@ -367,7 +368,7 @@ public sealed class MigrationSnapshotChaosTests : IDisposable
                     {
                         OpenHandle = (path, mode, access, share) =>
                         {
-                            if (path.EndsWith(".restoring", StringComparison.Ordinal)
+                            if (path.Contains(MigrationSnapshot.TxRestoreDirName, StringComparison.Ordinal)
                                 && mode is FileMode.Create or FileMode.CreateNew
                                 && !rollbackFaultFired)
                             {

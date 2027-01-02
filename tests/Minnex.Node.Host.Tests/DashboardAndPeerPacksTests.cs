@@ -436,8 +436,8 @@ public sealed class DashboardAndPeerPacksTests
             Assert.Equal(HttpStatusCode.OK, (await uiHttp.PutAsJsonAsync("/v1/tray", new { enabled = false })).StatusCode);
             Assert.False(NodeSettings.Load(hostScratch.Paths.Data).TrayEnabled);
 
-            // 2. Pair a computer or app: generates inline SVG QR code + 8-char code.
-            using (var pairResp = await uiHttp.PostAsJsonAsync("/v1/network/pair", new { }))
+            // 2. Pair a computer or app: enable remote compute and generate inline SVG QR code + 8-char code.
+            using (var pairResp = await uiHttp.PostAsJsonAsync("/v1/network/pair", new { enableRemoteCompute = true }))
             {
                 Assert.Equal(HttpStatusCode.OK, pairResp.StatusCode);
                 var pairSession = await pairResp.Content.ReadFromJsonAsync<PairSessionResponse>(NodeJson.Options);
@@ -445,13 +445,15 @@ public sealed class DashboardAndPeerPacksTests
                 Assert.NotNull(pairSession!.QrSvg);
                 Assert.Contains("<svg", pairSession.QrSvg, StringComparison.Ordinal);
                 Assert.Matches(@"^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$", pairSession.Code);
+                Assert.Contains("#code=", pairSession.PairUrl, StringComparison.Ordinal);
+                Assert.DoesNotContain("?code=", pairSession.PairUrl, StringComparison.Ordinal);
             }
             Assert.Equal(HttpStatusCode.OK, (await uiHttp.DeleteAsync("/v1/network/pair")).StatusCode);
 
             // 3. Pair another compute Node into Primary Studio's compute pool via POST /v1/pool/pair!
             var peerGateway = peerHost.Services.GetRequiredService<NetworkGatewayService>();
-            var peerWindow = await peerGateway.OpenPairingWindowAsync();
-            var peerPairUrl = $"https://127.0.0.1:{peerGateway.ListeningPort}/pair?code={peerWindow.Code}";
+            var peerWindow = await peerGateway.OpenPairingWindowAsync(enableRemoteCompute: true);
+            var peerPairUrl = $"https://127.0.0.1:{peerGateway.ListeningPort}/pair?invite={peerWindow.InviteId}#code={peerWindow.Code}";
             using (var poolPairResp = await uiHttp.PostAsJsonAsync("/v1/pool/pair", new { pairUrl = peerPairUrl }))
             {
                 Assert.Equal(HttpStatusCode.Created, poolPairResp.StatusCode);
@@ -581,7 +583,7 @@ public sealed class DashboardAndPeerPacksTests
         };
 
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", RemoteCompute: false);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", acceptCompute: false, sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var transport = new LoopbackTokenTransport(scratch.Paths.State);
@@ -659,7 +661,7 @@ public sealed class DashboardAndPeerPacksTests
                 Assert.Equal(HttpStatusCode.Unauthorized, forgedResp.StatusCode);
             }
 
-            // (b) Valid paired token while AllowRemoteCompute is false -> 403 remote_compute_disabled.
+            // (b) Valid paired viewer token while AllowRemoteCompute is false -> 403 capability_disabled.
             using (var disabledReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/node/v1/packs/ensure")
             {
                 Content = JsonContent.Create(new { packIds = new[] { openPack.Id } }),
@@ -669,7 +671,7 @@ public sealed class DashboardAndPeerPacksTests
                 using var disabledResp = await gwHttp.SendAsync(disabledReq);
                 Assert.Equal(HttpStatusCode.Forbidden, disabledResp.StatusCode);
                 var errJson = await disabledResp.Content.ReadFromJsonAsync<JsonObject>();
-                Assert.Equal("remote_compute_disabled", (string?)errJson?["error"]?["code"]);
+                Assert.Equal("capability_disabled", (string?)errJson?["error"]?["code"]);
             }
 
             // 3. Run `minnex-node pair --allow-compute --computer-name "Compute Box"` -> enables remoteCompute and opens valid SPAKE2 session in one step!
@@ -684,6 +686,33 @@ public sealed class DashboardAndPeerPacksTests
             Assert.Contains("Remote AI:     enabled", allowOut.ToString(), StringComparison.Ordinal);
             Assert.DoesNotContain("Note: Pass --allow-compute", allowOut.ToString(), StringComparison.Ordinal);
             Assert.True(NodeSettings.Load(scratch.Paths.Data).Network.RemoteCompute);
+
+            // Pair a compute-granted peer using the new --allow-compute invite code.
+            var codeMatch2 = Regex.Match(allowOut.ToString(), @"Pairing code:\s+([2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4})");
+            Assert.True(codeMatch2.Success);
+            {
+                var spake2 = Spake2.StartClient(codeMatch2.Groups[1].Value);
+                var sResp2 = await gwHttp.PostAsJsonAsync($"{gwBase}/pair/start", new
+                {
+                    pA = Convert.ToBase64String(spake2.PublicShareA),
+                    deviceLabel = "Compute Peer",
+                    deviceKind = "node",
+                });
+                var sJson2 = await sResp2.Content.ReadFromJsonAsync<JsonObject>();
+                var fin2 = Spake2.FinishClient(spake2, Convert.FromBase64String(sJson2!["pB"]!.GetValue<string>()));
+                var fResp2 = await gwHttp.PostAsJsonAsync($"{gwBase}/pair/finish", new
+                {
+                    sessionId = sJson2["sessionId"]!.GetValue<string>(),
+                    confirmation = Convert.ToBase64String(fin2.ClientConfirmation),
+                });
+                Assert.Equal(HttpStatusCode.OK, fResp2.StatusCode);
+                var fJson2 = await fResp2.Content.ReadFromJsonAsync<JsonObject>();
+                pairedToken = Spake2.OpenPairingSecret(
+                    fin2.SharedKey,
+                    sJson2["sessionId"]!.GetValue<string>(),
+                    fJson2!["tlsCertSha256"]!.GetValue<string>(),
+                    fJson2["sealedToken"]!.GetValue<string>());
+            }
 
             // Negative CLI cases for PairCommand.
             Assert.Equal(2, await PairCommand.Run(["--computer-name"], new StringWriter(), new StringWriter(), scratch.Env));

@@ -151,10 +151,15 @@ public sealed class ComputePoolTests
             computerName: "Private Node",
             libraryEngine: engine,
             remoteCompute: false,
-            enableNetwork: true);
+            enableNetwork: true,
+            sharedApps: ["photos"]);
 
         var gateway = host.App.Services.GetRequiredService<NetworkGatewayService>();
-        var (token, certSha256) = await PairDeviceViaSpake2Async(gateway, "Peer Caller");
+        var (_, token) = gateway.StateStore.AddDevice(
+            "Peer Caller",
+            Tjalve.Minnex.Storage.Security.DeviceKinds.Node,
+            approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
+        var certSha256 = gateway.ServerCertSha256!;
 
         using var peerClient = new HttpPeerAnalysisClient();
         var peer = new PoolPeerConfig("private", "Private Node", gateway.GatewayUrl!, token, certSha256);
@@ -162,7 +167,7 @@ public sealed class ComputePoolTests
 
         var ex = await Assert.ThrowsAsync<PeerNodeException>(() => peerClient.AnalyzeAsync(peer, req, CancellationToken.None));
         Assert.Equal(403, ex.StatusCode);
-        Assert.Equal("remote_compute_disabled", ex.Code);
+        Assert.Equal("capability_disabled", ex.Code);
     }
 
     [Fact]
@@ -1044,6 +1049,8 @@ public sealed class ComputePoolTests
         IHardwareProbe? hardwareProbe = null,
         bool remoteCompute = false,
         bool enableNetwork = false,
+        bool sendCompute = true,
+        string[]? sharedApps = null,
         TimeProvider? time = null,
         AutostartEnvironment? autostartEnvironment = null,
         ISystemTrayAdapter? trayAdapter = null)
@@ -1052,14 +1059,12 @@ public sealed class ComputePoolTests
         var paths = TestNode.PathsIn(root);
         paths.EnsureCreated();
         var transport = new LoopbackTokenTransport(paths.State);
-        var settings = NodeSettings.Load(paths.Data) with
-        {
-            Network = new NetworkSettings(
-                Enabled: enableNetwork,
-                Port: null,
-                BindAddress: "127.0.0.1",
-                RemoteCompute: remoteCompute),
-        };
+        var settings = NodeSettings.Load(paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+            bindAddress: "127.0.0.1",
+            acceptCompute: remoteCompute,
+            sendCompute: sendCompute,
+            sharedApps: sharedApps ?? (enableNetwork && !remoteCompute ? ["photos"] : null));
         var app = NodeHost.Build(
             new NodeOptions { Spike = true },
             paths,
@@ -1179,12 +1184,8 @@ public sealed class ComputePoolTests
                     var useLarge = stage is "faces" or "pets" or "ocr";
                     var img = useLarge ? lg : med;
                     var hash = useLarge ? lgHash : medHash;
-                    outputs[stage] = new JsonObject
-                    {
-                        ["width"] = img.Width,
-                        ["height"] = img.Height,
-                        ["pixelSha256"] = hash,
-                    };
+                    var seed = hash[0] + hash[1];
+                    outputs[stage] = TestStageOutputs.BuildStageOutput(stage, seed, img.Width, img.Height, hash);
                 }
                 results.Add(new LibraryAnalyzeItemResult(item.Id, outputs));
             }
@@ -1194,8 +1195,8 @@ public sealed class ComputePoolTests
         public static LibraryAnalyzeResponse BuildSyntheticResponse(LibraryAnalyzeRequest request, string nodeId)
         {
             var models = LibraryAnalyzeContract.CatalogModelsForStages(request.Stages);
-            var results = request.Items.Select(item =>
-                new LibraryAnalyzeItemResult(item.Id, new JsonObject { ["ok"] = true })).ToArray();
+            var results = request.Items.Select((item, idx) =>
+                new LibraryAnalyzeItemResult(item.Id, TestStageOutputs.BuildOutputsForStages(request.Stages, idx))).ToArray();
             return new LibraryAnalyzeResponse(results, models, nodeId, "cpu");
         }
     }
