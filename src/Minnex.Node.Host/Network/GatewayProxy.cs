@@ -1,16 +1,26 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
 using Microsoft.AspNetCore.Http.Features;
 using Tjalve.Minnex.Storage;
 using Tjalve.Minnex.Storage.Surfaces;
 
 namespace Minnex.Node.Host.Network;
 
+/// <summary>Verified zero-trust gateway headers injected onto loopback app upstream requests (Spec §3.5).</summary>
+public sealed record GatewayForwardMetadata(
+    string DeviceId,
+    string GrantMode = "view",
+    string? LibraryId = null,
+    long ShareGeneration = 1,
+    long DeviceGeneration = 1);
+
 /// <summary>
 /// Reverse proxy forwarding authenticated gateway requests under <c>/&lt;app&gt;/</c> (and <c>/</c> for <c>home</c>)
 /// to the local app's loopback HTTP endpoint registered in <c>&lt;apps&gt;/&lt;app&gt;.json</c>.
-/// Preserves streaming uploads, streaming downloads, and unbuffered SSE while injecting <c>X-Forwarded-Prefix: /&lt;app&gt;</c>.
+/// Strips all client-supplied <c>X-Minnex-*</c> and <c>X-Forwarded-*</c> headers and injects verified gateway scope
+/// and generation headers while tracking active streams in <see cref="WorkAdmissionTracker"/> and honoring
+/// <see cref="SecurityCancellationHub"/> aborts.
 /// </summary>
 public sealed class GatewayProxy : IDisposable
 {
@@ -106,13 +116,30 @@ public sealed class GatewayProxy : IDisposable
         return result;
     }
 
+    public Task ForwardAsync(
+        HttpContext context,
+        string appId,
+        string subPath,
+        CancellationToken ct,
+        string? pairedDeviceId = null) =>
+        ForwardAsync(
+            context,
+            appId,
+            subPath,
+            ct,
+            new GatewayForwardMetadata(pairedDeviceId ?? ""),
+            workTracker: null);
+
     public async Task ForwardAsync(
         HttpContext context,
         string appId,
         string subPath,
         CancellationToken ct,
-        string? pairedDeviceId = null)
+        GatewayForwardMetadata metadata,
+        WorkAdmissionTracker? workTracker = null)
     {
+        using var streamWork = workTracker?.Track(WorkKind.GatewayStream, out _);
+
         Tjalve.Minnex.Storage.Surfaces.AppRecord? record;
         try
         {
@@ -159,133 +186,153 @@ public sealed class GatewayProxy : IDisposable
         var canRetry = !hasBody || bufferedBody is not null;
 
         HttpResponseMessage? response = null;
-        for (var attempt = 0; attempt < 2; attempt++)
+        try
         {
-            var running = record?.Running;
-            if (running?.Url is null)
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                await WriteAppUnavailableAsync(context, appId, attemptedStart);
-                return;
-            }
-
-            if (!Uri.TryCreate(running.Url, UriKind.Absolute, out var baseUri)
-                || !string.Equals(baseUri.Scheme, "http", StringComparison.OrdinalIgnoreCase)
-                || !IsLoopbackHost(baseUri.Host))
-            {
-                await NodeErrors.Write(context, 502, "invalid_backend", $"App '{appId}' does not advertise a valid loopback HTTP URL.");
-                return;
-            }
-
-            var currentUrl = running.Url;
-            var currentTokenFile = running.TokenFile;
-            var (localToken, tokenReadError) = await TryReadLaunchTokenAsync(currentTokenFile, ct);
-            if (tokenReadError is not null)
-            {
-                if (attempt == 0 && canRetry)
+                ct.ThrowIfCancellationRequested();
+                var running = record?.Running;
+                if (running?.Url is null)
                 {
-                    var refreshed = await TryRecoverAfterTokenReadFailureAsync(appId, ct);
-                    if (refreshed is not null)
-                    {
-                        record = refreshed;
-                        continue;
-                    }
+                    await WriteAppUnavailableAsync(context, appId, attemptedStart);
+                    return;
                 }
-                Console.Error.WriteLine($"[gateway] failed to read launch token for '{appId}' ({tokenReadError.GetType().Name}): {tokenReadError.Message}");
-                await NodeErrors.Write(
-                    context,
-                    502,
-                    "bad_gateway",
-                    $"Could not read the local launch token for '{appId}'.",
-                    $"Restart '{appId}' on the host and try again.");
-                return;
-            }
 
-            using var upstream = BuildUpstreamRequest(context, appId, subPath, baseUri, localToken, pairedDeviceId, hasBody, bufferedBody);
-            try
-            {
-                response = await _http.SendAsync(upstream, HttpCompletionOption.ResponseHeadersRead, ct);
-            }
-            catch (HttpRequestException)
-            {
-                if (attempt == 0 && canRetry)
+                if (!Uri.TryCreate(running.Url, UriKind.Absolute, out var baseUri)
+                    || !string.Equals(baseUri.Scheme, "http", StringComparison.OrdinalIgnoreCase)
+                    || !IsLoopbackHost(baseUri.Host))
                 {
-                    var (refreshed, triedStart) = await TryRecoverAfterConnectionFailureAsync(appId, currentUrl, ct);
+                    await NodeErrors.Write(context, 502, "invalid_backend", $"App '{appId}' does not advertise a valid loopback HTTP URL.");
+                    return;
+                }
+
+                var currentUrl = running.Url;
+                var currentTokenFile = running.TokenFile;
+                var (localToken, tokenReadError) = await TryReadLaunchTokenAsync(currentTokenFile, ct);
+                if (tokenReadError is not null)
+                {
+                    if (attempt == 0 && canRetry)
+                    {
+                        var refreshed = await TryRecoverAfterTokenReadFailureAsync(appId, ct);
+                        if (refreshed is not null)
+                        {
+                            record = refreshed;
+                            continue;
+                        }
+                    }
+                    Console.Error.WriteLine($"[gateway] failed to read launch token for '{appId}' ({tokenReadError.GetType().Name}): {tokenReadError.Message}");
+                    await NodeErrors.Write(
+                        context,
+                        502,
+                        "bad_gateway",
+                        $"Could not read the local launch token for '{appId}'.",
+                        $"Restart '{appId}' on the host and try again.");
+                    return;
+                }
+
+                using var upstream = BuildUpstreamRequest(context, appId, subPath, baseUri, localToken, metadata, hasBody, bufferedBody);
+                try
+                {
+                    response = await _http.SendAsync(upstream, HttpCompletionOption.ResponseHeadersRead, ct);
+                }
+                catch (HttpRequestException)
+                {
+                    if (attempt == 0 && canRetry)
+                    {
+                        var (refreshed, triedStart) = await TryRecoverAfterConnectionFailureAsync(appId, currentUrl, ct);
+                        attemptedStart |= triedStart;
+                        if (refreshed is not null)
+                        {
+                            record = refreshed;
+                            continue;
+                        }
+                        var latest = TryReadRecord(_appsDir, appId);
+                        if (latest is not null && latest.Running?.Url is null)
+                        {
+                            await WriteAppUnavailableAsync(context, appId, attemptedStart);
+                            return;
+                        }
+                    }
+                    await NodeErrors.Write(context, 502, "bad_gateway", $"Could not reach local app '{appId}'.");
+                    return;
+                }
+
+                if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0 && canRetry)
+                {
+                    var (refreshed, triedStart) = await TryRecoverAfterUnauthorizedAsync(appId, currentUrl, currentTokenFile, localToken, ct);
                     attemptedStart |= triedStart;
                     if (refreshed is not null)
                     {
+                        response.Dispose();
+                        response = null;
                         record = refreshed;
                         continue;
                     }
-                    var latest = TryReadRecord(_appsDir, appId);
-                    if (latest is not null && latest.Running?.Url is null)
-                    {
-                        await WriteAppUnavailableAsync(context, appId, attemptedStart);
-                        return;
-                    }
                 }
+
+                break;
+            }
+
+            if (response is null)
+            {
                 await NodeErrors.Write(context, 502, "bad_gateway", $"Could not reach local app '{appId}'.");
                 return;
             }
 
-            if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0 && canRetry)
+            using (response)
             {
-                var (refreshed, triedStart) = await TryRecoverAfterUnauthorizedAsync(appId, currentUrl, currentTokenFile, localToken, ct);
-                attemptedStart |= triedStart;
-                if (refreshed is not null)
+                context.Response.StatusCode = (int)response.StatusCode;
+                foreach (var header in response.Headers)
                 {
-                    response.Dispose();
-                    response = null;
-                    record = refreshed;
-                    continue;
+                    if (HopByHopHeaders.Contains(header.Key))
+                        continue;
+                    if (string.Equals(header.Key, "Set-Cookie", StringComparison.OrdinalIgnoreCase))
+                        context.Response.Headers.Append("Set-Cookie", header.Value.ToArray());
+                    else
+                        context.Response.Headers[header.Key] = header.Value.ToArray();
                 }
-            }
-
-            break;
-        }
-
-        if (response is null)
-        {
-            await NodeErrors.Write(context, 502, "bad_gateway", $"Could not reach local app '{appId}'.");
-            return;
-        }
-
-        using (response)
-        {
-            context.Response.StatusCode = (int)response.StatusCode;
-            foreach (var header in response.Headers)
-            {
-                if (HopByHopHeaders.Contains(header.Key))
-                    continue;
-                if (string.Equals(header.Key, "Set-Cookie", StringComparison.OrdinalIgnoreCase))
-                    context.Response.Headers.Append("Set-Cookie", header.Value.ToArray());
-                else
-                    context.Response.Headers[header.Key] = header.Value.ToArray();
-            }
-            foreach (var header in response.Content.Headers)
-            {
-                if (!HopByHopHeaders.Contains(header.Key))
-                    context.Response.Headers[header.Key] = header.Value.ToArray();
-            }
-
-            var isSse = response.Content.Headers.ContentType?.MediaType is { } media
-                && string.Equals(media, "text/event-stream", StringComparison.OrdinalIgnoreCase);
-
-            await using var bodyStream = await response.Content.ReadAsStreamAsync(ct);
-            if (isSse)
-            {
-                context.Response.Headers.CacheControl = "no-cache";
-                var buffer = new byte[4096];
-                while (true)
+                foreach (var header in response.Content.Headers)
                 {
-                    var read = await bodyStream.ReadAsync(buffer, ct);
-                    if (read == 0) break;
-                    await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
+                    if (!HopByHopHeaders.Contains(header.Key))
+                        context.Response.Headers[header.Key] = header.Value.ToArray();
+                }
+
+                var isSse = response.Content.Headers.ContentType?.MediaType is { } media
+                    && string.Equals(media, "text/event-stream", StringComparison.OrdinalIgnoreCase);
+
+                await using var bodyStream = await response.Content.ReadAsStreamAsync(ct);
+                if (isSse)
+                {
+                    context.Response.Headers.CacheControl = "no-cache";
                     await context.Response.Body.FlushAsync(ct);
+                    var buffer = new byte[4096];
+                    while (true)
+                    {
+                        var read = await bodyStream.ReadAsync(buffer, ct);
+                        if (read == 0) break;
+                        await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
+                        await context.Response.Body.FlushAsync(ct);
+                    }
+                }
+                else
+                {
+                    await bodyStream.CopyToAsync(context.Response.Body, ct);
                 }
             }
-            else
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Security revocation or share disable aborted an active stream or in-flight request.
+            if (!context.RequestAborted.IsCancellationRequested)
             {
-                await bodyStream.CopyToAsync(context.Response.Body, ct);
+                if (!context.Response.HasStarted)
+                {
+                    await NodeErrors.Write(context, 403, "access_revoked", "Access to this shared app or session was revoked.");
+                }
+                else
+                {
+                    context.Abort();
+                }
             }
         }
     }
@@ -428,7 +475,7 @@ public sealed class GatewayProxy : IDisposable
         string subPath,
         Uri baseUri,
         string? localToken,
-        string? pairedDeviceId,
+        GatewayForwardMetadata metadata,
         bool hasBody,
         byte[]? bufferedBody)
     {
@@ -442,21 +489,27 @@ public sealed class GatewayProxy : IDisposable
         };
         upstream.Headers.Host = $"{baseUri.Host}:{baseUri.Port}";
         upstream.Headers.TryAddWithoutValidation("X-Forwarded-Prefix", $"/{appId}");
-        upstream.Headers.TryAddWithoutValidation("X-Forwarded-Proto", context.Request.IsHttps ? "https" : "http");
+        upstream.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
         if (!string.IsNullOrWhiteSpace(context.Request.Host.Value))
-        {
             upstream.Headers.TryAddWithoutValidation("X-Forwarded-Host", context.Request.Host.Value);
-        }
-        if (!string.IsNullOrWhiteSpace(pairedDeviceId))
+
+        if (!string.IsNullOrWhiteSpace(metadata.DeviceId))
         {
-            upstream.Headers.TryAddWithoutValidation("X-Minnex-Gateway-Device", pairedDeviceId);
+            upstream.Headers.TryAddWithoutValidation("X-Minnex-Gateway-Device", metadata.DeviceId);
+            upstream.Headers.TryAddWithoutValidation("X-Minnex-Gateway-Grant-Mode", metadata.GrantMode);
+            if (!string.IsNullOrWhiteSpace(metadata.LibraryId))
+                upstream.Headers.TryAddWithoutValidation("X-Minnex-Gateway-Library", metadata.LibraryId);
+            upstream.Headers.TryAddWithoutValidation(
+                "X-Minnex-Gateway-Share-Generation",
+                metadata.ShareGeneration.ToString(CultureInfo.InvariantCulture));
+            upstream.Headers.TryAddWithoutValidation(
+                "X-Minnex-Gateway-Device-Generation",
+                metadata.DeviceGeneration.ToString(CultureInfo.InvariantCulture));
         }
 
         // Attach the local app's launch token from its app record (never forward the paired device token).
         if (!string.IsNullOrEmpty(localToken))
-        {
             upstream.Headers.Authorization = new AuthenticationHeaderValue("Bearer", localToken);
-        }
 
         if (hasBody)
         {

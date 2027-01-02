@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -9,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Minnex.Node.Host.Broker;
 using Minnex.Node.Host.Network;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host.Pool;
 
@@ -19,7 +19,31 @@ public sealed record PauseStatusView(
     DateTime? PausedUntil,
     double? RemainingSeconds);
 
-/// <summary>Thread-safe pause state for local AI jobs, driven by both the HTTP API and the platform tray adapter.</summary>
+/// <summary>Persisted Scope 2 local worker state stored in <c>compute-pool.json</c> (mode <c>0600</c>).</summary>
+public sealed record PersistedLocalWorkerState(
+    bool Enabled = true,
+    bool Paused = false,
+    DateTime? PausedUntil = null);
+
+/// <summary>
+/// Captured inbound authorization snapshot verified BOTH at admission and again AFTER waiting on
+/// <c>_localExecutionGate</c> so disabled/revoked/rotated work never starts inference (Spec §7.2).
+/// </summary>
+public sealed record InboundComputeAuthContext(
+    string DeviceId,
+    long CapturedDeviceGeneration,
+    long CapturedHubDeviceGeneration,
+    string GrantId,
+    long CapturedGrantGeneration,
+    long CapturedHubGrantGeneration,
+    long CapturedAcceptGeneration,
+    string SourceApp,
+    string DataCategory);
+
+/// <summary>
+/// Thread-safe Scope 2 pause state for local AI jobs, shared by both the HTTP API and the platform tray adapter,
+/// with durable persistence across restarts.
+/// </summary>
 public sealed class PauseControl(TimeProvider? time = null)
 {
     readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -27,8 +51,20 @@ public sealed class PauseControl(TimeProvider? time = null)
 
     bool _paused;
     DateTime? _pausedUntil;
+    Action<bool, DateTime?>? _persist;
 
     public event Action? Changed;
+
+    internal void AttachPersistence(Action<bool, DateTime?> persist, bool initialPaused, DateTime? initialPausedUntil)
+    {
+        lock (_gate)
+        {
+            _persist = persist;
+            _paused = initialPaused;
+            _pausedUntil = initialPausedUntil;
+            RefreshLocked();
+        }
+    }
 
     public bool IsPaused
     {
@@ -42,6 +78,15 @@ public sealed class PauseControl(TimeProvider? time = null)
         }
     }
 
+    internal (bool Paused, DateTime? PausedUntil) SnapshotRaw()
+    {
+        lock (_gate)
+        {
+            RefreshLocked();
+            return (_paused, _pausedUntil);
+        }
+    }
+
     public PauseStatusView PauseFor(TimeSpan duration)
     {
         if (duration <= TimeSpan.Zero || duration > TimeSpan.FromDays(30))
@@ -49,9 +94,18 @@ public sealed class PauseControl(TimeProvider? time = null)
         PauseStatusView view;
         lock (_gate)
         {
+            var prevPaused = _paused;
+            var prevUntil = _pausedUntil;
             var now = _time.GetUtcNow().UtcDateTime;
             _paused = true;
             _pausedUntil = now + duration;
+            try { _persist?.Invoke(_paused, _pausedUntil); }
+            catch
+            {
+                _paused = prevPaused;
+                _pausedUntil = prevUntil;
+                throw;
+            }
             view = BuildViewLocked(now);
         }
         Changed?.Invoke();
@@ -63,9 +117,18 @@ public sealed class PauseControl(TimeProvider? time = null)
         PauseStatusView view;
         lock (_gate)
         {
+            var prevPaused = _paused;
+            var prevUntil = _pausedUntil;
             var now = _time.GetUtcNow().UtcDateTime;
             _paused = true;
             _pausedUntil = null;
+            try { _persist?.Invoke(_paused, _pausedUntil); }
+            catch
+            {
+                _paused = prevPaused;
+                _pausedUntil = prevUntil;
+                throw;
+            }
             view = BuildViewLocked(now);
         }
         Changed?.Invoke();
@@ -77,9 +140,18 @@ public sealed class PauseControl(TimeProvider? time = null)
         PauseStatusView view;
         lock (_gate)
         {
+            var prevPaused = _paused;
+            var prevUntil = _pausedUntil;
             var now = _time.GetUtcNow().UtcDateTime;
             _paused = false;
             _pausedUntil = null;
+            try { _persist?.Invoke(_paused, _pausedUntil); }
+            catch
+            {
+                _paused = prevPaused;
+                _pausedUntil = prevUntil;
+                throw;
+            }
             view = BuildViewLocked(now);
         }
         Changed?.Invoke();
@@ -164,7 +236,8 @@ public sealed record ComputePoolStatusView(
     int RemainingQueueItems,
     double? EstimatedRemainingSeconds,
     IReadOnlyList<string> ActiveStages,
-    IReadOnlyList<PoolNodeView> Nodes);
+    IReadOnlyList<PoolNodeView> Nodes,
+    bool LocalWorkerEnabled = true);
 
 /// <summary>Result of a pool-scheduled batch analysis, including per-node distribution stats.</summary>
 public sealed record PoolAnalyzeResponse(
@@ -189,11 +262,22 @@ public interface IPeerAnalysisClient : IDisposable
     Task<LibraryAnalyzeResponse> AnalyzeAsync(PoolPeerConfig peer, LibraryAnalyzeRequest request, CancellationToken ct);
 }
 
+/// <summary>Optional extended peer client interface supporting live pre-send authorization checks before every candidate retry.</summary>
+public interface IGuardedPeerAnalysisClient : IPeerAnalysisClient
+{
+    Task<LibraryAnalyzeResponse> AnalyzeAsync(
+        PoolPeerConfig peer,
+        LibraryAnalyzeRequest request,
+        Func<bool>? preSendGuard,
+        CancellationToken ct);
+}
+
 /// <summary>
-/// Production HTTPS (TLS 1.3) peer client with paired Bearer authentication and optional leaf certificate SHA-256 pinning
-/// for plain-LAN local-CA peers.
+/// Production HTTPS (TLS 1.3) peer client with paired Bearer authentication, leaf certificate SHA-256 pinning,
+/// live pre-send re-verification on every failover candidate, and strict response validation.
 /// </summary>
-public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int maxResponseBytes = 32 * 1024 * 1024) : IPeerAnalysisClient
+public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int maxResponseBytes = 32 * 1024 * 1024)
+    : IGuardedPeerAnalysisClient
 {
     readonly TimeSpan _timeout = requestTimeout ?? TimeSpan.FromSeconds(60);
     readonly int _maxResponseBytes = maxResponseBytes;
@@ -204,9 +288,20 @@ public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int 
 
     const int MaxFallbackCandidates = 8;
 
-    public async Task<LibraryAnalyzeResponse> AnalyzeAsync(PoolPeerConfig peer, LibraryAnalyzeRequest request, CancellationToken ct)
+    public Task<LibraryAnalyzeResponse> AnalyzeAsync(PoolPeerConfig peer, LibraryAnalyzeRequest request, CancellationToken ct) =>
+        AnalyzeAsync(peer, request, preSendGuard: null, ct);
+
+    public async Task<LibraryAnalyzeResponse> AnalyzeAsync(
+        PoolPeerConfig peer,
+        LibraryAnalyzeRequest request,
+        Func<bool>? preSendGuard,
+        CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ct.ThrowIfCancellationRequested();
+        if (preSendGuard is not null && !preSendGuard())
+            throw new OperationCanceledException("Outbound peer authorization or membership changed before serialization.", ct);
+
         var peerKey = GetPeerKey(peer);
         string? cachedBaseUrl;
         lock (_clientsGate)
@@ -223,6 +318,9 @@ public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int 
         foreach (var baseUrl in candidates)
         {
             ct.ThrowIfCancellationRequested();
+            if (preSendGuard is not null && !preSendGuard())
+                throw new OperationCanceledException("Outbound peer authorization or membership changed before send.", ct);
+
             var client = GetClient(baseUrl, peer.TlsCertSha256);
             var url = $"{baseUrl}/node/v1/library/analyze";
             using var message = new HttpRequestMessage(HttpMethod.Post, url)
@@ -251,7 +349,6 @@ public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int 
                         var status = (int)response.StatusCode;
                         var code = TryReadErrorCode(body) ?? $"http_{status}";
                         var errMsg = TryReadErrorMessage(body) ?? $"Peer '{peer.Id}' returned HTTP {status}.";
-                        // Model pin mismatch is deterministic and must fail loudly; transient/pause/disabled errors retry on healthy peers.
                         var retryable = status != 409 && !string.Equals(code, "model_mismatch", StringComparison.Ordinal);
                         TimeSpan? retryAfter = null;
                         if (response.Headers.RetryAfter is { } ra)
@@ -297,11 +394,13 @@ public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int 
             try
             {
                 var json = JsonNode.Parse(body) as JsonObject;
-                return LibraryAnalyzeContract.ParseResponse(json);
+                var parsed = LibraryAnalyzeContract.ParseResponse(json);
+                LibraryAnalyzeContract.ValidateResponse(request, parsed);
+                return parsed;
             }
-            catch (Exception e) when (e is JsonException or InvalidOperationException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or LibraryAnalyzeValidationException)
             {
-                throw new PeerNodeException(retryable: true, statusCode: 502, "invalid_peer_response", $"Peer '{peer.Id}' returned malformed JSON.", e);
+                throw new PeerNodeException(retryable: true, statusCode: 502, "invalid_peer_response", $"Peer '{peer.Id}' returned an invalid response: {e.Message}", e);
             }
         }
 
@@ -469,8 +568,10 @@ public sealed class HttpPeerAnalysisClient(TimeSpan? requestTimeout = null, int 
 }
 
 /// <summary>
-/// Coordinates multi-Node batch scheduling (SEFT), priority preemption (<c>live</c> &gt; <c>interactive</c> &gt;
-/// <c>background</c> &gt; <c>idle</c>), mid-batch failover, peer persistence, and live throughput metrics.
+/// Coordinates multi-Node batch scheduling (SEFT), priority preemption, pre-serialization outbound privacy gating
+/// across all 7 <c>DataCategory</c> values, persisted Scope 2 local worker pause/disable, post-semaphore re-authorization,
+/// <see cref="SecurityCancellationHub"/> generation enforcement, stale completion rejection, strict output validation,
+/// cross-chunk model parity, and <see cref="WorkAdmissionTracker"/> drain tracking.
 /// </summary>
 public sealed class ComputePoolManager : IDisposable
 {
@@ -491,6 +592,8 @@ public sealed class ComputePoolManager : IDisposable
     readonly IHardwareProbe _hardwareProbe;
     readonly Func<IReadOnlyList<NodeDevice>> _devices;
     readonly TimeProvider _time;
+    readonly WorkAdmissionTracker _workTracker;
+    readonly SecurityCancellationHub _cancellationHub;
     readonly bool _ownsPeerClient;
 
     readonly object _gate = new();
@@ -500,6 +603,8 @@ public sealed class ComputePoolManager : IDisposable
     readonly List<PendingChunk> _pendingQueue = [];
     readonly Action _onPauseChanged;
     long _nextSequence;
+    long _localWorkerGeneration = 1;
+    bool _localWorkerEnabled = true;
     bool _disposed;
 
     public ComputePoolManager(
@@ -511,7 +616,9 @@ public sealed class ComputePoolManager : IDisposable
         IHardwareProbe? hardwareProbe = null,
         IPeerAnalysisClient? peerClient = null,
         TimeProvider? time = null,
-        double? localInitialMsPerItem = null)
+        double? localInitialMsPerItem = null,
+        WorkAdmissionTracker? workTracker = null,
+        SecurityCancellationHub? cancellationHub = null)
     {
         _statePath = Path.Combine(stateDirectory, "compute-pool.json");
         _localEngine = localEngine;
@@ -522,6 +629,8 @@ public sealed class ComputePoolManager : IDisposable
         _ownsPeerClient = peerClient is null;
         _peerClient = peerClient ?? new HttpPeerAnalysisClient();
         _time = time ?? TimeProvider.System;
+        _workTracker = workTracker ?? gateway.WorkTracker;
+        _cancellationHub = cancellationHub ?? gateway.CancellationHub;
 
         var hw = _hardwareProbe.Probe(_devices());
         var defaultMs = localInitialMsPerItem ?? (hw.GpuModel is not null ? DefaultGpuMsPerItem : DefaultCpuMsPerItem);
@@ -532,11 +641,21 @@ public sealed class ComputePoolManager : IDisposable
             EwmaMsPerItem: defaultMs,
             HasMeasuredSpeed: localInitialMsPerItem.HasValue);
 
-        LoadPeers();
+        var persistedLocal = LoadState();
+        _localWorkerEnabled = persistedLocal.Enabled;
+        _pause.AttachPersistence(
+            (paused, pausedUntil) =>
+            {
+                lock (_gate) SaveStateLocked(pausedOverride: paused, pausedUntilOverride: pausedUntil);
+            },
+            persistedLocal.Paused,
+            persistedLocal.PausedUntil);
+
         _onPauseChanged = () =>
         {
             lock (_gate)
             {
+                if (_pause.IsPaused) _localWorkerGeneration++;
                 if (!_disposed) SchedulePendingLocked();
             }
         };
@@ -545,81 +664,242 @@ public sealed class ComputePoolManager : IDisposable
 
     public PauseControl Pause => _pause;
 
-    public bool AllowRemoteCompute => _gateway.CurrentSettings.Network.RemoteCompute;
+    public bool AllowRemoteCompute => _gateway.CurrentPolicy.Capabilities.AcceptCompute.Enabled;
+
+    public bool LocalWorkerEnabled
+    {
+        get { lock (_gate) return _localWorkerEnabled; }
+    }
 
     public async Task<bool> SetRemoteComputeAsync(bool enabled, CancellationToken ct = default)
     {
         await _gateway.UpdateSettingsAsync(
-            new NetworkSettingsUpdate(
-                Enabled: enabled ? true : null,
-                RemoteCompute: enabled),
+            new NetworkSettingsUpdate(RemoteCompute: enabled),
             ct);
         return AllowRemoteCompute;
     }
 
-    /// <summary>Executes a single-node local analysis call (used by /v1/library/analyze and /node/v1/library/analyze).</summary>
-    public async Task<LibraryAnalyzeResponse> AnalyzeLocalAsync(LibraryAnalyzeRequest request, bool isRemoteRequest, CancellationToken ct)
+    /// <summary>Persists Scope 2 local worker enabled/disabled state across restarts (Finding 4, Spec §6.1).</summary>
+    public PoolNodeView SetLocalWorkerEnabled(bool enabled)
     {
-        if (isRemoteRequest && !AllowRemoteCompute)
-            throw new NodeFailure(403, "remote_compute_disabled", "Remote AI jobs are disabled here.");
-        if (_pause.IsPaused)
-            throw new NodeFailure(503, "node_paused", "AI jobs are currently paused here.");
-
-        var stageLabel = string.Join("+", request.Stages);
-        var models = _localEngine.ModelsForStages(request.Stages);
-        var warmModel = models.FirstOrDefault()?.Id;
-
-        await _localExecutionGate.WaitAsync(ct);
-        var started = _time.GetTimestamp();
-        PoolNodeState local;
         lock (_gate)
         {
-            local = _nodes[LocalNodeId];
-            local.InFlightItems += request.Items.Count;
-            local.ActiveStage = stageLabel;
-            local.WarmModel = warmModel;
-        }
-
-        try
-        {
-            var response = await _localEngine.AnalyzeAsync(request, LocalNodeId, ct);
-            var elapsedMs = Math.Max(1.0, _time.GetElapsedTime(started).TotalMilliseconds);
-            lock (_gate)
+            var previous = _localWorkerEnabled;
+            _localWorkerEnabled = enabled;
+            if (!enabled) _localWorkerGeneration++;
+            try
             {
-                local.RecordCompletion(request.Items.Count, elapsedMs, warmModel);
+                SaveStateLocked();
             }
-            return response;
-        }
-        finally
-        {
-            lock (_gate)
+            catch
             {
-                local.InFlightItems = Math.Max(0, local.InFlightItems - request.Items.Count);
-                if (local.InFlightItems == 0) local.ActiveStage = null;
+                _localWorkerEnabled = previous;
+                throw;
             }
-            _localExecutionGate.Release();
+            SchedulePendingLocked();
+            return BuildNodeViewLocked(_nodes[LocalNodeId], _hardwareProbe.Probe(_devices()));
         }
     }
 
     /// <summary>
-    /// Schedules a batch <c>library.analyze</c> across local + enabled paired peer Nodes using Shortest Expected Finish Time
-    /// (SEFT), priority preemption (<c>live</c> &gt; <c>interactive</c> &gt; <c>background</c> &gt; <c>idle</c>), and automatic
-    /// zero-failure failover when any peer drops offline or pauses mid-run.
+    /// Executes a single-node local analysis call (used by /v1/library/analyze and /node/v1/library/analyze).
+    /// Re-verifies authorization, monotonic generations, Scope 2 local worker enabled, and pause state
+    /// strictly AFTER acquiring <c>_localExecutionGate</c> so queued waiters never start inference after revocation or pause.
+    /// </summary>
+    public async Task<LibraryAnalyzeResponse> AnalyzeLocalAsync(
+        LibraryAnalyzeRequest request,
+        bool isRemoteRequest,
+        CancellationToken ct,
+        InboundComputeAuthContext? inboundAuth = null)
+    {
+        LibraryAnalyzeContract.ValidateUniqueRequestIds(request.Items);
+
+        using var workHandle = _workTracker.Track(WorkKind.ComputeJob, out _);
+
+        // Pre-wait authorization and Scope 2 checks.
+        VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth);
+
+        CancellationTokenSource? linkedCts = null;
+        var effectiveCt = ct;
+        if (isRemoteRequest)
+        {
+            var acceptTok = _cancellationHub.AcceptComputeToken();
+            if (inboundAuth is not null)
+            {
+                if (acceptTok.Generation != inboundAuth.CapturedAcceptGeneration)
+                    throw new NodeFailure(403, "capability_disabled", "Inbound compute capability changed before execution.");
+                var devTok = _cancellationHub.DeviceToken(inboundAuth.DeviceId);
+                if (devTok.Generation != inboundAuth.CapturedHubDeviceGeneration)
+                    throw new NodeFailure(401, "unauthorized", "Device authorization changed before execution.");
+                var grantTok = _cancellationHub.GrantToken(inboundAuth.GrantId);
+                if (grantTok.Generation != inboundAuth.CapturedHubGrantGeneration)
+                    throw new NodeFailure(403, "grant_missing", "Grant authorization changed before execution.");
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, acceptTok.Token, devTok.Token, grantTok.Token);
+            }
+            else
+            {
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, acceptTok.Token);
+            }
+            effectiveCt = linkedCts.Token;
+        }
+
+        try
+        {
+            var stageLabel = string.Join("+", request.Stages);
+            var models = _localEngine.ModelsForStages(request.Stages);
+            var warmModel = models.FirstOrDefault()?.Id;
+
+            try
+            {
+                await _localExecutionGate.WaitAsync(effectiveCt);
+            }
+            catch (OperationCanceledException) when (isRemoteRequest && !ct.IsCancellationRequested)
+            {
+                // Translate security cancellation during semaphore wait into the exact live denial code.
+                VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth);
+                throw new NodeFailure(403, "capability_disabled", "Inbound compute request was canceled by host security policy.");
+            }
+
+            try
+            {
+                // Mandatory post-wait re-verification BEFORE invoking inference (Spec §7.2, Finding 5)!
+                if (effectiveCt.IsCancellationRequested)
+                {
+                    if (isRemoteRequest && !ct.IsCancellationRequested)
+                    {
+                        VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth);
+                        throw new NodeFailure(403, "capability_disabled", "Inbound compute request was canceled by host security policy.");
+                    }
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth);
+
+                var started = _time.GetTimestamp();
+                PoolNodeState local;
+                lock (_gate)
+                {
+                    local = _nodes[LocalNodeId];
+                    local.InFlightItems += request.Items.Count;
+                    local.ActiveStage = stageLabel;
+                    local.WarmModel = warmModel;
+                }
+
+                try
+                {
+                    var response = await _localEngine.AnalyzeAsync(request, LocalNodeId, effectiveCt);
+                    LibraryAnalyzeContract.ValidateResponse(request, response);
+                    var ordered = LibraryAnalyzeContract.ReassembleInRequestOrder(request, response.Results);
+                    var finalResponse = response with { Results = ordered };
+
+                    var elapsedMs = Math.Max(1.0, _time.GetElapsedTime(started).TotalMilliseconds);
+                    lock (_gate)
+                    {
+                        local.RecordCompletion(request.Items.Count, elapsedMs, warmModel);
+                    }
+                    return finalResponse;
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        local.InFlightItems = Math.Max(0, local.InFlightItems - request.Items.Count);
+                        if (local.InFlightItems == 0) local.ActiveStage = null;
+                    }
+                }
+            }
+            finally
+            {
+                _localExecutionGate.Release();
+            }
+        }
+        finally
+        {
+            linkedCts?.Dispose();
+        }
+    }
+
+    void VerifyLocalExecutionAllowed(bool isRemoteRequest, InboundComputeAuthContext? inboundAuth)
+    {
+        if (isRemoteRequest)
+        {
+            var policy = _gateway.CurrentPolicy;
+            if (!policy.Capabilities.AcceptCompute.Enabled)
+                throw new NodeFailure(403, "capability_disabled", "Inbound compute is disabled on this computer.");
+
+            if (inboundAuth is not null)
+            {
+                if (_cancellationHub.AcceptComputeGeneration != inboundAuth.CapturedAcceptGeneration)
+                    throw new NodeFailure(403, "capability_disabled", "Inbound compute policy changed; queued work cannot resurrect.");
+                if (_cancellationHub.GetDeviceGeneration(inboundAuth.DeviceId) != inboundAuth.CapturedHubDeviceGeneration)
+                    throw new NodeFailure(401, "unauthorized", "Paired device was revoked or modified.");
+                if (_cancellationHub.GetGrantGeneration(inboundAuth.GrantId) != inboundAuth.CapturedHubGrantGeneration)
+                    throw new NodeFailure(403, "grant_missing", "Device compute grant was revoked or modified.");
+
+                var liveDevice = _gateway.StateStore.GetDevice(inboundAuth.DeviceId);
+                if (liveDevice is null || liveDevice.Generation != inboundAuth.CapturedDeviceGeneration)
+                    throw new NodeFailure(401, "unauthorized", "Paired device identity is no longer valid.");
+
+                var recheck = ZeroTrustPolicy.AuthorizeInboundRequest(
+                    new InboundAuthRequest(
+                        Boundary: AuthBoundary.Gateway,
+                        IsLoopback: false,
+                        IsHttps: true,
+                        ForwardedProto: "https",
+                        HasGatewayDeviceHeader: false,
+                        HasValidLocalLaunchCredential: false,
+                        AuthMethod: "bearer",
+                        Method: "POST",
+                        App: "node",
+                        LibraryId: null,
+                        SubPath: "/v1/library/analyze",
+                        SourceApp: inboundAuth.SourceApp,
+                        DataCategory: inboundAuth.DataCategory,
+                        ExpectedDeviceGeneration: inboundAuth.CapturedDeviceGeneration),
+                    policy,
+                    liveDevice,
+                    _time.GetUtcNow());
+
+                if (!recheck.Allowed)
+                    throw new NodeFailure(recheck.Status, recheck.Code ?? "forbidden", recheck.Message ?? "Inbound compute access denied.");
+
+                if (!string.Equals(recheck.GrantId, inboundAuth.GrantId, StringComparison.Ordinal)
+                    || recheck.GrantGeneration != inboundAuth.CapturedGrantGeneration)
+                {
+                    throw new NodeFailure(403, "grant_missing", "Compute grant changed while waiting for execution.");
+                }
+            }
+        }
+
+        if (!LocalWorkerEnabled)
+            throw new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled on this computer.");
+        if (_pause.IsPaused)
+            throw new NodeFailure(503, "node_paused", "AI jobs are currently paused here.");
+    }
+
+    /// <summary>
+    /// Schedules a batch <c>library.analyze</c> across local + eligible paired peer Nodes using SEFT,
+    /// enforcing pre-serialization outbound privacy gates, live peer re-checks, strict output validation,
+    /// cross-chunk model identity parity, and deterministic input-order reassembly.
     /// </summary>
     public async Task<PoolAnalyzeResponse> AnalyzePoolAsync(LibraryAnalyzeRequest request, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (request.Items.Count == 0)
             throw NodeFailure.Invalid("items must contain at least one entry.", "items");
+        LibraryAnalyzeContract.ValidateUniqueRequestIds(request.Items);
 
-        // Verify caller-supplied model pins up front before dispatching to any peer.
+        using var workHandle = _workTracker.Track(WorkKind.ComputeJob, out _);
+
         var expectedModels = _localEngine.ModelsForStages(request.Stages);
         LibraryAnalyzeContract.VerifyModelPins(request.ModelPins, expectedModels);
 
         var priority = LanePriority(request.Lane);
-        var eligibleCount = CountEligibleNodes();
+        var eligibleCount = CountEligibleNodesForRequest(request);
         if (eligibleCount == 0)
         {
+            if (!LocalWorkerEnabled)
+                throw new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled and no eligible remote peer can run this job.");
             throw _pause.IsPaused
                 ? new NodeFailure(503, "node_paused", "All eligible Nodes are paused or offline.")
                 : new NodeFailure(503, "pool_unavailable", "No enabled online Node is available in the compute pool.");
@@ -686,9 +966,6 @@ public sealed class ComputePoolManager : IDisposable
             }
             if (finished.IsCanceled)
             {
-                // Sibling fail-fast cancellation can finish a canceled chunk continuation before the faulted chunk's
-                // continuation runs (RunContinuationsAsynchronously + LIFO ThreadPool queue). Preserve any terminal
-                // chunk fault instead of masking it with OperationCanceledException.
                 firstFailure ??= Volatile.Read(ref terminalFailure)
                     ?? chunks.Select(c => ExtractFault(c.Completion.Task)).FirstOrDefault(e => e is not null);
                 FailBatchFast(firstFailure);
@@ -713,33 +990,52 @@ public sealed class ComputePoolManager : IDisposable
 
         var chunkResults = chunks.Select(c => c.Completion.Task.GetAwaiter().GetResult()).ToArray();
 
-        // Reassemble results in exact input order while aggregating per-node distribution and failovers.
-        var ordered = new List<LibraryAnalyzeItemResult>(request.Items.Count);
+        // Cross-chunk model identity parity check (Finding 10, Spec §9.3) + exact input-order reassembly!
+        var collected = new List<LibraryAnalyzeItemResult>(request.Items.Count);
         var byNode = new Dictionary<string, int>(StringComparer.Ordinal);
         var failovers = 0;
-        IReadOnlyList<ModelUsed>? usedModels = null;
+        IReadOnlyList<ModelUsed>? canonicalModels = null;
 
         foreach (var outcome in chunkResults)
         {
-            ordered.AddRange(outcome.Response.Results);
+            if (canonicalModels is null)
+            {
+                canonicalModels = outcome.Response.Models;
+            }
+            else if (!LibraryAnalyzeContract.ModelsMatch(canonicalModels, outcome.Response.Models))
+            {
+                throw new NodeFailure(
+                    409,
+                    "model_mismatch",
+                    "Compute pool chunks returned inconsistent model digests across workers.");
+            }
+
+            collected.AddRange(outcome.Response.Results);
             byNode[outcome.NodeId] = byNode.GetValueOrDefault(outcome.NodeId) + outcome.Response.Results.Count;
             failovers += outcome.FailoverCount;
-            usedModels ??= outcome.Response.Models;
         }
 
-        return new PoolAnalyzeResponse(ordered, usedModels ?? expectedModels, byNode, failovers);
+        var ordered = LibraryAnalyzeContract.ReassembleInRequestOrder(request, collected);
+        return new PoolAnalyzeResponse(ordered, canonicalModels ?? expectedModels, byNode, failovers);
     }
 
     public PoolNodeView UpsertPeer(PoolPeerConfig peer)
     {
         ValidatePeer(peer);
         PoolNodeView view;
+        var rotatePeer = false;
         lock (_gate)
         {
             var defaultMs = peer.InitialMsPerItem ?? (peer.GpuModel is not null ? DefaultGpuMsPerItem : DefaultCpuMsPerItem);
             if (_nodes.TryGetValue(peer.Id, out var existing))
             {
+                var wasEnabled = existing.Config?.Enabled == true;
                 existing.Config = peer;
+                if (wasEnabled && !peer.Enabled)
+                {
+                    existing.Generation++;
+                    rotatePeer = true;
+                }
                 existing.Online = true;
                 existing.OfflineUntil = null;
                 existing.LastError = null;
@@ -760,44 +1056,76 @@ public sealed class ComputePoolManager : IDisposable
                     EwmaMsPerItem: defaultMs,
                     HasMeasuredSpeed: peer.InitialMsPerItem.HasValue);
             }
-            SavePeersLocked();
+            SaveStateLocked();
             SchedulePendingLocked();
             view = BuildNodeViewLocked(_nodes[peer.Id], _hardwareProbe.Probe(_devices()));
         }
+        if (rotatePeer)
+            _cancellationHub.CancelAndRotateOutboundPeer(peer.Id);
         return view;
     }
 
     public PoolNodeView? SetPeerEnabled(string id, bool enabled)
     {
+        if (string.Equals(id, LocalNodeId, StringComparison.Ordinal))
+            return SetLocalWorkerEnabled(enabled);
+
+        PoolNodeView? view;
+        var shouldRotate = false;
         lock (_gate)
         {
-            if (string.Equals(id, LocalNodeId, StringComparison.Ordinal))
-                throw NodeFailure.Invalid("Use /v1/controls/pause to pause or resume the local Node.", "id");
             if (!_nodes.TryGetValue(id, out var node) || node.Config is null)
                 return null;
+            var changed = node.Config.Enabled != enabled;
             node.Config = node.Config with { Enabled = enabled };
-            if (enabled)
+            if (!enabled)
             {
+                node.Generation++;
+                shouldRotate = true;
+            }
+            else if (changed)
+            {
+                node.Generation++;
                 node.Online = true;
                 node.OfflineUntil = null;
                 node.LastError = null;
             }
-            SavePeersLocked();
+            SaveStateLocked();
             SchedulePendingLocked();
-            return BuildNodeViewLocked(node, _hardwareProbe.Probe(_devices()));
+            view = BuildNodeViewLocked(node, _hardwareProbe.Probe(_devices()));
         }
+        if (shouldRotate)
+            _cancellationHub.CancelAndRotateOutboundPeer(id);
+        return view;
     }
 
+    /// <summary>
+    /// Removes an outbound peer from this computer's local compute pool and cancels in-flight sends to it
+    /// without claiming to revoke credentials on the remote host (Finding 5, Spec §7.2).
+    /// </summary>
     public bool RemovePeer(string id)
     {
+        if (string.Equals(id, LocalNodeId, StringComparison.Ordinal))
+            throw NodeFailure.Invalid("Cannot remove the local Node.", "id");
+
+        bool removed;
         lock (_gate)
         {
-            if (string.Equals(id, LocalNodeId, StringComparison.Ordinal))
-                throw NodeFailure.Invalid("Cannot remove the local Node.", "id");
-            if (!_nodes.Remove(id)) return false;
-            SavePeersLocked();
-            return true;
+            if (_nodes.TryGetValue(id, out var existing))
+            {
+                existing.Generation++;
+                existing.Config = null;
+            }
+            removed = _nodes.Remove(id);
+            if (removed)
+            {
+                SaveStateLocked();
+                SchedulePendingLocked();
+            }
         }
+        if (removed)
+            _cancellationHub.CancelAndRotateOutboundPeer(id);
+        return removed;
     }
 
     public NodeHardwareStatusView GetLocalHardwareStatus()
@@ -808,7 +1136,8 @@ public sealed class ComputePoolManager : IDisposable
         lock (_gate)
         {
             var local = _nodes[LocalNodeId];
-            var state = pauseStatus.Paused ? "paused"
+            var state = !_localWorkerEnabled ? "disabled"
+                : pauseStatus.Paused ? "paused"
                 : local.InFlightItems > 0 ? "running"
                 : "idle";
             return new NodeHardwareStatusView(
@@ -841,7 +1170,6 @@ public sealed class ComputePoolManager : IDisposable
             int inFlightTotal = 0;
             var activeStages = new HashSet<string>(StringComparer.Ordinal);
 
-            // Local node first, then peers sorted by id.
             var ordered = _nodes.Values
                 .OrderByDescending(n => n.IsLocal)
                 .ThenBy(n => n.Id, StringComparer.Ordinal);
@@ -870,24 +1198,43 @@ public sealed class ComputePoolManager : IDisposable
                 remainingTotal,
                 etaSeconds,
                 activeStages.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
-                views);
+                views,
+                _localWorkerEnabled);
         }
     }
 
-    /// <summary>
-    /// SEFT priority-preemptive scheduler: runs inside <c>_gate</c> whenever chunks arrive or a Node frees up.
-    /// Higher-priority chunks (<c>live</c> &gt; <c>interactive</c> &gt; <c>background</c> &gt; <c>idle</c>) always dispatch first.
-    /// A slower free Node only starts work when doing so improves makespan across the pending queue.
-    /// </summary>
+    OutboundPeerPolicy BuildEffectivePeerPolicy(SecurityPolicy hostPolicy, PoolPeerConfig peer)
+    {
+        if (hostPolicy.OutboundPeers.TryGetValue(peer.Id, out var explicitPolicy))
+            return explicitPolicy with { Enabled = explicitPolicy.Enabled && peer.Enabled };
+
+        // Default conservative policy for a paired peer when not explicitly overridden in OutboundPeers:
+        // photos + media_vision only (never personal_notes, correspondence, financial, or health_medical).
+        return new OutboundPeerPolicy(
+            PeerId: peer.Id,
+            Label: peer.Name,
+            Enabled: peer.Enabled,
+            AllowedApps: ScopeAllowList.Of(["photos"]),
+            AllowedDataCategories: ScopeAllowList.Of([DataCategories.MediaVision]),
+            DeniedDataCategories: null,
+            PeerGeneration: 1);
+    }
+
+    OutboundComputeDecision EvaluatePeerPrivacy(SecurityPolicy hostPolicy, PoolPeerConfig peer, LibraryAnalyzeRequest request)
+    {
+        var peerPolicy = BuildEffectivePeerPolicy(hostPolicy, peer);
+        return ZeroTrustPolicy.AuthorizeOutboundCompute(hostPolicy, peerPolicy, request.SourceApp, request.DataCategory);
+    }
+
     void SchedulePendingLocked()
     {
         if (_disposed) return;
         var paused = _pause.IsPaused;
         var nowTicks = _time.GetTimestamp();
+        var hostPolicy = _gateway.CurrentPolicy;
 
         while (_pendingQueue.Count > 0)
         {
-            // Purge any already-canceled chunks before sorting or dispatching.
             for (var i = _pendingQueue.Count - 1; i >= 0; i--)
             {
                 if (_pendingQueue[i].CancellationToken.IsCancellationRequested)
@@ -899,7 +1246,6 @@ public sealed class ComputePoolManager : IDisposable
             }
             if (_pendingQueue.Count == 0) break;
 
-            // Sort pending chunks by priority rank, then FIFO sequence.
             _pendingQueue.Sort(static (a, b) =>
             {
                 var cmp = a.Priority.CompareTo(b.Priority);
@@ -907,19 +1253,20 @@ public sealed class ComputePoolManager : IDisposable
             });
 
             var head = _pendingQueue[0];
-            var eligible = GetEligibleNodesLocked(paused, head.FailedNodes);
+            var eligible = GetEligibleNodesLocked(paused, head.Request, hostPolicy, head.FailedNodes);
             if (eligible.Count == 0)
             {
-                // If any eligible-without-failed-exclusion node is busy, wait; otherwise fail the chunk cleanly.
-                if (GetEligibleNodesLocked(paused, null).Count == 0)
+                if (GetEligibleNodesLocked(paused, head.Request, hostPolicy, null).Count == 0)
                 {
                     _pendingQueue.RemoveAt(0);
-                    head.Fail(paused
-                        ? new NodeFailure(503, "node_paused", "All eligible Nodes are paused or offline.")
-                        : new NodeFailure(503, "pool_unavailable", "No healthy Node remains in the compute pool."));
+                    if (!_localWorkerEnabled)
+                        head.Fail(new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled and no eligible remote peer can run this job."));
+                    else if (paused)
+                        head.Fail(new NodeFailure(503, "node_paused", "All eligible Nodes are paused or offline."));
+                    else
+                        head.Fail(new NodeFailure(503, "pool_unavailable", "No healthy eligible Node remains in the compute pool."));
                     continue;
                 }
-                // All nodes failed for this chunk — fail cleanly.
                 _pendingQueue.RemoveAt(0);
                 head.Fail(new NodeFailure(503, "pool_failed", "Every eligible Node failed while executing the batch."));
                 continue;
@@ -928,7 +1275,6 @@ public sealed class ComputePoolManager : IDisposable
             var freeNodes = eligible.Where(n => !n.Busy).ToList();
             if (freeNodes.Count == 0) break;
 
-            // Choose the best free Node using SEFT makespan simulation over the pending chunks.
             var chosen = SelectNodeSeftLocked(head, eligible, freeNodes, nowTicks);
             if (chosen is null) break;
 
@@ -943,14 +1289,10 @@ public sealed class ComputePoolManager : IDisposable
         List<PoolNodeState> freeNodes,
         long nowTicks)
     {
-        // Fast path: pick the free node with shortest EFT if it's also the global best EFT across all eligible nodes.
         var headCount = head.Request.Items.Count;
         var bestOverall = eligible.MinBy(n => ExpectedFinishMs(n, headCount, nowTicks))!;
         if (!bestOverall.Busy) return bestOverall;
 
-        // Otherwise, the fastest node is currently busy. Simulate greedy SEFT assignment across the
-        // pending chunks at or above head's priority (bounded to 32 chunks) to see if starting a chunk
-        // on the fastest free node now reduces makespan.
         var fastestFree = freeNodes.MinBy(n => ExpectedFinishMs(n, headCount, nowTicks))!;
         var virtualFinish = eligible.ToDictionary(n => n.Id, n => RemainingBusyMs(n, nowTicks), StringComparer.Ordinal);
         var horizon = Math.Min(_pendingQueue.Count, 32);
@@ -978,7 +1320,6 @@ public sealed class ComputePoolManager : IDisposable
                 return fastestFree;
         }
 
-        // Waiting for the busy faster node finishes the remaining work sooner than starting on the slower free node.
         return null;
     }
 
@@ -991,12 +1332,30 @@ public sealed class ComputePoolManager : IDisposable
         node.EstimatedBusyMs = TransferEstimateMs(node, count) + count * node.EwmaMsPerItem;
         node.ActiveStage = string.Join("+", chunk.Request.Stages);
 
-        _ = Task.Run(() => ExecuteChunkAsync(node, chunk));
+        var capturedNodeGen = node.Generation;
+        var capturedLocalGen = _localWorkerGeneration;
+        var peerSecToken = node.IsLocal ? default : _cancellationHub.OutboundPeerToken(node.Id);
+
+        _ = Task.Run(() => ExecuteChunkAsync(node, chunk, capturedNodeGen, capturedLocalGen, peerSecToken));
     }
 
-    async Task ExecuteChunkAsync(PoolNodeState node, PendingChunk chunk)
+    async Task ExecuteChunkAsync(
+        PoolNodeState node,
+        PendingChunk chunk,
+        long capturedNodeGen,
+        long capturedLocalGen,
+        ScopedSecurityToken peerSecToken)
     {
+        using var chunkWork = _workTracker.Track(WorkKind.ComputeJob, out _);
         var started = _time.GetTimestamp();
+        CancellationTokenSource? linkedPeerCts = null;
+        var effectiveCt = chunk.CancellationToken;
+        if (!node.IsLocal)
+        {
+            linkedPeerCts = CancellationTokenSource.CreateLinkedTokenSource(chunk.CancellationToken, peerSecToken.Token);
+            effectiveCt = linkedPeerCts.Token;
+        }
+
         try
         {
             LibraryAnalyzeResponse response;
@@ -1005,7 +1364,25 @@ public sealed class ComputePoolManager : IDisposable
                 await _localExecutionGate.WaitAsync(chunk.CancellationToken);
                 try
                 {
+                    // Mandatory post-wait re-check of Scope 2 local worker enabled, pause state, and generation!
+                    bool localStillAllowed;
+                    bool localDisabled;
+                    lock (_gate)
+                    {
+                        localDisabled = !_localWorkerEnabled;
+                        localStillAllowed = _localWorkerEnabled && !_pause.IsPaused && _localWorkerGeneration == capturedLocalGen;
+                    }
+                    if (!localStillAllowed)
+                    {
+                        throw new NodeFailure(
+                            503,
+                            localDisabled ? "local_worker_disabled" : "node_paused",
+                            localDisabled ? "Local AI worker was disabled before execution started." : "Local AI jobs were paused before execution started.");
+                    }
+
                     response = await _localEngine.AnalyzeAsync(chunk.Request, LocalNodeId, chunk.CancellationToken);
+                    LibraryAnalyzeContract.ValidateResponse(chunk.Request, response);
+                    response = response with { Results = LibraryAnalyzeContract.ReassembleInRequestOrder(chunk.Request, response.Results) };
                 }
                 finally
                 {
@@ -1014,10 +1391,84 @@ public sealed class ComputePoolManager : IDisposable
             }
             else
             {
-                var peerConfig = node.Config ?? throw new PeerNodeException(true, null, "peer_removed", "Peer was removed.");
-                response = await _peerClient.AnalyzeAsync(peerConfig, chunk.Request, chunk.CancellationToken);
+                // Live membership, generation, and pre-serialization outbound privacy check BEFORE sending a single byte!
+                PoolPeerConfig LiveAuthorizeOrThrow()
+                {
+                    if (effectiveCt.IsCancellationRequested)
+                        throw new OperationCanceledException(effectiveCt);
+
+                    PoolPeerConfig? liveCfg;
+                    lock (_gate)
+                    {
+                        if (!_nodes.TryGetValue(node.Id, out var liveNode)
+                            || !ReferenceEquals(liveNode, node)
+                            || liveNode.Generation != capturedNodeGen
+                            || liveNode.Config is not { Enabled: true } cfg)
+                        {
+                            throw new PeerNodeException(true, null, "peer_removed_or_disabled", "Peer was disabled or removed before send.");
+                        }
+                        liveCfg = cfg;
+                    }
+
+                    if (_cancellationHub.GetOutboundPeerGeneration(node.Id) != peerSecToken.Generation)
+                        throw new PeerNodeException(true, null, "peer_rotated", "Peer generation changed before send.");
+
+                    var privacy = EvaluatePeerPrivacy(_gateway.CurrentPolicy, liveCfg, chunk.Request);
+                    if (!privacy.Allowed)
+                        throw new PeerNodeException(true, 403, privacy.Code ?? "outbound_denied", privacy.Message ?? "Outbound compute privacy policy denied this peer.");
+
+                    return liveCfg;
+                }
+
+                bool PreSendGuard()
+                {
+                    try
+                    {
+                        _ = LiveAuthorizeOrThrow();
+                        return true;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+
+                var livePeerConfig = LiveAuthorizeOrThrow();
+
+                if (_peerClient is IGuardedPeerAnalysisClient guarded)
+                    response = await guarded.AnalyzeAsync(livePeerConfig, chunk.Request, PreSendGuard, effectiveCt);
+                else
+                    response = await _peerClient.AnalyzeAsync(livePeerConfig, chunk.Request, effectiveCt);
+
+                // Validate peer response structure, ID bijection, finite floats, and dimensions!
+                try
+                {
+                    LibraryAnalyzeContract.ValidateResponse(chunk.Request, response);
+                    response = response with { Results = LibraryAnalyzeContract.ReassembleInRequestOrder(chunk.Request, response.Results) };
+                }
+                catch (LibraryAnalyzeValidationException valEx)
+                {
+                    throw new PeerNodeException(true, 502, "invalid_peer_response", $"Peer '{node.Id}' returned invalid outputs ({valEx.Code}): {valEx.Message}", valEx);
+                }
+
                 // Defense in depth: re-verify that the peer's reported models match any caller pins.
                 LibraryAnalyzeContract.VerifyModelPins(chunk.Request.ModelPins, response.Models);
+
+                // Stale completion rejection (Spec §7.2, Finding 5): discard if peer was removed/disabled/rotated while in flight!
+                bool stillValidAfterCompletion;
+                lock (_gate)
+                {
+                    stillValidAfterCompletion = _nodes.TryGetValue(node.Id, out var liveAfter)
+                        && ReferenceEquals(liveAfter, node)
+                        && liveAfter.Generation == capturedNodeGen
+                        && liveAfter.Config is { Enabled: true }
+                        && !effectiveCt.IsCancellationRequested
+                        && _cancellationHub.GetOutboundPeerGeneration(node.Id) == peerSecToken.Generation
+                        && EvaluatePeerPrivacy(_gateway.CurrentPolicy, liveAfter.Config, chunk.Request).Allowed;
+                }
+
+                if (!stillValidAfterCompletion)
+                    throw new PeerNodeException(true, null, "stale_peer_completion", $"Discarded stale completion from removed or rotated peer '{node.Id}'.");
             }
 
             var elapsedMs = Math.Max(1.0, _time.GetElapsedTime(started).TotalMilliseconds);
@@ -1046,7 +1497,6 @@ public sealed class ComputePoolManager : IDisposable
         }
         catch (NodeFailure failure) when (failure.Status == 409 && failure.Code == "model_mismatch")
         {
-            // Model pin mismatch is non-retryable: cancel siblings BEFORE freeing the Node and rescheduling.
             chunk.Fail(failure);
             lock (_gate)
             {
@@ -1069,7 +1519,6 @@ public sealed class ComputePoolManager : IDisposable
         }
         catch (Exception ex)
         {
-            // Peer dropped offline, timed out, paused, or hit a transient error: mark peer offline and requeue cleanly!
             var canceledForDispose = false;
             NodeFailure? terminalFailure = null;
             lock (_gate)
@@ -1083,12 +1532,16 @@ public sealed class ComputePoolManager : IDisposable
                 }
                 else
                 {
-                    if (!node.IsLocal)
+                    var peerStillPresent = !node.IsLocal
+                        && _nodes.TryGetValue(node.Id, out var live)
+                        && ReferenceEquals(live, node)
+                        && live.Generation == capturedNodeGen;
+
+                    if (peerStillPresent)
                     {
                         node.Probing = false;
                         if (ex is PeerNodeException { StatusCode: 429 } rateLimited)
                         {
-                            // Back off cleanly for Retry-After without flipping the peer into error/offline state.
                             var backoff = rateLimited.RetryAfter ?? DefaultRateLimitBackoff;
                             if (backoff < TimeSpan.FromSeconds(1)) backoff = TimeSpan.FromSeconds(1);
                             if (backoff > MaxRateLimitBackoff) backoff = MaxRateLimitBackoff;
@@ -1096,6 +1549,11 @@ public sealed class ComputePoolManager : IDisposable
                             node.OfflineUntil = _time.GetUtcNow().UtcDateTime + backoff;
                             node.LastError = null;
                             node.RateLimited = true;
+                        }
+                        else if (ex is PeerNodeException { Code: "peer_removed_or_disabled" or "peer_rotated" or "stale_peer_completion" }
+                            || ex is OperationCanceledException)
+                        {
+                            // Peer was intentionally disabled/removed/canceled; do not mark as network-offline error.
                         }
                         else if (ex is not PeerNodeException peerEx || peerEx.StatusCode is null)
                         {
@@ -1106,17 +1564,17 @@ public sealed class ComputePoolManager : IDisposable
                         }
                         else
                         {
-                            // Peer is reachable over HTTP/TLS; keep it online and surface its actual error.
                             node.Online = true;
                             node.OfflineUntil = _time.GetUtcNow().UtcDateTime + PeerOfflineCooldown;
                             node.LastError = $"{peerEx.Code}: {peerEx.Message}";
                             node.RateLimited = false;
                         }
                     }
+
                     chunk.FailedNodes.Add(node.Id);
                     chunk.FailoverCount++;
 
-                    var remainingEligible = GetEligibleNodesLocked(_pause.IsPaused, chunk.FailedNodes);
+                    var remainingEligible = GetEligibleNodesLocked(_pause.IsPaused, chunk.Request, _gateway.CurrentPolicy, chunk.FailedNodes);
                     if (remainingEligible.Count > 0)
                     {
                         _pendingQueue.Add(chunk);
@@ -1125,7 +1583,9 @@ public sealed class ComputePoolManager : IDisposable
                     else
                     {
                         terminalFailure = ex as NodeFailure
-                            ?? new NodeFailure(503, "pool_failed", $"Batch failed with no remaining healthy Nodes: {ex.Message}");
+                            ?? (!_localWorkerEnabled
+                                ? new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled and no eligible remote peer remains.")
+                                : new NodeFailure(503, "pool_failed", $"Batch failed with no remaining healthy Nodes: {ex.Message}"));
                     }
                 }
             }
@@ -1138,6 +1598,10 @@ public sealed class ComputePoolManager : IDisposable
                 chunk.Fail(terminalFailure);
                 lock (_gate) SchedulePendingLocked();
             }
+        }
+        finally
+        {
+            linkedPeerCts?.Dispose();
         }
     }
 
@@ -1157,7 +1621,6 @@ public sealed class ComputePoolManager : IDisposable
     static int ComputeChunkSize(int totalItems, int eligibleNodeCount)
     {
         if (eligibleNodeCount <= 1 || totalItems <= 2) return Math.Min(totalItems, MaxChunkSize);
-        // Keep chunks small enough (1..4) for fine-grained proportional SEFT balancing, fast preemption, and low-cost failover.
         var target = (int)Math.Ceiling(totalItems / (double)(eligibleNodeCount * 4));
         return Math.Clamp(target, 1, MaxChunkSize);
     }
@@ -1170,12 +1633,16 @@ public sealed class ComputePoolManager : IDisposable
         _ => 3,
     };
 
-    int CountEligibleNodes()
+    int CountEligibleNodesForRequest(LibraryAnalyzeRequest request)
     {
-        lock (_gate) return GetEligibleNodesLocked(_pause.IsPaused, null).Count;
+        lock (_gate) return GetEligibleNodesLocked(_pause.IsPaused, request, _gateway.CurrentPolicy, null).Count;
     }
 
-    List<PoolNodeState> GetEligibleNodesLocked(bool localPaused, HashSet<string>? exclude)
+    List<PoolNodeState> GetEligibleNodesLocked(
+        bool localPaused,
+        LibraryAnalyzeRequest request,
+        SecurityPolicy hostPolicy,
+        HashSet<string>? exclude)
     {
         var now = _time.GetUtcNow().UtcDateTime;
         var result = new List<PoolNodeState>();
@@ -1184,10 +1651,14 @@ public sealed class ComputePoolManager : IDisposable
             if (exclude is not null && exclude.Contains(node.Id)) continue;
             if (node.IsLocal)
             {
-                if (!localPaused) result.Add(node);
+                if (_localWorkerEnabled && !localPaused) result.Add(node);
             }
-            else if (node.Config is { Enabled: true })
+            else if (node.Config is { Enabled: true } cfg)
             {
+                // Pre-serialization outbound privacy gate (Decision Z4, Spec §4.3)!
+                if (!EvaluatePeerPrivacy(hostPolicy, cfg, request).Allowed)
+                    continue;
+
                 if (node.OfflineUntil is { } until)
                 {
                     if (now >= until)
@@ -1195,13 +1666,11 @@ public sealed class ComputePoolManager : IDisposable
                         node.OfflineUntil = null;
                         if (node.Online)
                         {
-                            // Rate-limit or HTTP error backoff expired on an already-online peer.
                             node.RateLimited = false;
                             node.LastError = null;
                         }
                         else
                         {
-                            // Do NOT optimistically flip offline -> online before a retry probe actually succeeds.
                             node.Probing = true;
                         }
                     }
@@ -1222,7 +1691,10 @@ public sealed class ComputePoolManager : IDisposable
         {
             var paused = localPausedOverride ?? _pause.IsPaused;
             var ips = HostAddresses.GetLocalAddresses().Select(a => a.ToString()).Distinct(StringComparer.Ordinal).ToArray();
-            var state = paused ? "paused" : node.InFlightItems > 0 ? "running" : "idle";
+            var state = !_localWorkerEnabled ? "disabled"
+                : paused ? "paused"
+                : node.InFlightItems > 0 ? "running"
+                : "idle";
             return new PoolNodeView(
                 LocalNodeId,
                 IsLocal: true,
@@ -1233,7 +1705,7 @@ public sealed class ComputePoolManager : IDisposable
                 localHw.CpuCores,
                 localHw.GpuModel,
                 localHw.GpuVramBytes,
-                Enabled: !paused,
+                Enabled: _localWorkerEnabled && !paused,
                 Online: true,
                 state,
                 node.ActiveStage,
@@ -1295,41 +1767,50 @@ public sealed class ComputePoolManager : IDisposable
             throw NodeFailure.Invalid("Peer tlsCertSha256 must be a 64-character lowercase hex SHA-256.", "tlsCertSha256");
     }
 
-    void LoadPeers()
+    PersistedLocalWorkerState LoadState()
     {
-        if (!File.Exists(_statePath)) return;
+        if (!File.Exists(_statePath)) return new PersistedLocalWorkerState();
         try
         {
             var raw = File.ReadAllText(_statePath, Encoding.UTF8);
             var doc = JsonSerializer.Deserialize<PersistedPoolState>(raw, NodeJson.Options);
-            if (doc?.Peers is null) return;
-            foreach (var peer in doc.Peers)
+            if (doc?.Peers is not null)
             {
-                if (string.IsNullOrWhiteSpace(peer.Id) || string.Equals(peer.Id, LocalNodeId, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var ms = peer.InitialMsPerItem ?? (peer.GpuModel is not null ? DefaultGpuMsPerItem : DefaultCpuMsPerItem);
-                _nodes[peer.Id] = new PoolNodeState(peer.Id, false, peer, ms, peer.InitialMsPerItem.HasValue);
+                foreach (var peer in doc.Peers)
+                {
+                    if (string.IsNullOrWhiteSpace(peer.Id) || string.Equals(peer.Id, LocalNodeId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var ms = peer.InitialMsPerItem ?? (peer.GpuModel is not null ? DefaultGpuMsPerItem : DefaultCpuMsPerItem);
+                    _nodes[peer.Id] = new PoolNodeState(peer.Id, false, peer, ms, peer.InitialMsPerItem.HasValue);
+                }
             }
+            return doc?.LocalWorker ?? new PersistedLocalWorkerState();
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
         {
-            // Ignore corrupt state file on startup and recover cleanly on next save.
+            return new PersistedLocalWorkerState();
         }
     }
 
-    void SavePeersLocked()
+    void SaveStateLocked(bool? pausedOverride = null, DateTime? pausedUntilOverride = null)
     {
+        using var writeOp = _workTracker.Track(WorkKind.BackgroundWrite, out _);
         var peers = _nodes.Values
             .Where(n => !n.IsLocal && n.Config is not null)
             .Select(n => n.Config!)
             .OrderBy(p => p.Id, StringComparer.Ordinal)
             .ToArray();
+        var (paused, pausedUntil) = pausedOverride.HasValue
+            ? (pausedOverride.Value, pausedUntilOverride)
+            : _pause.SnapshotRaw();
+        var localState = new PersistedLocalWorkerState(_localWorkerEnabled, paused, pausedUntil);
         var dir = Path.GetDirectoryName(_statePath)!;
-        Directory.CreateDirectory(dir);
-        var json = JsonSerializer.Serialize(new PersistedPoolState(peers), NodeJson.Options);
-        var tmp = $"{_statePath}.{Environment.ProcessId}.tmp";
+        AppRecordWriter.EnsurePrivateDirectory(dir);
+        var json = JsonSerializer.Serialize(new PersistedPoolState(peers, localState), NodeJson.Options);
+        var tmp = $"{_statePath}.{Environment.ProcessId}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp";
         AppRecordWriter.WritePrivate(tmp, json);
-        File.Move(tmp, _statePath, overwrite: true);
+        try { File.Move(tmp, _statePath, overwrite: true); }
+        catch { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } throw; }
     }
 
     public void Dispose()
@@ -1350,7 +1831,7 @@ public sealed class ComputePoolManager : IDisposable
         if (_ownsPeerClient) _peerClient.Dispose();
     }
 
-    sealed record PersistedPoolState(PoolPeerConfig[] Peers);
+    sealed record PersistedPoolState(PoolPeerConfig[] Peers, PersistedLocalWorkerState? LocalWorker = null);
 
     sealed record ChunkOutcome(string NodeId, LibraryAnalyzeResponse Response, int FailoverCount);
 
@@ -1386,6 +1867,7 @@ public sealed class ComputePoolManager : IDisposable
         public string Id { get; } = Id;
         public bool IsLocal { get; } = IsLocal;
         public PoolPeerConfig? Config { get; set; } = Config;
+        public long Generation { get; set; } = 1;
         public bool Online { get; set; } = true;
         public bool Probing { get; set; }
         public bool RateLimited { get; set; }

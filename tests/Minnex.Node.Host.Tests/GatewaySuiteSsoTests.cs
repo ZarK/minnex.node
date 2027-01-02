@@ -10,13 +10,13 @@ using Minnex.Node.Host.Broker;
 using Minnex.Node.Host.Network;
 using Minnex.Node.Host.Pool;
 using Minnex.Node.Host.Transports;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host.Tests;
 
 /// <summary>
-/// Regression tests for suite-wide gateway SSO cookies (minnex_gw / minnex_gw_http),
-/// zero-re-pairing auto-upgrade for legacy paired devices, upstream Set-Cookie preservation,
-/// /pair redirect when already authenticated, and strict /node/* + Cookie-stripping security invariants.
+/// Zero-trust gateway cookie scoping, explicit suite-grant SSO, upstream Set-Cookie preservation,
+/// legacy ?code= 303 stripping, /pair redirect authorization, and strict /node/* + Cookie-stripping security invariants.
 /// </summary>
 public class GatewaySuiteSsoTests
 {
@@ -69,6 +69,8 @@ public class GatewaySuiteSsoTests
         public string? LastCookieHeader { get; private set; }
         public string? LastAuthorization { get; private set; }
         public string? LastForwardedPrefix { get; private set; }
+        public string? LastGatewayDevice { get; private set; }
+        public string? LastGatewayGrantMode { get; private set; }
 
         FakeUpstreamApp(WebApplication app, string appId, string url, string token, string tokenFile)
         {
@@ -103,6 +105,8 @@ public class GatewaySuiteSsoTests
                 holder.LastCookieHeader = ctx.Request.Headers.Cookie.ToString();
                 holder.LastAuthorization = ctx.Request.Headers.Authorization.ToString();
                 holder.LastForwardedPrefix = ctx.Request.Headers["X-Forwarded-Prefix"].ToString();
+                holder.LastGatewayDevice = ctx.Request.Headers["X-Minnex-Gateway-Device"].ToString();
+                holder.LastGatewayGrantMode = ctx.Request.Headers["X-Minnex-Gateway-Grant-Mode"].ToString();
                 if (upstreamSetCookies is not null)
                 {
                     foreach (var cookie in upstreamSetCookies)
@@ -174,81 +178,115 @@ public class GatewaySuiteSsoTests
         return firstSegment[(eq + 1)..];
     }
 
-    static async Task<NetworkGatewayService> StartGatewayAsync(ScratchHost scratch, bool remoteCompute = false)
+    static async Task<NetworkGatewayService> StartGatewayAsync(
+        ScratchHost scratch,
+        string[]? sharedApps = null,
+        bool remoteCompute = false)
     {
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", RemoteCompute: remoteCompute);
+        var shares = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal);
+        foreach (var app in sharedApps ?? ["photos", "study"])
+            shares[app] = new ShareAppEntry(Enabled: true, App: app, LibraryId: null, AllowEdits: false, ShareGeneration: 1);
+
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            Capabilities = settings.SecurityPolicy.Capabilities with
+            {
+                AcceptCompute = settings.SecurityPolicy.Capabilities.AcceptCompute with { Enabled = remoteCompute },
+                ShareApps = shares,
+            },
+            Transport = settings.SecurityPolicy.Transport with { BindAddress = "127.0.0.1" },
+        };
         settings.Save(scratch.Paths.Data);
         var gateway = new NetworkGatewayService(
             scratch.Paths,
             settings,
             mdnsPacketSink: _ => { },
             tailscale: NoTailscaleProvider.Instance,
-            defaultComputerName: () => "SSO Test Host");
+            defaultComputerName: () => "Home Server");
         await gateway.StartIfEnabledAsync();
         return gateway;
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Pair_redeem_issues_suite_sso_cookie_that_authenticates_app_registered_later(bool useHttps)
+    [Fact]
+    public async Task Single_app_invite_issues_only_app_cookie_and_explicit_suite_invite_issues_minnex_gw()
     {
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos", registerAppRecord: true);
-        // Start study's upstream server now, but DO NOT register study.json until after pairing completes.
-        await using var study = await FakeUpstreamApp.StartAsync(scratch, "study", registerAppRecord: false);
-        await using var gateway = await StartGatewayAsync(scratch);
+        await using var study = await FakeUpstreamApp.StartAsync(scratch, "study", registerAppRecord: true);
+        await using var gateway = await StartGatewayAsync(scratch, sharedApps: ["photos", "study"]);
 
-        var session = await gateway.OpenPairingWindowAsync(TimeSpan.FromMinutes(5));
-        var baseUrl = useHttps
-            ? $"https://127.0.0.1:{gateway.ListeningPort}"
-            : $"http://127.0.0.1:{gateway.ListeningHttpPort}";
-        var oppositeBaseUrl = useHttps
-            ? $"http://127.0.0.1:{gateway.ListeningHttpPort}"
-            : $"https://127.0.0.1:{gateway.ListeningPort}";
-
-        var expectedSharedCookieName = NetworkGatewayService.GatewayCookieName(useHttps);
-        var expectedPhotosCookieName = NetworkGatewayService.AppCookieName("photos", useHttps);
-
-        var jar = new CookieContainer();
-        using var browser = CreateBrowserClient(jar);
+        var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
         using var raw = CreateRawClient();
 
-        // 1. Pair when only photos.json exists -> emits BOTH minnex_photos_gw[_http] and Path=/ minnex_gw[_http].
-        string sharedToken;
-        using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/pair/redeem")
+        // 1. Single-app invite (photos only) emits ONLY minnex_photos_gw (Path=/photos/; Secure; HttpOnly; SameSite=Lax) and NEVER minnex_gw.
+        var photosInvite = await gateway.OpenPairingWindowAsync(
+            TimeSpan.FromMinutes(5),
+            approvedGrants: [new ApprovedGrantTemplate(GrantTypes.AppView, Target: AppGrantTarget.ForApp("photos"))],
+            landingApp: "photos");
+
+        var singleJar = new CookieContainer();
+        using var singleBrowser = CreateBrowserClient(singleJar);
+        using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/redeem")
         {
-            Content = JsonContent.Create(new { code = session.Code, label = "iPhone Safari", deviceKind = "mobile-browser", app = "photos" }),
+            Content = JsonContent.Create(new { code = photosInvite.Code, inviteId = photosInvite.InviteId, label = "Phone", deviceKind = "mobile-browser", app = "photos" }),
         })
         {
-            redeemReq.Headers.Add("Origin", baseUrl);
-            using var redeemResp = await browser.SendAsync(redeemReq);
+            redeemReq.Headers.Add("Origin", httpsBase);
+            using var redeemResp = await singleBrowser.SendAsync(redeemReq);
             Assert.Equal(HttpStatusCode.OK, redeemResp.StatusCode);
 
             var setCookies = redeemResp.Headers.GetValues("Set-Cookie").ToArray();
-            var photosCookie = Assert.Single(setCookies, s => s.StartsWith($"{expectedPhotosCookieName}=", StringComparison.Ordinal));
+            var photosCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
             Assert.Contains("path=/photos/", photosCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("httponly", photosCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("; secure", photosCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("samesite=lax", photosCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+        }
 
-            var sharedCookie = Assert.Single(setCookies, s => s.StartsWith($"{expectedSharedCookieName}=", StringComparison.Ordinal));
+        // Single-app device succeeds on /photos/ and NEVER receives silent promotion to minnex_gw.
+        using (var photosResp = await singleBrowser.GetAsync($"{httpsBase}/photos/"))
+        {
+            Assert.Equal(HttpStatusCode.OK, photosResp.StatusCode);
+            Assert.False(photosResp.Headers.TryGetValues("Set-Cookie", out _));
+        }
+
+        // Single-app device cannot access /study/ (no cookie sent, or even if token copied as suite cookie -> 403 grant_missing).
+        using (var studyResp = await singleBrowser.GetAsync($"{httpsBase}/study/"))
+            Assert.Equal(HttpStatusCode.Unauthorized, studyResp.StatusCode);
+
+        // 2. Explicit suite invite (includeFutureApps: true) emits BOTH minnex_photos_gw and Path=/ minnex_gw.
+        var suiteInvite = await gateway.OpenPairingWindowAsync(
+            TimeSpan.FromMinutes(5),
+            approvedGrants: [ApprovedGrantTemplate.SuiteView(includeFutureApps: true, grantedAppsSnapshot: ["photos"])],
+            landingApp: "photos");
+
+        var suiteJar = new CookieContainer();
+        using var suiteBrowser = CreateBrowserClient(suiteJar);
+        string sharedToken;
+        using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/redeem")
+        {
+            Content = JsonContent.Create(new { code = suiteInvite.Code, inviteId = suiteInvite.InviteId, label = "Tablet", deviceKind = "mobile-browser", app = "photos" }),
+        })
+        {
+            redeemReq.Headers.Add("Origin", httpsBase);
+            using var redeemResp = await suiteBrowser.SendAsync(redeemReq);
+            Assert.Equal(HttpStatusCode.OK, redeemResp.StatusCode);
+
+            var setCookies = redeemResp.Headers.GetValues("Set-Cookie").ToArray();
+            Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
+            var sharedCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
             Assert.Contains("path=/;", sharedCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("samesite=lax", sharedCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("max-age=34560000", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            if (useHttps)
-                Assert.Contains("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            else
-                Assert.DoesNotContain("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
-
-            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_study_gw", StringComparison.Ordinal));
             sharedToken = ExtractCookieValue(sharedCookie);
         }
 
-        // 2. Register study.json AFTER pairing!
-        study.Register(scratch.Paths.Apps);
-
-        // 3. Browser jar navigates to /study/ seamlessly without re-pairing.
-        using (var browserStudyResp = await browser.GetAsync($"{baseUrl}/study/"))
+        // Suite-granted browser accesses /study/ cleanly.
+        using (var browserStudyResp = await suiteBrowser.GetAsync($"{httpsBase}/study/"))
         {
             Assert.Equal(HttpStatusCode.OK, browserStudyResp.StatusCode);
             var body = await browserStudyResp.Content.ReadFromJsonAsync<JsonObject>();
@@ -256,27 +294,17 @@ public class GatewaySuiteSsoTests
             Assert.Equal("/study", (string?)body?["prefix"]);
         }
 
-        // 4. Raw client carrying ONLY the Path=/ shared cookie succeeds with 200 on /study/.
-        using (var rawStudyReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/study/"))
+        // Raw client carrying ONLY minnex_gw succeeds on /study/.
+        using (var rawStudyReq = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/study/"))
         {
-            rawStudyReq.Headers.Add("Cookie", $"{expectedSharedCookieName}={sharedToken}");
+            rawStudyReq.Headers.Add("Cookie", $"minnex_gw={sharedToken}");
             using var rawStudyResp = await raw.SendAsync(rawStudyReq);
             Assert.Equal(HttpStatusCode.OK, rawStudyResp.StatusCode);
         }
-
-        // 5. Cross-scheme isolation: the shared cookie from HTTPS is rejected on HTTP (and vice versa).
-        using (var crossSchemeReq = new HttpRequestMessage(HttpMethod.Get, $"{oppositeBaseUrl}/study/"))
-        {
-            crossSchemeReq.Headers.Add("Cookie", $"{expectedSharedCookieName}={sharedToken}");
-            using var crossSchemeResp = await raw.SendAsync(crossSchemeReq);
-            Assert.Equal(HttpStatusCode.Unauthorized, crossSchemeResp.StatusCode);
-        }
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Legacy_app_cookie_auto_upgrades_to_suite_sso_while_preserving_upstream_set_cookie(bool useHttps)
+    [Fact]
+    public async Task App_cookie_never_silently_promotes_to_minnex_gw_and_preserves_upstream_set_cookie()
     {
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(
@@ -288,150 +316,94 @@ public class GatewaySuiteSsoTests
                 "photos_grid=compact; Path=/photos/",
             ]);
         await using var study = await FakeUpstreamApp.StartAsync(scratch, "study");
-        await using var gateway = await StartGatewayAsync(scratch);
+        await using var gateway = await StartGatewayAsync(scratch, sharedApps: ["photos", "study"]);
 
-        var (_, legacyToken) = gateway.StateStore.AddDevice("Legacy iPhone", "mobile-browser");
-        var baseUrl = useHttps
-            ? $"https://127.0.0.1:{gateway.ListeningPort}"
-            : $"http://127.0.0.1:{gateway.ListeningHttpPort}";
-        var photosCookieName = NetworkGatewayService.AppCookieName("photos", useHttps);
-        var sharedCookieName = NetworkGatewayService.GatewayCookieName(useHttps);
+        var (_, photosOnlyToken) = gateway.StateStore.AddDevice(
+            "Phone",
+            "mobile-browser",
+            approvedGrants: [ApprovedGrantTemplate.AppView("photos")]);
+        var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
 
         using var raw = CreateRawClient();
 
-        // 1. Legacy device carrying ONLY minnex_photos_gw[_http] visits /photos/ (where upstream also emits two Set-Cookie headers).
-        string upgradedToken;
-        using (var photosReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/photos/"))
+        // 1. Single-app device visiting /photos/ preserves upstream Set-Cookie headers and NEVER emits minnex_gw!
+        using (var photosReq = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/photos/"))
         {
-            photosReq.Headers.Add("Cookie", $"{photosCookieName}={legacyToken}");
+            photosReq.Headers.Add("Cookie", $"minnex_photos_gw={photosOnlyToken}");
             using var photosResp = await raw.SendAsync(photosReq);
             Assert.Equal(HttpStatusCode.OK, photosResp.StatusCode);
 
             var setCookies = photosResp.Headers.GetValues("Set-Cookie").ToArray();
-            var sharedCookie = Assert.Single(setCookies, s => s.StartsWith($"{sharedCookieName}=", StringComparison.Ordinal));
-            Assert.Contains("path=/;", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("samesite=lax", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("max-age=34560000", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            if (useHttps)
-                Assert.Contains("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
-            else
-                Assert.DoesNotContain("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
-
-            // Both upstream Set-Cookie headers MUST be preserved alongside the gateway's auto-upgraded cookie!
+            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
             Assert.Contains(setCookies, s => s.StartsWith("photos_theme=warm", StringComparison.Ordinal));
             Assert.Contains(setCookies, s => s.StartsWith("photos_grid=compact", StringComparison.Ordinal));
-
-            upgradedToken = ExtractCookieValue(sharedCookie);
-            Assert.Equal(legacyToken, upgradedToken);
         }
 
-        // 2. Subsequent /study/ request using ONLY the auto-upgraded shared cookie succeeds with 200!
-        using (var studyReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/study/"))
+        // 2. Presenting the same token in a forged minnex_gw cookie on /study/ is rejected with 403 grant_missing.
+        using (var studyReq = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/study/"))
         {
-            studyReq.Headers.Add("Cookie", $"{sharedCookieName}={upgradedToken}");
+            studyReq.Headers.Add("Cookie", $"minnex_gw={photosOnlyToken}");
             using var studyResp = await raw.SendAsync(studyReq);
-            Assert.Equal(HttpStatusCode.OK, studyResp.StatusCode);
-            var body = await studyResp.Content.ReadFromJsonAsync<JsonObject>();
-            Assert.Equal("study", (string?)body?["app"]);
-        }
-
-        // 3. Once already upgraded (request carries matching appCookie + sharedCookie), /photos/ does NOT re-emit minnex_gw[_http].
-        using (var repeatReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/photos/"))
-        {
-            repeatReq.Headers.Add("Cookie", $"{photosCookieName}={legacyToken}; {sharedCookieName}={upgradedToken}");
-            using var repeatResp = await raw.SendAsync(repeatReq);
-            Assert.Equal(HttpStatusCode.OK, repeatResp.StatusCode);
-            var setCookies = repeatResp.Headers.GetValues("Set-Cookie").ToArray();
-            Assert.DoesNotContain(setCookies, s => s.StartsWith($"{sharedCookieName}=", StringComparison.Ordinal));
-            Assert.Contains(setCookies, s => s.StartsWith("photos_theme=warm", StringComparison.Ordinal));
-        }
-
-        // 4. Bearer-authenticated request carrying a legacy appCookie does NOT emit an auto-upgrade cookie.
-        using (var bearerReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/photos/"))
-        {
-            bearerReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", legacyToken);
-            bearerReq.Headers.Add("Cookie", $"{photosCookieName}={legacyToken}");
-            using var bearerResp = await raw.SendAsync(bearerReq);
-            Assert.Equal(HttpStatusCode.OK, bearerResp.StatusCode);
-            var setCookies = bearerResp.Headers.GetValues("Set-Cookie").ToArray();
-            Assert.DoesNotContain(setCookies, s => s.StartsWith($"{sharedCookieName}=", StringComparison.Ordinal));
-        }
-
-        // 5. Stale/revoked appCookie + valid sharedCookie still authenticates via sharedCookie without overwriting it.
-        var (_, freshToken) = gateway.StateStore.AddDevice("Re-paired iPhone", "mobile-browser");
-        using (var staleReq = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/photos/"))
-        {
-            staleReq.Headers.Add("Cookie", $"{photosCookieName}=revoked-old-token; {sharedCookieName}={freshToken}");
-            using var staleResp = await raw.SendAsync(staleReq);
-            Assert.Equal(HttpStatusCode.OK, staleResp.StatusCode);
-            var setCookies = staleResp.Headers.GetValues("Set-Cookie").ToArray();
-            Assert.DoesNotContain(setCookies, s => s.StartsWith($"{sharedCookieName}=", StringComparison.Ordinal));
+            Assert.Equal(HttpStatusCode.Forbidden, studyResp.StatusCode);
+            var errCode = (string?)JsonNode.Parse(await studyResp.Content.ReadAsStringAsync())!["error"]?["code"];
+            Assert.Equal("grant_missing", errCode);
         }
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Get_pair_redirects_when_authenticated_without_code_and_renders_page_when_code_present_or_unauthenticated(bool useHttps)
+    [Fact]
+    public async Task Get_pair_strips_legacy_code_query_via_303_and_sets_no_store_headers()
     {
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
-        await using var gateway = await StartGatewayAsync(scratch);
+        await using var study = await FakeUpstreamApp.StartAsync(scratch, "study");
+        await using var gateway = await StartGatewayAsync(scratch, sharedApps: ["photos", "study"]);
 
-        var (device, token) = gateway.StateStore.AddDevice("Paired Browser", "browser");
-        var baseUrl = useHttps
-            ? $"https://127.0.0.1:{gateway.ListeningPort}"
-            : $"http://127.0.0.1:{gateway.ListeningHttpPort}";
-        var sharedCookieName = NetworkGatewayService.GatewayCookieName(useHttps);
-        var wrongSchemeCookieName = NetworkGatewayService.GatewayCookieName(!useHttps);
+        var (device, token) = gateway.StateStore.AddDevice(
+            "Paired Browser",
+            "browser",
+            approvedGrants: [ApprovedGrantTemplate.SuiteView(includeFutureApps: false, grantedAppsSnapshot: ["photos", "study"])]);
+        var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
 
         using var raw = CreateRawClient(allowAutoRedirect: false);
 
-        // 1. GET /pair?app=study with valid minnex_gw[_http] redirects 302 to /study/.
-        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/pair?app=study"))
+        // 1. GET /pair?app=study with authorized suite cookie redirects 302 to /study/ with no-store & no-referrer headers.
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/pair?app=study"))
         {
-            req.Headers.Add("Cookie", $"{sharedCookieName}={token}");
+            req.Headers.Add("Cookie", $"minnex_gw={token}");
             using var resp = await raw.SendAsync(req);
             Assert.Equal(HttpStatusCode.Redirect, resp.StatusCode);
             Assert.Equal("/study/", resp.Headers.Location?.ToString());
+            Assert.Equal("no-store", resp.Headers.CacheControl?.ToString());
+            Assert.Equal("no-referrer", resp.Headers.GetValues("Referrer-Policy").Single());
         }
 
-        // 2. GET /pair?app=home with valid minnex_gw[_http] redirects 302 to /.
-        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/pair?app=home"))
+        // 2. Legacy GET /pair?code=ABCD-EFGH and /pair?app=study&code=ABCD-EFGH NEVER prefill or redeem; they strip code via 303 See Other!
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/pair?app=study&code=ABCD-EFGH"))
         {
-            req.Headers.Add("Cookie", $"{sharedCookieName}={token}");
             using var resp = await raw.SendAsync(req);
-            Assert.Equal(HttpStatusCode.Redirect, resp.StatusCode);
-            Assert.Equal("/", resp.Headers.Location?.ToString());
+            Assert.Equal(HttpStatusCode.SeeOther, resp.StatusCode);
+            Assert.Equal("/pair?app=study", resp.Headers.Location?.ToString());
+            Assert.DoesNotContain("ABCD-EFGH", resp.Headers.Location?.ToString() ?? "", StringComparison.Ordinal);
+            Assert.Equal("no-store", resp.Headers.CacheControl?.ToString());
+            Assert.Equal("no-referrer", resp.Headers.GetValues("Referrer-Policy").Single());
         }
 
-        // 3. GET /pair?code=ABCD-EFGH (and /pair?app=study&code=ABCD-EFGH) still renders pairing HTML even with valid cookie!
-        foreach (var path in new[] { "/pair?code=ABCD-EFGH", "/pair?app=study&code=ABCD-EFGH" })
+        // 3. Clean GET /pair?app=study without auth renders pairing HTML with JS fragment extraction + replaceState scrub.
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/pair?app=study"))
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}{path}");
-            req.Headers.Add("Cookie", $"{sharedCookieName}={token}");
             using var resp = await raw.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             var html = await resp.Content.ReadAsStringAsync();
             Assert.Contains("id=\"pair-form\"", html, StringComparison.Ordinal);
-            Assert.Contains("ABCD-EFGH", html, StringComparison.Ordinal);
+            Assert.Contains("window.location.hash", html, StringComparison.Ordinal);
+            Assert.Contains("history.replaceState", html, StringComparison.Ordinal);
         }
 
-        // 4. Wrong-scheme shared cookie does NOT trigger redirect on /pair?app=study.
-        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/pair?app=study"))
+        // 4. Revoked cookie does NOT redirect (prevents redirect loop) and renders the pairing page.
+        Assert.True(gateway.RevokeDevice(device.Id));
+        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/pair?app=study"))
         {
-            req.Headers.Add("Cookie", $"{wrongSchemeCookieName}={token}");
-            using var resp = await raw.SendAsync(req);
-            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            Assert.Contains("id=\"pair-form\"", await resp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-        }
-
-        // 5. Revoked shared cookie does NOT redirect (prevents redirect loop) and shows the pairing page.
-        Assert.True(gateway.StateStore.RevokeDevice(device.Id));
-        using (var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/pair?app=study"))
-        {
-            req.Headers.Add("Cookie", $"{sharedCookieName}={token}");
+            req.Headers.Add("Cookie", $"minnex_gw={token}");
             using var resp = await raw.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             Assert.Contains("id=\"pair-form\"", await resp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
@@ -439,12 +411,12 @@ public class GatewaySuiteSsoTests
     }
 
     [Fact]
-    public async Task Security_suite_sso_cookie_never_authenticates_node_routes_and_proxy_strips_all_cookies_upstream()
+    public async Task Security_cookies_never_authenticate_node_routes_and_proxy_strips_all_cookies_upstream()
     {
         await using var scratch = new ScratchHost();
         await using var photos = await FakeUpstreamApp.StartAsync(scratch, "photos");
         await using var study = await FakeUpstreamApp.StartAsync(scratch, "study");
-        await using var gateway = await StartGatewayAsync(scratch, remoteCompute: true);
+        await using var gateway = await StartGatewayAsync(scratch, sharedApps: ["photos", "study"], remoteCompute: true);
 
         var pause = new PauseControl();
         using var pool = new ComputePoolManager(
@@ -455,13 +427,19 @@ public class GatewaySuiteSsoTests
             () => []);
         gateway.AttachComputePool(pool);
 
-        var (device, token) = gateway.StateStore.AddDevice("Paired Phone", "mobile-browser");
+        var (device, token) = gateway.StateStore.AddDevice(
+            "Gaming Desktop",
+            DeviceKinds.Desktop,
+            approvedGrants:
+            [
+                ApprovedGrantTemplate.SuiteView(includeFutureApps: false, grantedAppsSnapshot: ["photos", "study"]),
+                ApprovedGrantTemplate.ComputeSubmit(ScopeAllowList.Of(["photos"]), ScopeAllowList.Of([DataCategories.MediaVision])),
+            ]);
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
-        var httpBase = $"http://127.0.0.1:{gateway.ListeningHttpPort}";
 
         using var raw = CreateRawClient(allowAutoRedirect: false);
 
-        // 1. Sanity check: Bearer token authenticates /node/v1/status with 200 OK.
+        // 1. Bearer token with compute:submit authenticates /node/v1/status with 200 OK.
         using (var bearerStatus = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/node/v1/status"))
         {
             bearerStatus.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -480,17 +458,7 @@ public class GatewaySuiteSsoTests
             Assert.Equal("unauthorized", errCode);
         }
 
-        // 3. HTTP /node/v1/status MUST reject minnex_gw_http cookie with 403 https_required.
-        using (var httpNodeReq = new HttpRequestMessage(HttpMethod.Get, $"{httpBase}/node/v1/status"))
-        {
-            httpNodeReq.Headers.Add("Cookie", $"minnex_gw_http={token}");
-            using var resp = await raw.SendAsync(httpNodeReq);
-            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
-            var errCode = (string?)JsonNode.Parse(await resp.Content.ReadAsStringAsync())!["error"]?["code"];
-            Assert.Equal("https_required", errCode);
-        }
-
-        // 4. POST /pair/session for app="node" MUST NOT emit minnex_gw, whereas app="photos" emits both.
+        // 3. POST /pair/session for app="node" MUST be rejected with 403 device_scope_forbidden (never minting cookies for /node/*).
         using (var nodeSessionReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/session")
         {
             Content = JsonContent.Create(new { app = "node" }),
@@ -499,12 +467,12 @@ public class GatewaySuiteSsoTests
             nodeSessionReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             nodeSessionReq.Headers.Add("Origin", httpsBase);
             using var resp = await raw.SendAsync(nodeSessionReq);
-            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            var setCookies = resp.Headers.GetValues("Set-Cookie").ToArray();
-            Assert.Single(setCookies, s => s.StartsWith("minnex_node_gw=", StringComparison.Ordinal));
-            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+            var errCode = (string?)JsonNode.Parse(await resp.Content.ReadAsStringAsync())!["error"]?["code"];
+            Assert.Equal("device_scope_forbidden", errCode);
         }
 
+        // 4. POST /pair/session for app="photos" on suite-granted device emits both minnex_photos_gw and minnex_gw.
         using (var photosSessionReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/session")
         {
             Content = JsonContent.Create(new { app = "photos" }),
@@ -522,10 +490,12 @@ public class GatewaySuiteSsoTests
             Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
         }
 
-        // 5. GatewayProxy strips 100% of Cookie headers before forwarding upstream (neither minnex_gw nor arbitrary cookies reach upstream).
+        // 5. GatewayProxy strips 100% of Cookie headers and client-supplied X-Minnex-* headers, and injects verified headers.
         using (var studyReq = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/study/"))
         {
             studyReq.Headers.Add("Cookie", $"minnex_gw={token}; minnex_photos_gw={token}; custom_cookie=secret");
+            studyReq.Headers.Add("X-Minnex-Gateway-Device", "spoofed-device");
+            studyReq.Headers.Add("X-Minnex-Gateway-Grant-Mode", "edit");
             using var resp = await raw.SendAsync(studyReq);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             Assert.Equal(1, study.RequestCount);
@@ -533,10 +503,12 @@ public class GatewaySuiteSsoTests
             Assert.Equal("", study.LastCookieHeader);
             Assert.Equal($"Bearer {study.Token}", study.LastAuthorization);
             Assert.DoesNotContain(token, study.LastAuthorization!, StringComparison.Ordinal);
+            Assert.Equal(device.Id, study.LastGatewayDevice);
+            Assert.Equal("view", study.LastGatewayGrantMode);
         }
 
         // 6. Device revocation immediately invalidates minnex_gw on interactive apps.
-        Assert.True(gateway.StateStore.RevokeDevice(device.Id));
+        Assert.True(gateway.RevokeDevice(device.Id));
         using (var revokedReq = new HttpRequestMessage(HttpMethod.Get, $"{httpsBase}/study/"))
         {
             revokedReq.Headers.Add("Cookie", $"minnex_gw={token}");

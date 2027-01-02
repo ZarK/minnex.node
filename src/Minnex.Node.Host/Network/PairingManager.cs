@@ -1,13 +1,14 @@
 using System.Security.Cryptography;
 using System.Text;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host.Network;
 
 /// <summary>
-/// Manages active 10-minute SPAKE2 (v1) and hybrid SPAKE2 + ML-KEM-768 (<c>minnex-pair-v2</c>) pairing windows
-/// with strict 5-wrong-attempt lockout (including malformed pA or invalid ML-KEM-768 encapsulation keys).
-/// When a pairing window opens, optional on-demand mDNS advertising starts; when it closes, expires,
-/// or locks out on the 5th failed attempt, mDNS stops immediately.
+/// Single authority for pairing invite lifecycle in <c>Minnex.Node</c> (Spec §3.6).
+/// Manages scoped invites (<c>inv_&lt;16 hex&gt;</c>) with explicit <c>usageMode</c>
+/// (<c>single_use</c> default vs <c>multi_device_window</c>), explicit <c>approvedGrants</c>,
+/// live redemption counts, 5-wrong-attempt lockout, and SPAKE2 / <c>minnex-pair-v2</c> handshakes.
 /// </summary>
 public sealed class PairingManager(
     NetworkStateStore stateStore,
@@ -16,6 +17,7 @@ public sealed class PairingManager(
     Action? onWindowClosed = null)
 {
     public const int MaxWrongAttempts = 5;
+    public const int MaxConcurrentInvites = 32;
     public static readonly TimeSpan DefaultWindowDuration = TimeSpan.FromMinutes(10);
 
     // Unambiguous Crockford-like 32-character alphabet (no 0/O, 1/I/L).
@@ -23,15 +25,42 @@ public sealed class PairingManager(
 
     readonly TimeProvider _time = time ?? TimeProvider.System;
     readonly Lock _gate = new();
-    ActiveWindowState? _active;
+    readonly Dictionary<string, ActiveInviteState> _invites = new(StringComparer.Ordinal);
+    long _nextOrder;
 
-    sealed class ActiveWindowState(string id, string code, DateTime expiresAt)
+    sealed class ActiveInviteState(
+        string id,
+        string code,
+        DateTime createdAt,
+        DateTime expiresAt,
+        string usageMode,
+        IReadOnlyList<ApprovedGrantTemplate> approvedGrants,
+        string? landingApp,
+        long order)
     {
         public string Id { get; } = id;
         public string Code { get; } = code;
+        public DateTime CreatedAt { get; } = createdAt;
         public DateTime ExpiresAt { get; } = expiresAt;
+        public string UsageMode { get; } = usageMode;
+        public IReadOnlyList<ApprovedGrantTemplate> ApprovedGrants { get; } = approvedGrants;
+        public string? LandingApp { get; } = landingApp;
+        public long Order { get; } = order;
         public int WrongAttempts { get; set; }
+        public int RedemptionCount { get; set; }
         public Dictionary<string, PendingHandshake> Handshakes { get; } = new(StringComparer.Ordinal);
+
+        public ActivePairingWindow ToView() => new(
+            WindowId: Id,
+            InviteId: Id,
+            Code: Code,
+            CreatedAt: CreatedAt,
+            ExpiresAt: ExpiresAt,
+            RemainingAttempts: Math.Max(0, MaxWrongAttempts - WrongAttempts),
+            UsageMode: UsageMode,
+            RedemptionCount: RedemptionCount,
+            ApprovedGrants: ApprovedGrants,
+            LandingApp: LandingApp);
 
         public void ZeroAllSecrets()
         {
@@ -42,6 +71,7 @@ public sealed class PairingManager(
     }
 
     sealed record PendingHandshake(
+        string InviteId,
         string Protocol,
         string DeviceLabel,
         string DeviceKind,
@@ -56,14 +86,24 @@ public sealed class PairingManager(
 
     public sealed record ActivePairingWindow(
         string WindowId,
+        string InviteId,
         string Code,
+        DateTime CreatedAt,
         DateTime ExpiresAt,
-        int RemainingAttempts);
+        int RemainingAttempts,
+        string UsageMode = InviteUsageModes.SingleUse,
+        int RedemptionCount = 0,
+        IReadOnlyList<ApprovedGrantTemplate>? ApprovedGrants = null,
+        string? LandingApp = null);
 
     public sealed record PairingStatusView(
         bool Active,
         DateTime? ExpiresAt,
-        int RemainingAttempts);
+        int RemainingAttempts,
+        int ActiveInviteCount = 0,
+        string? ActiveInviteId = null,
+        string? UsageMode = null,
+        int RedemptionCount = 0);
 
     public sealed record StartHandshakeResult(
         string SessionId,
@@ -82,7 +122,10 @@ public sealed class PairingManager(
 
     public sealed record RedeemCodeResult(
         PairedDeviceView Device,
-        string Token);
+        DeviceRecord DeviceRecord,
+        string Token,
+        string InviteId,
+        string? LandingApp);
 
     public sealed class PairingException(int status, string code, string message) : Exception(message)
     {
@@ -90,107 +133,209 @@ public sealed class PairingManager(
         public string Code { get; } = code;
     }
 
-    public ActivePairingWindow OpenWindow(TimeSpan? duration = null)
+    public ActivePairingWindow OpenWindow(
+        TimeSpan? duration = null,
+        string usageMode = InviteUsageModes.SingleUse,
+        IReadOnlyList<ApprovedGrantTemplate>? approvedGrants = null,
+        string? landingApp = null)
     {
         var ttl = duration ?? DefaultWindowDuration;
         if (ttl <= TimeSpan.Zero || ttl > TimeSpan.FromMinutes(30))
             throw new ArgumentOutOfRangeException(nameof(duration), "Pairing window duration must be between 1 second and 30 minutes.");
+        if (!InviteUsageModes.IsValid(usageMode))
+            throw new ArgumentException($"usageMode must be '{InviteUsageModes.SingleUse}' or '{InviteUsageModes.MultiDeviceWindow}'.", nameof(usageMode));
+
+        var grants = approvedGrants ?? [];
 
         ActivePairingWindow opened;
         lock (_gate)
         {
-            _active?.ZeroAllSecrets();
-            var id = "pair_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
+            ExpireLockedIfNeeded();
+            if (_invites.Count >= MaxConcurrentInvites)
+            {
+                var oldest = _invites.Values.OrderBy(i => i.Order).First();
+                oldest.ZeroAllSecrets();
+                _invites.Remove(oldest.Id);
+            }
+
+            var id = "inv_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
             var code = GenerateCode();
-            var expires = _time.GetUtcNow().UtcDateTime + ttl;
-            _active = new ActiveWindowState(id, code, expires);
-            opened = new ActivePairingWindow(id, code, expires, MaxWrongAttempts);
+            var now = _time.GetUtcNow().UtcDateTime;
+            var expires = now + ttl;
+            var invite = new ActiveInviteState(id, code, now, expires, usageMode, grants, landingApp, ++_nextOrder);
+            _invites[id] = invite;
+            opened = invite.ToView();
         }
 
         onWindowOpened?.Invoke(opened);
         return opened;
     }
 
+    /// <summary>Closes all currently open pairing invites and stops mDNS.</summary>
     public void CloseWindow()
     {
-        var hadActive = false;
+        var hadAny = false;
         lock (_gate)
         {
-            if (_active is not null)
+            if (_invites.Count > 0)
             {
-                _active.ZeroAllSecrets();
-                _active = null;
-                hadActive = true;
+                foreach (var inv in _invites.Values)
+                    inv.ZeroAllSecrets();
+                _invites.Clear();
+                hadAny = true;
             }
         }
-        if (hadActive) onWindowClosed?.Invoke();
+        if (hadAny) onWindowClosed?.Invoke();
+    }
+
+    /// <summary>Closes one specific invite by <paramref name="inviteId"/>; stops mDNS when no active invites remain.</summary>
+    public bool CloseInvite(string inviteId)
+    {
+        if (string.IsNullOrWhiteSpace(inviteId)) return false;
+        var removed = false;
+        var allClosed = false;
+        lock (_gate)
+        {
+            var expiredAll = ExpireLockedIfNeeded();
+            if (_invites.Remove(inviteId, out var inv))
+            {
+                inv.ZeroAllSecrets();
+                removed = true;
+                allClosed = _invites.Count == 0;
+            }
+            else
+            {
+                allClosed = expiredAll;
+            }
+        }
+        if (allClosed) onWindowClosed?.Invoke();
+        return removed;
+    }
+
+    /// <summary>Closes every active invite whose metadata/grants satisfy <paramref name="predicate"/>.</summary>
+    public int CloseInvitesMatching(Func<ActivePairingWindow, bool> predicate)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        var removedCount = 0;
+        var shouldNotifyClosed = false;
+        lock (_gate)
+        {
+            var hadBefore = _invites.Count > 0;
+            ExpireLockedIfNeeded();
+            var toRemove = new List<string>();
+            foreach (var inv in _invites.Values)
+            {
+                if (predicate(inv.ToView()))
+                    toRemove.Add(inv.Id);
+            }
+            foreach (var id in toRemove)
+            {
+                if (_invites.Remove(id, out var inv))
+                {
+                    inv.ZeroAllSecrets();
+                    removedCount++;
+                }
+            }
+            if (hadBefore && _invites.Count == 0)
+                shouldNotifyClosed = true;
+        }
+        if (shouldNotifyClosed) onWindowClosed?.Invoke();
+        return removedCount;
     }
 
     public PairingStatusView GetStatus()
     {
-        var closed = false;
+        var allClosed = false;
         PairingStatusView status;
         lock (_gate)
         {
-            closed = ExpireLockedIfNeeded();
-            status = _active is null
-                ? new PairingStatusView(false, null, 0)
-                : new PairingStatusView(true, _active.ExpiresAt, Math.Max(0, MaxWrongAttempts - _active.WrongAttempts));
+            allClosed = ExpireLockedIfNeeded();
+            var latest = LatestInviteLocked();
+            status = latest is null
+                ? new PairingStatusView(false, null, 0, 0)
+                : new PairingStatusView(
+                    true,
+                    latest.ExpiresAt,
+                    Math.Max(0, MaxWrongAttempts - latest.WrongAttempts),
+                    _invites.Count,
+                    latest.Id,
+                    latest.UsageMode,
+                    latest.RedemptionCount);
         }
-        if (closed) onWindowClosed?.Invoke();
+        if (allClosed) onWindowClosed?.Invoke();
         return status;
     }
 
-    public ActivePairingWindow? GetActiveWindow()
+    public ActivePairingWindow? GetActiveWindow(string? inviteId = null)
     {
-        var closed = false;
+        var allClosed = false;
         ActivePairingWindow? active;
         lock (_gate)
         {
-            closed = ExpireLockedIfNeeded();
-            active = _active is null
-                ? null
-                : new ActivePairingWindow(_active.Id, _active.Code, _active.ExpiresAt, Math.Max(0, MaxWrongAttempts - _active.WrongAttempts));
+            allClosed = ExpireLockedIfNeeded();
+            var target = !string.IsNullOrWhiteSpace(inviteId)
+                ? (_invites.TryGetValue(inviteId, out var inv) ? inv : null)
+                : LatestInviteLocked();
+            active = target?.ToView();
         }
-        if (closed) onWindowClosed?.Invoke();
+        if (allClosed) onWindowClosed?.Invoke();
         return active;
     }
 
+    public IReadOnlyList<ActivePairingWindow> ListActiveWindows()
+    {
+        var allClosed = false;
+        ActivePairingWindow[] list;
+        lock (_gate)
+        {
+            allClosed = ExpireLockedIfNeeded();
+            list = _invites.Values.OrderByDescending(i => i.Order).Select(i => i.ToView()).ToArray();
+        }
+        if (allClosed) onWindowClosed?.Invoke();
+        return list;
+    }
+
     /// <summary>Starts a classical SPAKE2 (<c>minnex-pair-v1</c>) handshake for backward compatibility.</summary>
-    public StartHandshakeResult StartHandshake(string publicShareABase64, string deviceLabel, string deviceKind)
+    public StartHandshakeResult StartHandshake(
+        string publicShareABase64,
+        string deviceLabel,
+        string deviceKind,
+        string? inviteId = null)
     {
         byte[] pA;
         try { pA = Convert.FromBase64String(publicShareABase64 ?? ""); }
         catch (FormatException) { throw new PairingException(400, "invalid_input", "pA must be valid base64."); }
 
-        var closed = false;
+        var allClosed = false;
         try
         {
             lock (_gate)
             {
-                closed = ExpireLockedIfNeeded();
-                if (_active is null)
+                allClosed = ExpireLockedIfNeeded();
+                var invite = ResolveInviteForHandshakeLocked(inviteId, deviceKind);
+                if (invite is null)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
 
-                PruneExpiredHandshakesLocked();
-                if (_active.Handshakes.Count >= 64)
+                PruneExpiredHandshakesLocked(invite);
+                if (invite.Handshakes.Count >= 64)
                     throw new PairingException(429, "pairing_busy", "Too many pairing handshakes are in progress. Try again shortly.");
 
                 Spake2.ServerChallenge challenge;
                 try
                 {
-                    challenge = Spake2.RespondServer(_active.Code, pA);
+                    challenge = Spake2.RespondServer(invite.Code, pA);
                 }
                 catch (CryptographicException e)
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(invite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "invalid_spake2",
                         lockedOut ? "Pairing closed after 5 failed attempts." : e.Message);
                 }
 
                 var sessionId = "hs_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
-                _active.Handshakes[sessionId] = new PendingHandshake(
+                invite.Handshakes[sessionId] = new PendingHandshake(
+                    invite.Id,
                     Spake2.PairingProtocolV1,
                     string.IsNullOrWhiteSpace(deviceLabel) ? "Paired device" : deviceLabel.Trim(),
                     string.IsNullOrWhiteSpace(deviceKind) ? "browser" : deviceKind.Trim(),
@@ -205,7 +350,7 @@ public sealed class PairingManager(
         }
         finally
         {
-            if (closed) onWindowClosed?.Invoke();
+            if (allClosed) onWindowClosed?.Invoke();
         }
     }
 
@@ -219,22 +364,24 @@ public sealed class PairingManager(
         string mlkem768EkBase64,
         string? serverCertSha256,
         string deviceLabel,
-        string deviceKind)
+        string deviceKind,
+        string? inviteId = null)
     {
         if (!Spake2.IsSha256Hex(serverCertSha256))
             throw new PairingException(500, "tls_unavailable", "The gateway TLS certificate digest is unavailable; pairing cannot bind the certificate pin.");
 
-        var closed = false;
+        var allClosed = false;
         try
         {
             lock (_gate)
             {
-                closed = ExpireLockedIfNeeded();
-                if (_active is null)
+                allClosed = ExpireLockedIfNeeded();
+                var invite = ResolveInviteForHandshakeLocked(inviteId, deviceKind);
+                if (invite is null)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
 
-                PruneExpiredHandshakesLocked();
-                if (_active.Handshakes.Count >= 64)
+                PruneExpiredHandshakesLocked(invite);
+                if (invite.Handshakes.Count >= 64)
                     throw new PairingException(429, "pairing_busy", "Too many pairing handshakes are in progress. Try again shortly.");
 
                 byte[] pA;
@@ -247,8 +394,8 @@ public sealed class PairingManager(
                 }
                 catch (Exception e) when (e is FormatException or CryptographicException)
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(invite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "invalid_spake2",
                         lockedOut ? "Pairing closed after 5 failed attempts." : "pA must be valid base64.");
                 }
@@ -261,8 +408,8 @@ public sealed class PairingManager(
                 }
                 catch (Exception e) when (e is FormatException or CryptographicException)
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(invite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "invalid_mlkem768",
                         lockedOut ? "Pairing closed after 5 failed attempts." : "mlkem768Ek must be valid base64.");
                 }
@@ -270,12 +417,12 @@ public sealed class PairingManager(
                 Spake2.ServerChallengeV2 challenge;
                 try
                 {
-                    challenge = Spake2.RespondServerV2(_active.Code, pA, mlkemEk, serverCertSha256!);
+                    challenge = Spake2.RespondServerV2(invite.Code, pA, mlkemEk, serverCertSha256!);
                 }
                 catch (CryptographicException e)
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(invite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     var isKemError = e.Message.Contains("ML-KEM", StringComparison.OrdinalIgnoreCase);
                     throw new PairingException(
                         lockedOut ? 429 : 400,
@@ -284,7 +431,8 @@ public sealed class PairingManager(
                 }
 
                 var sessionId = "hs_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
-                _active.Handshakes[sessionId] = new PendingHandshake(
+                invite.Handshakes[sessionId] = new PendingHandshake(
+                    invite.Id,
                     Spake2.PairingProtocolV2,
                     string.IsNullOrWhiteSpace(deviceLabel) ? "Paired device" : deviceLabel.Trim(),
                     string.IsNullOrWhiteSpace(deviceKind) ? "desktop" : deviceKind.Trim(),
@@ -304,7 +452,7 @@ public sealed class PairingManager(
         }
         finally
         {
-            if (closed) onWindowClosed?.Invoke();
+            if (allClosed) onWindowClosed?.Invoke();
         }
     }
 
@@ -320,32 +468,47 @@ public sealed class PairingManager(
         if (!Spake2.IsSha256Hex(serverCertSha256))
             throw new PairingException(500, "tls_unavailable", "The gateway TLS certificate digest is unavailable; pairing cannot bind the certificate pin.");
 
-        var closed = false;
+        var allClosed = false;
         PendingHandshake? handshake = null;
+        IReadOnlyList<ApprovedGrantTemplate> approvedGrants;
+        string inviteId;
         try
         {
             lock (_gate)
             {
-                closed = ExpireLockedIfNeeded();
-                if (_active is null)
+                allClosed = ExpireLockedIfNeeded();
+                if (_invites.Count == 0)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open.");
 
-                if (string.IsNullOrWhiteSpace(sessionId) || !_active.Handshakes.Remove(sessionId, out handshake))
+                ActiveInviteState? ownerInvite = null;
+                if (!string.IsNullOrWhiteSpace(sessionId))
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    foreach (var inv in _invites.Values)
+                    {
+                        if (inv.Handshakes.Remove(sessionId, out handshake))
+                        {
+                            ownerInvite = inv;
+                            break;
+                        }
+                    }
+                }
+
+                if (ownerInvite is null || handshake is null)
+                {
+                    var fallbackInvite = LatestInviteLocked()!;
+                    RecordWrongAttemptLocked(fallbackInvite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 403, lockedOut ? "pairing_locked" : "invalid_session",
                         lockedOut ? "Pairing closed after 5 failed attempts." : "Pairing handshake session is unknown or expired.");
                 }
 
-                // Enforce strict protocol consistency between /pair/start and /pair/finish.
                 var protocolOk = handshake.Protocol == Spake2.PairingProtocolV2
                     ? string.Equals(requestedProtocol, Spake2.PairingProtocolV2, StringComparison.Ordinal)
                     : (requestedProtocol is null || string.Equals(requestedProtocol, Spake2.PairingProtocolV1, StringComparison.Ordinal));
                 if (!protocolOk)
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(ownerInvite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 400, lockedOut ? "pairing_locked" : "protocol_mismatch",
                         lockedOut ? "Pairing closed after 5 failed attempts." : $"Handshake protocol mismatch: expected {handshake.Protocol}.");
                 }
@@ -353,8 +516,8 @@ public sealed class PairingManager(
                 if (handshake.BoundCertSha256 is not null
                     && !string.Equals(handshake.BoundCertSha256, serverCertSha256, StringComparison.Ordinal))
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(ownerInvite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(lockedOut ? 429 : 403, lockedOut ? "pairing_locked" : "tls_mismatch",
                         lockedOut ? "Pairing closed after 5 failed attempts." : "Gateway TLS certificate changed during pairing handshake.");
                 }
@@ -362,8 +525,8 @@ public sealed class PairingManager(
                 if (_time.GetUtcNow().UtcDateTime > handshake.ExpiresAt
                     || !Spake2.VerifyConfirmation(handshake.ExpectedClientConfirmation, cA))
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    RecordWrongAttemptLocked(ownerInvite, out var lockedOut, out var emptied);
+                    if (emptied) allClosed = true;
                     throw new PairingException(
                         lockedOut ? 429 : 403,
                         lockedOut ? "pairing_locked" : "invalid_pairing_code",
@@ -371,9 +534,19 @@ public sealed class PairingManager(
                             ? "Pairing closed immediately after 5 wrong attempts. Start a new pairing session on the host."
                             : "The pairing code did not match.");
                 }
+
+                approvedGrants = ownerInvite.ApprovedGrants;
+                inviteId = ownerInvite.Id;
+                ownerInvite.RedemptionCount++;
+                if (string.Equals(ownerInvite.UsageMode, InviteUsageModes.SingleUse, StringComparison.Ordinal))
+                {
+                    ownerInvite.ZeroAllSecrets();
+                    _invites.Remove(ownerInvite.Id);
+                    if (_invites.Count == 0) allClosed = true;
+                }
             }
 
-            var (device, token) = stateStore.AddDevice(handshake.DeviceLabel, handshake.DeviceKind);
+            var (device, token) = stateStore.AddDevice(handshake.DeviceLabel, handshake.DeviceKind, approvedGrants, inviteId);
             var sealedToken = handshake.Protocol == Spake2.PairingProtocolV2
                 ? Spake2.SealPairingV2Secret(handshake.SealKey, sessionId, serverCertSha256!, token)
                 : Spake2.SealPairingSecret(handshake.SealKey, sessionId, serverCertSha256!, token);
@@ -388,53 +561,167 @@ public sealed class PairingManager(
         finally
         {
             handshake?.ZeroSecrets();
-            if (closed) onWindowClosed?.Invoke();
+            if (allClosed) onWindowClosed?.Invoke();
         }
     }
 
-    public RedeemCodeResult RedeemCode(string? rawCode, string? deviceLabel, string? deviceKind)
+    public RedeemCodeResult RedeemCode(
+        string? rawCode,
+        string? deviceLabel,
+        string? deviceKind,
+        string? inviteId = null,
+        string? requestedApp = null)
     {
         var normalized = NormalizeCode(rawCode);
-        var closed = false;
+        var actualBytes = Encoding.UTF8.GetBytes(normalized);
+        var allClosed = false;
+        IReadOnlyList<ApprovedGrantTemplate> approvedGrants;
+        string matchedInviteId;
+        string? landingApp;
+
         try
         {
             lock (_gate)
             {
-                closed = ExpireLockedIfNeeded();
-                if (_active is null)
+                allClosed = ExpireLockedIfNeeded();
+                if (_invites.Count == 0)
                     throw new PairingException(403, "pairing_closed", "No pairing session is currently open. Generate a new code in Settings.");
 
-                var expectedBytes = Encoding.UTF8.GetBytes(NormalizeCode(_active.Code));
-                var actualBytes = Encoding.UTF8.GetBytes(normalized);
-                if (expectedBytes.Length == 0 || !CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+                ActiveInviteState? matched = null;
+                if (!string.IsNullOrWhiteSpace(inviteId))
                 {
-                    RecordWrongAttemptLocked(out var lockedOut);
-                    if (lockedOut) closed = true;
+                    if (!_invites.TryGetValue(inviteId, out var explicitInvite))
+                        throw new PairingException(403, "pairing_closed", "That pairing invite is closed or expired.");
+
+                    var expectedBytes = Encoding.UTF8.GetBytes(NormalizeCode(explicitInvite.Code));
+                    if (expectedBytes.Length == 0 || !CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+                    {
+                        RecordWrongAttemptLocked(explicitInvite, out var lockedOut, out var emptied);
+                        if (emptied) allClosed = true;
+                        throw new PairingException(
+                            lockedOut ? 429 : 403,
+                            lockedOut ? "pairing_locked" : "invalid_code",
+                            lockedOut ? "Pairing closed after 5 failed attempts." : "That pairing code is not valid.");
+                    }
+                    matched = explicitInvite;
+                }
+                else
+                {
+                    foreach (var inv in _invites.Values.OrderByDescending(i => i.Order))
+                    {
+                        var expectedBytes = Encoding.UTF8.GetBytes(NormalizeCode(inv.Code));
+                        if (expectedBytes.Length > 0 && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes))
+                        {
+                            matched = inv;
+                            break;
+                        }
+                    }
+
+                    if (matched is null)
+                    {
+                        var targetForPenalty = LatestInviteLocked()!;
+                        RecordWrongAttemptLocked(targetForPenalty, out var lockedOut, out var emptied);
+                        if (emptied) allClosed = true;
+                        throw new PairingException(
+                            lockedOut ? 429 : 403,
+                            lockedOut ? "pairing_locked" : "invalid_code",
+                            lockedOut ? "Pairing closed after 5 failed attempts." : "That pairing code is not valid.");
+                    }
+                }
+
+                // Browser code redemption requires at least one app:view or app:edit grant.
+                // Compute-only or admin-only invites must pair over minnex-pair-v2 Bearer handshakes.
+                var hasBrowserAppGrant = matched.ApprovedGrants.Any(g => g.Type is GrantTypes.AppView or GrantTypes.AppEdit);
+                if (!hasBrowserAppGrant)
+                {
                     throw new PairingException(
-                        lockedOut ? 429 : 403,
-                        lockedOut ? "pairing_locked" : "invalid_code",
-                        lockedOut ? "Pairing closed after 5 failed attempts." : "That pairing code is not valid.");
+                        403,
+                        "device_scope_forbidden",
+                        "This invite does not grant browser app access. Pair compute or admin devices via minnex-pair-v2.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(requestedApp))
+                {
+                    var coversRequested = matched.ApprovedGrants.Any(g =>
+                        g.Type is GrantTypes.AppView or GrantTypes.AppEdit
+                        && g.Target is not null
+                        && ((string.Equals(g.Target.Kind, "app", StringComparison.Ordinal)
+                                && string.Equals(g.Target.App, requestedApp, StringComparison.Ordinal))
+                            || (string.Equals(g.Target.Kind, "suite", StringComparison.Ordinal)
+                                && (g.Target.IncludeFutureApps
+                                    || (g.Target.GrantedAppsSnapshot?.Contains(requestedApp, StringComparer.Ordinal) == true)))));
+                    if (!coversRequested)
+                    {
+                        throw new PairingException(
+                            403,
+                            "grant_missing",
+                            $"This invite does not grant access to '{requestedApp}'.");
+                    }
+                }
+
+                approvedGrants = matched.ApprovedGrants;
+                matchedInviteId = matched.Id;
+                landingApp = matched.LandingApp;
+                matched.RedemptionCount++;
+
+                if (string.Equals(matched.UsageMode, InviteUsageModes.SingleUse, StringComparison.Ordinal))
+                {
+                    matched.ZeroAllSecrets();
+                    _invites.Remove(matched.Id);
+                    if (_invites.Count == 0) allClosed = true;
                 }
             }
 
             var kind = NormalizeBrowserKind(deviceKind);
             var label = NormalizeDeviceLabel(deviceLabel, kind);
-            var (device, token) = stateStore.AddDevice(label, kind);
-            return new RedeemCodeResult(device, token);
+            var (device, token) = stateStore.AddDevice(label, kind, approvedGrants, matchedInviteId);
+            var record = stateStore.GetDevice(device.Id)
+                ?? throw new PairingException(500, "internal", "Paired device record could not be loaded.");
+            return new RedeemCodeResult(device, record, token, matchedInviteId, landingApp);
         }
         finally
         {
-            if (closed) onWindowClosed?.Invoke();
+            if (allClosed) onWindowClosed?.Invoke();
         }
     }
 
-    void PruneExpiredHandshakesLocked()
+    ActiveInviteState? LatestInviteLocked()
     {
-        if (_active is null) return;
-        var now = _time.GetUtcNow().UtcDateTime;
-        foreach (var expired in _active.Handshakes.Where(kv => kv.Value.ExpiresAt <= now).Select(kv => kv.Key).ToArray())
+        ActiveInviteState? latest = null;
+        foreach (var inv in _invites.Values)
         {
-            if (_active.Handshakes.Remove(expired, out var hs))
+            if (latest is null || inv.Order > latest.Order)
+                latest = inv;
+        }
+        return latest;
+    }
+
+    ActiveInviteState? ResolveInviteForHandshakeLocked(string? inviteId, string? deviceKind)
+    {
+        if (!string.IsNullOrWhiteSpace(inviteId))
+            return _invites.TryGetValue(inviteId, out var explicitInv) ? explicitInv : null;
+
+        if (_invites.Count == 1)
+            return _invites.Values.First();
+
+        if (string.Equals(deviceKind, DeviceKinds.Node, StringComparison.OrdinalIgnoreCase))
+        {
+            var computeInvite = _invites.Values
+                .Where(i => i.ApprovedGrants.Any(g => g.Type == GrantTypes.ComputeSubmit))
+                .OrderByDescending(i => i.Order)
+                .FirstOrDefault();
+            if (computeInvite is not null) return computeInvite;
+        }
+
+        return LatestInviteLocked();
+    }
+
+    void PruneExpiredHandshakesLocked(ActiveInviteState invite)
+    {
+        var now = _time.GetUtcNow().UtcDateTime;
+        foreach (var expired in invite.Handshakes.Where(kv => kv.Value.ExpiresAt <= now).Select(kv => kv.Key).ToArray())
+        {
+            if (invite.Handshakes.Remove(expired, out var hs))
                 hs.ZeroSecrets();
         }
     }
@@ -457,39 +744,43 @@ public sealed class PairingManager(
         if (string.Equals(trimmed, "mobile-browser", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "mobile", StringComparison.OrdinalIgnoreCase))
         {
-            return "mobile-browser";
+            return DeviceKinds.MobileBrowser;
         }
-        return "browser";
+        return DeviceKinds.Browser;
     }
 
     static string NormalizeDeviceLabel(string? deviceLabel, string normalizedKind)
     {
-        var fallback = normalizedKind == "mobile-browser" ? "Mobile browser" : "Browser";
+        var fallback = normalizedKind == DeviceKinds.MobileBrowser ? "Mobile browser" : "Browser";
         return NetworkStateStore.SanitizeDeviceLabel(deviceLabel, fallback);
     }
 
-    void RecordWrongAttemptLocked(out bool lockedOut)
+    void RecordWrongAttemptLocked(ActiveInviteState invite, out bool lockedOut, out bool emptied)
     {
         lockedOut = false;
-        if (_active is null) return;
-        _active.WrongAttempts++;
-        if (_active.WrongAttempts >= MaxWrongAttempts)
+        emptied = false;
+        invite.WrongAttempts++;
+        if (invite.WrongAttempts >= MaxWrongAttempts)
         {
-            _active.ZeroAllSecrets();
-            _active = null;
+            invite.ZeroAllSecrets();
+            _invites.Remove(invite.Id);
             lockedOut = true;
+            emptied = _invites.Count == 0;
         }
     }
 
     bool ExpireLockedIfNeeded()
     {
-        if (_active is not null && _time.GetUtcNow().UtcDateTime >= _active.ExpiresAt)
+        if (_invites.Count == 0) return false;
+        var now = _time.GetUtcNow().UtcDateTime;
+        var expired = _invites.Values.Where(i => now >= i.ExpiresAt).Select(i => i.Id).ToArray();
+        if (expired.Length == 0) return false;
+        foreach (var id in expired)
         {
-            _active.ZeroAllSecrets();
-            _active = null;
-            return true;
+            if (_invites.Remove(id, out var inv))
+                inv.ZeroAllSecrets();
         }
-        return false;
+        return _invites.Count == 0;
     }
 
     public static string GenerateCode()

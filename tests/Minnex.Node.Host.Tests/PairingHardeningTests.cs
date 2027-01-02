@@ -235,7 +235,7 @@ public class PairingHardeningTests
         var manager = new PairingManager(new NetworkStateStore(scratch.Path, TimeProvider.System, () => "Box"));
         var sha = Convert.ToHexStringLower(SHA256.HashData("gateway-cert"u8));
 
-        var window = manager.OpenWindow();
+        var window = manager.OpenWindow(usageMode: Tjalve.Minnex.Storage.Security.InviteUsageModes.MultiDeviceWindow);
         var client = Spake2.StartClient(window.Code);
         var start = manager.StartHandshake(Convert.ToBase64String(client.PublicShareA), "Peer", "node");
         var finished = Spake2.FinishClient(client, Convert.FromBase64String(start.PublicShareBBase64));
@@ -250,6 +250,15 @@ public class PairingHardeningTests
         var refused = Assert.Throws<PairingManager.PairingException>(() =>
             manager.FinishHandshake(start2.SessionId, Convert.ToBase64String(finished2.ClientConfirmation), null));
         Assert.Equal("tls_unavailable", refused.Code);
+
+        // Single-use invite (default) automatically closes after the first successful redemption.
+        var singleWindow = manager.OpenWindow();
+        var singleClient = Spake2.StartClient(singleWindow.Code);
+        var singleStart = manager.StartHandshake(Convert.ToBase64String(singleClient.PublicShareA), "Single Peer", "node", singleWindow.InviteId);
+        var singleFin = Spake2.FinishClient(singleClient, Convert.FromBase64String(singleStart.PublicShareBBase64));
+        _ = manager.FinishHandshake(singleStart.SessionId, Convert.ToBase64String(singleFin.ClientConfirmation), sha);
+        Assert.Throws<PairingManager.PairingException>(() =>
+            manager.StartHandshake(Convert.ToBase64String(singleClient.PublicShareA), "Second Peer", "node", singleWindow.InviteId));
     }
 
     [Theory]
@@ -397,15 +406,17 @@ public class PairingHardeningTests
         await using var host = await LocalHost.StartAsync(scratch);
         var gateway = host.App.Services.GetRequiredService<NetworkGatewayService>();
 
-        using (var on = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" }))
+        var policyOn = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
+        using (var on = await host.Client.PutAsJsonAsync("/v1/network/policy", policyOn.ToJson(), NodeJson.Options))
             Assert.Equal(HttpStatusCode.OK, on.StatusCode);
         using (var pair = await host.Client.PostAsync("/v1/network/pair", new StringContent("{}", Encoding.UTF8, "application/json")))
             Assert.Equal(HttpStatusCode.OK, pair.StatusCode);
         Assert.True(gateway.Pairing.GetStatus().Active);
 
-        using (var off = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = false }))
+        using (var off = await host.Client.PutAsJsonAsync("/v1/network/policy", TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1").ToJson(), NodeJson.Options))
             Assert.Equal(HttpStatusCode.OK, off.StatusCode);
         Assert.False(gateway.IsListening);
+        Assert.False(gateway.KeepsResident);
         Assert.False(gateway.Pairing.GetStatus().Active);
         Assert.Null(gateway.Pairing.GetActiveWindow());
     }
@@ -417,32 +428,28 @@ public class PairingHardeningTests
         await using var host = await LocalHost.StartAsync(scratch);
         var gateway = host.App.Services.GetRequiredService<NetworkGatewayService>();
 
-        // 1. Default POST /v1/network/pair enables gateway without turning on remoteCompute.
-        using (var bind = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = false, bindAddress = "127.0.0.1" }))
+        // 1. With zero inbound capabilities enabled, POST /v1/network/pair without enableRemoteCompute refuses fail-closed (403 capability_disabled).
+        using (var bind = await host.Client.PutAsJsonAsync("/v1/network/settings", new { bindAddress = "127.0.0.1" }))
             Assert.Equal(HttpStatusCode.OK, bind.StatusCode);
         Assert.False(gateway.IsListening);
         Assert.False(gateway.CurrentSettings.Network.RemoteCompute);
 
-        using (var viewerPair = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
+        using (var deniedPair = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
         {
-            Assert.Equal(HttpStatusCode.OK, viewerPair.StatusCode);
-            var json = JsonNode.Parse(await viewerPair.Content.ReadAsStringAsync())!;
-            Assert.False((bool)json["remoteCompute"]!);
+            Assert.Equal(HttpStatusCode.Forbidden, deniedPair.StatusCode);
+            var err = JsonNode.Parse(await deniedPair.Content.ReadAsStringAsync())!;
+            Assert.Equal("capability_disabled", (string?)err["error"]?["code"]);
         }
-        Assert.True(gateway.IsListening);
-        Assert.False(gateway.CurrentSettings.Network.RemoteCompute);
-
-        // 2. Turn gateway back off, then POST /v1/network/pair with enableRemoteCompute: true enables both atomically.
-        using (var off = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = false }))
-            Assert.Equal(HttpStatusCode.OK, off.StatusCode);
         Assert.False(gateway.IsListening);
 
+        // 2. POST /v1/network/pair with enableRemoteCompute: true enables acceptCompute and starts HTTPS gateway atomically with #code= fragment URL!
         using (var computePair = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300, enableRemoteCompute = true }))
         {
             Assert.Equal(HttpStatusCode.OK, computePair.StatusCode);
             var json = JsonNode.Parse(await computePair.Content.ReadAsStringAsync())!;
             Assert.True((bool)json["remoteCompute"]!);
-            Assert.Contains("/pair?code=", (string)json["pairUrl"]!, StringComparison.Ordinal);
+            Assert.Contains("#code=", (string)json["pairUrl"]!, StringComparison.Ordinal);
+            Assert.DoesNotContain("?code=", (string)json["pairUrl"]!, StringComparison.Ordinal);
         }
         Assert.True(gateway.IsListening);
         Assert.True(gateway.CurrentSettings.Network.RemoteCompute);
@@ -489,12 +496,12 @@ public class PairingHardeningTests
         await using var peer = await LocalHost.StartAsync(peerScratch);
         var peerGateway = peer.App.Services.GetRequiredService<NetworkGatewayService>();
 
-        using (var on = await peer.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" }))
+        using (var on = await peer.Client.PutAsJsonAsync("/v1/network/settings", new { remoteCompute = true, bindAddress = "127.0.0.1" }))
             Assert.Equal(HttpStatusCode.OK, on.StatusCode);
         Assert.True(peerGateway.IsListening);
         Assert.False(peerGateway.Pairing.GetStatus().Active);
 
-        var pairUrl = $"{peerGateway.GatewayUrl}/pair?code=ABCD-EFGH";
+        var pairUrl = $"{peerGateway.GatewayUrl}/pair#code=ABCD-EFGH";
         using var resp = await host.Client.PostAsJsonAsync("/v1/pool/pair", new { pairUrl, code = "ABCD-EFGH", name = "Worker" });
         Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
         var body = JsonNode.Parse(await resp.Content.ReadAsStringAsync())!;
@@ -569,18 +576,30 @@ public class PairingHardeningTests
                 appRecordJson.ToJsonString());
 
             await using var host = await LocalHost.StartAsync(scratch);
-            using (var enable = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" }))
+            var policy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"], allowEdits: true);
+            using (var enable = await host.Client.PutAsJsonAsync("/v1/network/policy", policy.ToJson(), NodeJson.Options))
             {
                 Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
             }
 
             string code;
+            string inviteId;
             int gwPort;
-            using (var openResp = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
+            using (var openResp = await host.Client.PostAsJsonAsync("/v1/network/pair", new
+            {
+                ttlSeconds = 300,
+                usageMode = "multi_device_window",
+                approvedGrants = new object[]
+                {
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos").ToJson(),
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppEdit("photos").ToJson(),
+                },
+            }, NodeJson.Options))
             {
                 Assert.Equal(HttpStatusCode.OK, openResp.StatusCode);
                 var openJson = JsonNode.Parse(await openResp.Content.ReadAsStringAsync())!;
                 code = (string)openJson["code"]!;
+                inviteId = (string)openJson["inviteId"]!;
                 gwPort = new Uri((string)openJson["gatewayUrl"]!).Port;
             }
             var gwBase = $"https://127.0.0.1:{gwPort}";
@@ -595,21 +614,32 @@ public class PairingHardeningTests
             };
             using var browser = new HttpClient(handler);
 
-            // 1. Legacy GET /photos/pair?code=... redirects 302 to /pair?app=photos&code=...
+            // 1. Legacy GET /photos/pair?code=... strips the query secret via 303 See Other to /pair?app=photos!
             using (var redirResp = await browser.GetAsync($"{gwBase}/photos/pair?code={Uri.EscapeDataString(code)}"))
             {
-                Assert.Equal(HttpStatusCode.Redirect, redirResp.StatusCode);
-                Assert.Equal($"/pair?app=photos&code={Uri.EscapeDataString(code)}", redirResp.Headers.Location?.ToString());
+                Assert.Equal(HttpStatusCode.SeeOther, redirResp.StatusCode);
+                Assert.Equal("/pair?app=photos", redirResp.Headers.Location?.ToString());
+                Assert.DoesNotContain(code, redirResp.Headers.Location?.ToString() ?? "", StringComparison.Ordinal);
             }
 
-            // 2. GET /pair?app=photos&code=... serves self-contained pairing page with form + CA downloads.
-            using (var pageResp = await browser.GetAsync($"{gwBase}/pair?app=photos&code={Uri.EscapeDataString(code)}"))
+            // 1b. Legacy GET /pair?app=photos&code=... ALSO strips ?code= via 303 See Other (never prefilling/logging secret).
+            using (var stripResp = await browser.GetAsync($"{gwBase}/pair?app=photos&code={Uri.EscapeDataString(code)}"))
+            {
+                Assert.Equal(HttpStatusCode.SeeOther, stripResp.StatusCode);
+                Assert.Equal("/pair?app=photos", stripResp.Headers.Location?.ToString());
+                Assert.Equal("no-store", stripResp.Headers.CacheControl?.ToString());
+                Assert.Equal("no-referrer", stripResp.Headers.GetValues("Referrer-Policy").Single());
+            }
+
+            // 2. Clean GET /pair?app=photos&invite=... serves self-contained pairing page with JS #code= fragment extraction + CA downloads.
+            using (var pageResp = await browser.GetAsync($"{gwBase}/pair?app=photos&invite={Uri.EscapeDataString(inviteId)}"))
             {
                 Assert.Equal(HttpStatusCode.OK, pageResp.StatusCode);
                 Assert.Equal("text/html", pageResp.Content.Headers.ContentType?.MediaType);
                 var html = await pageResp.Content.ReadAsStringAsync();
                 Assert.Contains("id=\"pair-form\"", html, StringComparison.Ordinal);
-                Assert.Contains(code, html, StringComparison.Ordinal);
+                Assert.Contains("window.location.hash", html, StringComparison.Ordinal);
+                Assert.Contains("history.replaceState", html, StringComparison.Ordinal);
                 Assert.Contains("/pair/redeem", html, StringComparison.Ordinal);
                 Assert.Contains("/pair/ca.mobileconfig", html, StringComparison.Ordinal);
                 Assert.Contains("/pair/ca.cer", html, StringComparison.Ordinal);
@@ -630,7 +660,7 @@ public class PairingHardeningTests
             {
                 using var wrongReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/redeem")
                 {
-                    Content = JsonContent.Create(new { code = "ZZZZ-9999", deviceName = "Guest Phone", deviceKind = "mobile-browser", app = "photos" }),
+                    Content = JsonContent.Create(new { code = "ZZZZ-9999", inviteId, deviceName = "Guest Phone", deviceKind = "mobile-browser", app = "photos" }),
                 };
                 wrongReq.Headers.Add("Origin", gwBase);
                 using var wrongResp = await browser.SendAsync(wrongReq);
@@ -647,18 +677,30 @@ public class PairingHardeningTests
                 }
             }
 
-            // 5. Open a fresh window and redeem with the real code; verify cookie issuance & kind normalization.
+            // 5. Open a fresh multi-device window and redeem with the real code; verify cookie issuance & kind normalization.
             string freshCode;
-            using (var openResp2 = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
+            string freshInviteId;
+            using (var openResp2 = await host.Client.PostAsJsonAsync("/v1/network/pair", new
+            {
+                ttlSeconds = 300,
+                usageMode = "multi_device_window",
+                approvedGrants = new object[]
+                {
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos").ToJson(),
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppEdit("photos").ToJson(),
+                },
+            }, NodeJson.Options))
             {
                 Assert.Equal(HttpStatusCode.OK, openResp2.StatusCode);
-                freshCode = (string)JsonNode.Parse(await openResp2.Content.ReadAsStringAsync())!["code"]!;
+                var openJson2 = JsonNode.Parse(await openResp2.Content.ReadAsStringAsync())!;
+                freshCode = (string)openJson2["code"]!;
+                freshInviteId = (string)openJson2["inviteId"]!;
             }
 
             // Mobile browser kind is preserved verbatim on /pair/redeem.
             using (var mobileReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/redeem")
             {
-                Content = JsonContent.Create(new { code = freshCode, deviceName = "Pocket Phone", deviceKind = "mobile-browser", app = "photos" }),
+                Content = JsonContent.Create(new { code = freshCode, inviteId = freshInviteId, deviceName = "Pocket Phone", deviceKind = "mobile-browser", app = "photos" }),
             })
             {
                 mobileReq.Headers.Add("Origin", gwBase);
@@ -672,7 +714,7 @@ public class PairingHardeningTests
             string pairedDeviceId;
             using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/redeem")
             {
-                Content = JsonContent.Create(new { code = freshCode, deviceName = "Living Room iPad", deviceKind = "node", app = "photos" }),
+                Content = JsonContent.Create(new { code = freshCode, inviteId = freshInviteId, deviceName = "Tablet", deviceKind = "node", app = "photos" }),
             })
             {
                 redeemReq.Headers.Add("Origin", gwBase);
@@ -738,10 +780,10 @@ public class PairingHardeningTests
     }
 
     [Fact]
-    public async Task Dual_listener_serves_browser_viewer_on_http_blocks_compute_on_http_and_honors_require_https()
+    public async Task Mandatory_https_rejects_requireHttps_false_and_serves_only_https_fragment_urls()
     {
         await using var scratch = new Scratch();
-        var launchToken = "photos-http-token-" + Guid.NewGuid().ToString("N");
+        var launchToken = "photos-https-token-" + Guid.NewGuid().ToString("N");
         var tokenFile = Path.Combine(scratch.Paths.State, "photos.token");
         await File.WriteAllTextAsync(tokenFile, launchToken);
 
@@ -759,14 +801,7 @@ public class PairingHardeningTests
             observedProto = ctx.Request.Headers["X-Forwarded-Proto"].ToString();
             observedForwardedHost = ctx.Request.Headers["X-Forwarded-Host"].ToString();
             observedGatewayDevice = ctx.Request.Headers["X-Minnex-Gateway-Device"].ToString();
-            return Results.Content("<html><body>Photos over HTTP</body></html>", "text/html; charset=utf-8");
-        });
-        upstream.MapPost("/api/test", (HttpContext ctx) =>
-        {
-            observedProto = ctx.Request.Headers["X-Forwarded-Proto"].ToString();
-            observedForwardedHost = ctx.Request.Headers["X-Forwarded-Host"].ToString();
-            observedGatewayDevice = ctx.Request.Headers["X-Minnex-Gateway-Device"].ToString();
-            return Results.Json(new { ok = true });
+            return Results.Content("<html><body>Photos over HTTPS</body></html>", "text/html; charset=utf-8");
         });
         await upstream.StartAsync();
         try
@@ -791,156 +826,78 @@ public class PairingHardeningTests
             await File.WriteAllTextAsync(Path.Combine(scratch.Paths.Apps, "photos.json"), appRecordJson.ToJsonString());
 
             await using var host = await LocalHost.StartAsync(scratch);
-            int httpsPort;
-            int httpPort;
-            using (var enable = await host.Client.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1", remoteCompute = true }))
+
+            // 1. Attempting to set requireHttps: false via /v1/network/settings is rejected with 400 https_required!
+            using (var badReq = await host.Client.PutAsJsonAsync("/v1/network/settings", new { requireHttps = false }))
             {
-                Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-                var status = JsonNode.Parse(await enable.Content.ReadAsStringAsync())!;
-                Assert.False((bool)status["requireHttps"]!);
-                httpsPort = (int)status["port"]!;
-                httpPort = (int)status["httpPort"]!;
-                Assert.NotEqual(httpsPort, httpPort);
+                Assert.Equal(HttpStatusCode.BadRequest, badReq.StatusCode);
+                var err = JsonNode.Parse(await badReq.Content.ReadAsStringAsync())!;
+                Assert.Equal("https_required", (string?)err["error"]?["code"]);
             }
 
+            // 2. Enabling photos share + remote compute starts ONLY the HTTPS listener (zero HTTP port).
+            var policy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", acceptCompute: true, sharedApps: ["photos"]);
+            using (var enable = await host.Client.PutAsJsonAsync("/v1/network/policy", policy.ToJson(), NodeJson.Options))
+                Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
+
+            var status = JsonNode.Parse(await host.Client.GetStringAsync("/v1/network/status"))!;
+            Assert.True((bool)status["requireHttps"]!);
+            Assert.Null(status["httpPort"]);
+            var httpsPort = (int)status["port"]!;
+
+            // 3. Pairing response emits ONLY https:// URLs with #code= fragments (never ?code= or http://).
             string code;
+            string inviteId;
             using (var openResp = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
             {
                 Assert.Equal(HttpStatusCode.OK, openResp.StatusCode);
                 var openJson = JsonNode.Parse(await openResp.Content.ReadAsStringAsync())!;
                 code = (string)openJson["code"]!;
-                Assert.Equal(httpPort, (int)openJson["httpPort"]!);
-                Assert.False((bool)openJson["requireHttps"]!);
-                var addrs = openJson["addresses"]!.AsArray();
-                var primary = addrs[0]!;
-                Assert.StartsWith("https://", (string)primary["pairUrl"]!, StringComparison.Ordinal);
-                Assert.StartsWith("http://", (string)primary["viewerPairUrl"]!, StringComparison.Ordinal);
-                Assert.Contains($":{httpPort}/pair?code=", (string)primary["viewerPairUrl"]!, StringComparison.Ordinal);
-            }
-
-            var httpBase = $"http://127.0.0.1:{httpPort}";
-            var httpsBase = $"https://127.0.0.1:{httpsPort}";
-
-            var cookies = new CookieContainer();
-            using var httpHandler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true, AllowAutoRedirect = false };
-            using var browser = new HttpClient(httpHandler);
-
-            // 1. GET /pair over plain HTTP renders clean form with NO certificate-warning box.
-            using (var pageResp = await browser.GetAsync($"{httpBase}/pair?app=photos&code={Uri.EscapeDataString(code)}"))
-            {
-                Assert.Equal(HttpStatusCode.OK, pageResp.StatusCode);
-                var html = await pageResp.Content.ReadAsStringAsync();
-                Assert.Contains("id=\"pair-form\"", html, StringComparison.Ordinal);
-                Assert.DoesNotContain("id=\"ca-install\"", html, StringComparison.Ordinal);
-                Assert.DoesNotContain("/pair/ca.mobileconfig", html, StringComparison.Ordinal);
-                Assert.DoesNotContain("/pair/ca.cer", html, StringComparison.Ordinal);
-            }
-
-            // 2. POST /pair/redeem over plain HTTP sets non-Secure HttpOnly SameSite=Lax cookie.
-            string pairedDeviceId;
-            using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/pair/redeem")
-            {
-                Content = JsonContent.Create(new { code, deviceName = "Safari iPhone", deviceKind = "mobile-browser", app = "photos" }),
-            })
-            {
-                redeemReq.Headers.Add("Origin", httpBase);
-                using var redeemResp = await browser.SendAsync(redeemReq);
-                Assert.Equal(HttpStatusCode.OK, redeemResp.StatusCode);
-                var redeemJson = JsonNode.Parse(await redeemResp.Content.ReadAsStringAsync())!;
-                pairedDeviceId = (string)redeemJson["device"]!["id"]!;
-                var photosCookie = Assert.Single(redeemResp.Headers.GetValues("Set-Cookie"), s => s.StartsWith("minnex_photos_gw_http=", StringComparison.Ordinal));
-                Assert.Contains("httponly", photosCookie, StringComparison.OrdinalIgnoreCase);
-                Assert.Contains("samesite=lax", photosCookie, StringComparison.OrdinalIgnoreCase);
-                Assert.DoesNotContain("; secure", photosCookie, StringComparison.OrdinalIgnoreCase);
-            }
-
-            // 3. Cookie-only GET /photos/ and POST /photos/api/test over plain HTTP succeed with X-Forwarded-Proto: http.
-            using (var getResp = await browser.GetAsync($"{httpBase}/photos/"))
-            {
-                Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
-                Assert.Equal("http", observedProto);
-                Assert.Equal($"127.0.0.1:{httpPort}", observedForwardedHost);
-                Assert.Equal(pairedDeviceId, observedGatewayDevice);
-            }
-
-            using (var postReq = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/photos/api/test")
-            {
-                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
-            })
-            {
-                postReq.Headers.Add("Origin", httpBase);
-                using var postResp = await browser.SendAsync(postReq);
-                Assert.Equal(HttpStatusCode.OK, postResp.StatusCode);
-                Assert.Equal("http", observedProto);
-            }
-
-            // 4. Wrong-scheme Origin on HTTP is refused with 403 invalid_origin.
-            using (var badOriginReq = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/photos/api/test")
-            {
-                Content = new StringContent("{}", Encoding.UTF8, "application/json"),
-            })
-            {
-                badOriginReq.Headers.Add("Origin", $"https://127.0.0.1:{httpPort}");
-                using var badOriginResp = await browser.SendAsync(badOriginReq);
-                Assert.Equal(HttpStatusCode.Forbidden, badOriginResp.StatusCode);
-                Assert.Equal("invalid_origin", (string?)JsonNode.Parse(await badOriginResp.Content.ReadAsStringAsync())!["error"]?["code"]);
-            }
-
-            // 5. All Compute / Node / SPAKE2 routes over plain HTTP are rejected with 403 https_required.
-            foreach (var (method, path, payload) in new (HttpMethod, string, string?)[]
-            {
-                (HttpMethod.Post, "/pair/start", "{\"pA\":\"AAAA\"}"),
-                (HttpMethod.Post, "/pair/finish", "{\"sessionId\":\"s\",\"confirmation\":\"c\"}"),
-                (HttpMethod.Post, "/pair/session", "{\"app\":\"photos\"}"),
-                (HttpMethod.Get, "/node/v1/status", null),
-                (HttpMethod.Get, "/node/v1/packs", null),
-            })
-            {
-                using var req = new HttpRequestMessage(method, $"{httpBase}{path}");
-                if (payload is not null)
-                    req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
-                using var resp = await browser.SendAsync(req);
-                Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
-                var errCode = (string?)JsonNode.Parse(await resp.Content.ReadAsStringAsync())!["error"]?["code"];
-                Assert.Equal("https_required", errCode);
-            }
-
-            // 6. Same SPAKE2 /pair/start succeeds over HTTPS!
-            using var httpsHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (_, _, _, _) => true };
-            using var httpsClient = new HttpClient(httpsHandler);
-            var clientSpake = Spake2.StartClient(code);
-            using (var startResp = await httpsClient.PostAsJsonAsync($"{httpsBase}/pair/start", new
-            {
-                pA = Convert.ToBase64String(clientSpake.PublicShareA),
-                deviceLabel = "Compute Peer",
-                deviceKind = "node",
-            }))
-            {
-                Assert.Equal(HttpStatusCode.OK, startResp.StatusCode);
-            }
-
-            // 7. Turning RequireHttps = true closes the HTTP listener and forces all viewer URLs back to https://.
-            using (var reqHttpsResp = await host.Client.PutAsJsonAsync("/v1/network/settings", new { requireHttps = true }))
-            {
-                Assert.Equal(HttpStatusCode.OK, reqHttpsResp.StatusCode);
-                var status = JsonNode.Parse(await reqHttpsResp.Content.ReadAsStringAsync())!;
-                Assert.True((bool)status["requireHttps"]!);
-                Assert.Null(status["httpPort"]);
-            }
-
-            using (var openHttpsOnly = await host.Client.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
-            {
-                Assert.Equal(HttpStatusCode.OK, openHttpsOnly.StatusCode);
-                var openJson = JsonNode.Parse(await openHttpsOnly.Content.ReadAsStringAsync())!;
+                inviteId = (string)openJson["inviteId"]!;
                 Assert.True((bool)openJson["requireHttps"]!);
                 Assert.Null(openJson["httpPort"]);
                 foreach (var item in openJson["addresses"]!.AsArray())
                 {
-                    Assert.StartsWith("https://", (string)item!["viewerPairUrl"]!, StringComparison.Ordinal);
+                    var pUrl = (string)item!["pairUrl"]!;
+                    var vUrl = (string)item["viewerPairUrl"]!;
+                    Assert.StartsWith("https://", pUrl, StringComparison.Ordinal);
+                    Assert.StartsWith("https://", vUrl, StringComparison.Ordinal);
+                    Assert.Contains("#code=", pUrl, StringComparison.Ordinal);
+                    Assert.DoesNotContain("?code=", pUrl, StringComparison.Ordinal);
                 }
             }
 
-            await Assert.ThrowsAsync<HttpRequestException>(() => browser.GetAsync($"{httpBase}/pair"));
+            var httpsBase = $"https://127.0.0.1:{httpsPort}";
+            var cookies = new CookieContainer();
+            using var handler = new HttpClientHandler
+            {
+                CookieContainer = cookies,
+                UseCookies = true,
+                AllowAutoRedirect = false,
+                ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+            };
+            using var browser = new HttpClient(handler);
+
+            using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/redeem")
+            {
+                Content = JsonContent.Create(new { code, inviteId, deviceName = "Phone", deviceKind = "mobile-browser", app = "photos" }),
+            })
+            {
+                redeemReq.Headers.Add("Origin", httpsBase);
+                using var redeemResp = await browser.SendAsync(redeemReq);
+                Assert.Equal(HttpStatusCode.OK, redeemResp.StatusCode);
+                var redeemJson = JsonNode.Parse(await redeemResp.Content.ReadAsStringAsync())!;
+                var pairedDeviceId = (string)redeemJson["device"]!["id"]!;
+                var photosCookie = Assert.Single(redeemResp.Headers.GetValues("Set-Cookie"), s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
+                Assert.Contains("; secure", photosCookie, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("httponly", photosCookie, StringComparison.OrdinalIgnoreCase);
+
+                using var getResp = await browser.GetAsync($"{httpsBase}/photos/");
+                Assert.Equal(HttpStatusCode.OK, getResp.StatusCode);
+                Assert.Equal("https", observedProto);
+                Assert.Equal($"127.0.0.1:{httpsPort}", observedForwardedHost);
+                Assert.Equal(pairedDeviceId, observedGatewayDevice);
+            }
         }
         finally
         {
@@ -994,9 +951,9 @@ public class PairingHardeningTests
         Assert.NotNull(material.TailscaleCertSha256);
         Assert.NotEqual(material.ServerCertSha256, material.TailscaleCertSha256);
 
-        // Verify viewer URLs vs compute invite URLs:
-        // - LAN viewer URL uses http://:<httpPort>, Compute URL stays https://:<httpsPort>
-        // - Tailscale uses https://<tailscale-dns>:<httpsPort> for both viewer & compute (and omits duplicate Tailscale IPv4).
+        // Verify HTTPS-only fragment-code URLs:
+        // - LAN and Tailscale both use https://:<httpsPort> with #code=... fragment (never ?code=, never plain http://)
+        // - Tailscale uses https://<tailscale-dns>:<httpsPort> (and omits duplicate Tailscale IPv4).
         var candidates = HostAddresses.SelectReachableAddresses(
         [
             new HostAddressCandidate(lanIp, "Ethernet", "Ethernet", System.Net.NetworkInformation.NetworkInterfaceType.Ethernet, 0, ""),
@@ -1008,21 +965,21 @@ public class PairingHardeningTests
             candidates: candidates,
             includeTailscale: true,
             tailscaleDnsName: tsDns,
-            escapedCode: "ABCD-EFGH",
-            httpPort: 34501,
-            requireHttps: false,
-            tailscaleHttpsTrusted: true);
+            landingApp: "photos",
+            inviteId: "inv_0123456789abcdef",
+            code: "ABCD-EFGH");
 
         Assert.Equal(2, options.Count);
         var lanOpt = Assert.Single(options, o => o.Kind == "lan");
-        Assert.Equal($"https://{lanIp}:34500/pair?code=ABCD-EFGH", lanOpt.PairUrl);
-        Assert.Equal($"http://{lanIp}:34501/pair?code=ABCD-EFGH", lanOpt.ViewerPairUrl);
+        Assert.Equal($"https://{lanIp}:34500/pair?app=photos&invite=inv_0123456789abcdef#code=ABCD-EFGH", lanOpt.PairUrl);
+        Assert.Equal($"https://{lanIp}:34500/pair?app=photos&invite=inv_0123456789abcdef#code=ABCD-EFGH", lanOpt.ViewerPairUrl);
+        Assert.DoesNotContain("?code=", lanOpt.PairUrl, StringComparison.Ordinal);
 
         var tsOpt = Assert.Single(options, o => o.Kind == "tailscale");
         Assert.Equal(tsDns, tsOpt.Address);
         Assert.Equal("Tailscale", tsOpt.Label);
-        Assert.Equal($"https://{tsDns}:34500/pair?code=ABCD-EFGH", tsOpt.PairUrl);
-        Assert.Equal($"https://{tsDns}:34500/pair?code=ABCD-EFGH", tsOpt.ViewerPairUrl);
+        Assert.Equal($"https://{tsDns}:34500/pair?app=photos&invite=inv_0123456789abcdef#code=ABCD-EFGH", tsOpt.PairUrl);
+        Assert.Equal($"https://{tsDns}:34500/pair?app=photos&invite=inv_0123456789abcdef#code=ABCD-EFGH", tsOpt.ViewerPairUrl);
     }
 
     // ---- gateway error handling --------------------------------------------------------------------------

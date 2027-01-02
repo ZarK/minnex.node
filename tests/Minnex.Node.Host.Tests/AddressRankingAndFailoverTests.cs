@@ -227,7 +227,7 @@ public sealed class AddressRankingAndFailoverTests
                     new JsonObject
                     {
                         ["id"] = "item-1",
-                        ["outputs"] = new JsonObject(),
+                        ["outputs"] = TestStageOutputs.BuildOutputsForStages(["visual"]),
                     },
                 },
                 ["models"] = new JsonArray(),
@@ -291,7 +291,7 @@ public sealed class AddressRankingAndFailoverTests
             candidates: reachable,
             includeTailscale: true,
             tailscaleDnsName: null,
-            escapedCode: "ABCD-EFGH");
+            code: "ABCD-EFGH");
         Assert.Equal(3, dualOptions.Count);
         Assert.Equal($"Ethernet ({ethernetV4})", dualOptions[0].Label);
         Assert.Equal($"Wi-Fi ({wifiV4})", dualOptions[1].Label);
@@ -304,7 +304,7 @@ public sealed class AddressRankingAndFailoverTests
             candidates: [reachable[0], reachable[2]],
             includeTailscale: true,
             tailscaleDnsName: null,
-            escapedCode: "ABCD-EFGH");
+            code: "ABCD-EFGH");
         Assert.Equal(2, singleLanOptions.Count);
         Assert.Equal("Home network", singleLanOptions[0].Label);
         Assert.Equal("Tailscale", singleLanOptions[1].Label);

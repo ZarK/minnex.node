@@ -157,7 +157,8 @@ public sealed record NodeUpdateEnvironment(
     string? RevocationsUrl = null,
     string? TimestampUrl = null,
     bool ExternalServiceManager = false,
-    IReadOnlyList<string>? SupervisorLaunchArgs = null)
+    IReadOnlyList<string>? SupervisorLaunchArgs = null,
+    TimeSpan? DrainWaitTimeout = null)
 {
     public static NodeUpdateEnvironment DetectDefault()
     {
@@ -494,7 +495,10 @@ public sealed class NodeUpdateService : IDisposable
     /// migration/schema increases apply, durably writes <c>pending-node-upgrade.json</c> before any
     /// directory rename, and hands off to the independent external <see cref="NodeUpgradeSupervisor"/>.
     /// </summary>
-    public async Task<RemoteUpdateResult> ApplyRemoteUpdateAsync(string? requestedTargetVersion, CancellationToken ct = default)
+    public async Task<RemoteUpdateResult> ApplyRemoteUpdateAsync(
+        string? requestedTargetVersion,
+        CancellationToken ct = default,
+        Guid? callerOperationId = null)
     {
         if (requestedTargetVersion is not null && !SemVer.TryParse(requestedTargetVersion, out _))
         {
@@ -512,7 +516,10 @@ public sealed class NodeUpdateService : IDisposable
 
         try
         {
-            using var updateHold = _tracker.Hold();
+            using var coordinatorLease = _drain.AcquireHandoverCoordinator(out var coordinatorOpId);
+            var excludedOps = callerOperationId is { } callerId
+                ? new[] { coordinatorOpId, callerId }
+                : new[] { coordinatorOpId };
 
             var check = await CheckForUpdatesAsync(ct).ConfigureAwait(false);
             if (!check.Ok || check.Plan is null)
@@ -586,11 +593,27 @@ public sealed class NodeUpdateService : IDisposable
 
             var payloadSourceDir = ResolveExtractedPayloadRoot(extractDir);
 
-            // 2. Temporarily pause new work admission and drain active leases/work BEFORE snapshotting
-            //    and staging — WITHOUT releasing SingleInstanceLock or arming DrainWatcher yet, so any
-            //    preflight/snapshot/staging/launch error (507/409/500) leaves the live Node healthy!
+            // 2. Temporarily pause new work admission on BOTH private and gateway listeners and wait for
+            //    all non-excluded active work (jobs, queue waiters, streams, writers) to finish BEFORE
+            //    snapshotting and staging — WITHOUT releasing SingleInstanceLock or arming DrainWatcher yet,
+            //    so any drain timeout or preflight/snapshot/staging error (503/507/409/500) leaves the live Node healthy!
             using var workPause = _drain.PauseNewWork();
-            await WaitForDrainAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            var drainTimeout = _env.DrainWaitTimeout ?? TimeSpan.FromSeconds(10);
+            var drainWait = await _drain.Work.WaitForDrainAsync(drainTimeout, excludedOps, ct).ConfigureAwait(false);
+            if (!drainWait.Drained)
+            {
+                TryDeleteDirectory(stagingRoot);
+                return new RemoteUpdateResult(
+                    503,
+                    "failed",
+                    "drain_timeout",
+                    $"Timed out waiting for {drainWait.RemainingCount} active work item(s) ({string.Join(", ", drainWait.ActiveKinds)}) to finish before updating.",
+                    _env.InstalledVersion,
+                    plan.TargetVersion,
+                    CanSelfUpdate: true,
+                    InstallKind: _env.InstallKind,
+                    Drained: false);
+            }
 
             // 2b. When category == "migration" (or migration metadata / schema increase is present),
             //     snapshot ~/Minnex/Node (or MINNEX_HOME/Node) via Minnex.Storage.MigrationSnapshot.
@@ -730,7 +753,7 @@ public sealed class NodeUpdateService : IDisposable
 
                 // Commit terminal drain ONLY after supervisor spawn succeeded so SingleInstanceLock
                 // is released and DrainWatcher can cleanly stop the host once this 202 finishes.
-                _drain.Start();
+                _drain.Start(callerOperationId ?? coordinatorOpId);
 
                 return new RemoteUpdateResult(202, "updating",
                     Message: $"Verified and staged Minnex Node {plan.TargetVersion}; handed off to external upgrade supervisor ({txId}).",
@@ -747,7 +770,7 @@ public sealed class NodeUpdateService : IDisposable
 
             // 4b. Isolated unit-test stub path (explicit IUpdateRestartVerifier injected):
             //     still writes pending-node-upgrade.json before swapping and coordinates data restore on failure.
-            _drain.Start();
+            _drain.Start(callerOperationId ?? coordinatorOpId);
             var swapped = false;
             try
             {
@@ -1292,14 +1315,6 @@ public sealed class NodeUpdateService : IDisposable
                 throw new UpdateVerificationException("archive_symlink_rejected", $"Refusing to copy symlink directory \"{dir}\".");
             CopyDirectoryNoLinks(dir, Path.Combine(dstDir, Path.GetFileName(dir)));
         }
-    }
-
-    async Task WaitForDrainAsync(TimeSpan maxWait, CancellationToken ct)
-    {
-        var deadline = _time.GetUtcNow() + maxWait;
-        // Allow up to 1 held item (the in-flight admin/update request itself, if routed through local tracker).
-        while (_tracker.Held > 1 && _time.GetUtcNow() < deadline)
-            await Task.Delay(TimeSpan.FromMilliseconds(50), _time, ct).ConfigureAwait(false);
     }
 
     void HydratePersistedSecurityPause()
