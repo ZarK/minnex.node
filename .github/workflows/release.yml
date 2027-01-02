@@ -136,7 +136,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ${{ github.repository_owner }}/minnex.core
-          ref: d03a1d60d306486b8db48a7f81b37fa6b235f56a
+          ref: e1542981d521f64f79d110cf7873b1e36208b425
           path: .minnex-core
           persist-credentials: false
       - name: Build @tjalve/minnex-desktop signing tools on macOS
