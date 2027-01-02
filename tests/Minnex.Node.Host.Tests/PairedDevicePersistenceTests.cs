@@ -252,17 +252,16 @@ public sealed class PairedDevicePersistenceTests
             new HostAddressCandidate(tsIp, "Tailscale", "Tailscale Tunnel", (NetworkInterfaceType)53, 0, ""),
         ]);
 
-        // 1. Standard dual-listener LAN + Tailscale: .local is primary (index 0), IPv4s follow as secondary fallbacks, Tailscale DNS uses HTTPS.
+        // 1. Standard HTTPS-only LAN + Tailscale: .local is primary (index 0), IPv4s follow as secondary fallbacks, Tailscale DNS uses HTTPS, all use #code= fragment.
         var options = NetworkGatewayService.BuildPairingAddressOptionsForCandidates(
             port: 19989,
             gatewayUrl: $"https://{TestMdnsHost}:19989",
             candidates: candidates,
             includeTailscale: true,
             tailscaleDnsName: TestTailscaleDns,
-            escapedCode: "ABCD-EFGH",
-            httpPort: 35577,
-            requireHttps: false,
-            tailscaleHttpsTrusted: true,
+            landingApp: "photos",
+            inviteId: "inv_1111222233334444",
+            code: "ABCD-EFGH",
             localMdnsHost: TestMdnsMixedHost);
 
         Assert.Equal(4, options.Count);
@@ -270,14 +269,14 @@ public sealed class PairedDevicePersistenceTests
         Assert.Equal("lan", options[0].Kind);
         Assert.Equal($"Home network ({TestMdnsHost})", options[0].Label);
         Assert.Equal($"https://{TestMdnsHost}:19989", options[0].GatewayUrl);
-        Assert.Equal($"https://{TestMdnsHost}:19989/pair?code=ABCD-EFGH", options[0].PairUrl);
-        Assert.Equal($"http://{TestMdnsHost}:35577", options[0].ViewerUrl);
-        Assert.Equal($"http://{TestMdnsHost}:35577/pair?code=ABCD-EFGH", options[0].ViewerPairUrl);
+        Assert.Equal($"https://{TestMdnsHost}:19989/pair?app=photos&invite=inv_1111222233334444#code=ABCD-EFGH", options[0].PairUrl);
+        Assert.Equal($"https://{TestMdnsHost}:19989", options[0].ViewerUrl);
+        Assert.Equal($"https://{TestMdnsHost}:19989/pair?app=photos&invite=inv_1111222233334444#code=ABCD-EFGH", options[0].ViewerPairUrl);
 
         Assert.Equal(ethIp.ToString(), options[1].Address);
         Assert.Equal("lan", options[1].Kind);
         Assert.Equal($"Ethernet ({ethIp})", options[1].Label);
-        Assert.Equal($"http://{ethIp}:35577/pair?code=ABCD-EFGH", options[1].ViewerPairUrl);
+        Assert.Equal($"https://{ethIp}:19989/pair?app=photos&invite=inv_1111222233334444#code=ABCD-EFGH", options[1].ViewerPairUrl);
 
         Assert.Equal(wifiIp.ToString(), options[2].Address);
         Assert.Equal("lan", options[2].Kind);
@@ -286,19 +285,17 @@ public sealed class PairedDevicePersistenceTests
         Assert.Equal(TestTailscaleDns, options[3].Address);
         Assert.Equal("tailscale", options[3].Kind);
         Assert.Equal("Tailscale", options[3].Label);
-        Assert.Equal($"https://{TestTailscaleDns}:19989/pair?code=ABCD-EFGH", options[3].ViewerPairUrl);
+        Assert.Equal($"https://{TestTailscaleDns}:19989/pair?app=photos&invite=inv_1111222233334444#code=ABCD-EFGH", options[3].ViewerPairUrl);
 
-        // 2. RequireHttps forces https:// on the primary .local viewer URL too.
+        // 2. Single LAN candidate always uses HTTPS and #code= fragment.
         var httpsOnly = NetworkGatewayService.BuildPairingAddressOptionsForCandidates(
             port: 19989,
             gatewayUrl: $"https://{TestMdnsHost}:19989",
             candidates: [candidates[0]],
             includeTailscale: false,
-            escapedCode: "ABCD-EFGH",
-            httpPort: 35577,
-            requireHttps: true,
+            code: "ABCD-EFGH",
             localMdnsHost: TestMdnsHost);
-        Assert.Equal($"https://{TestMdnsHost}:19989/pair?code=ABCD-EFGH", httpsOnly[0].ViewerPairUrl);
+        Assert.Equal($"https://{TestMdnsHost}:19989/pair#code=ABCD-EFGH", httpsOnly[0].ViewerPairUrl);
         Assert.Equal(ethIp.ToString(), httpsOnly[1].Address);
 
         // 3. Negative: Tailscale-only (no LAN candidates) never invents a .local option.
@@ -308,10 +305,7 @@ public sealed class PairedDevicePersistenceTests
             candidates: [candidates[2]],
             includeTailscale: true,
             tailscaleDnsName: TestTailscaleDns,
-            escapedCode: "ABCD-EFGH",
-            httpPort: 35577,
-            requireHttps: false,
-            tailscaleHttpsTrusted: true,
+            code: "ABCD-EFGH",
             localMdnsHost: TestMdnsHost);
         var only = Assert.Single(tsOnly);
         Assert.Equal(TestTailscaleDns, only.Address);
@@ -323,8 +317,7 @@ public sealed class PairedDevicePersistenceTests
             gatewayUrl: $"https://{ethIp}:19989",
             candidates: [candidates[0]],
             includeTailscale: false,
-            escapedCode: "ABCD-EFGH",
-            httpPort: 35577,
+            code: "ABCD-EFGH",
             localMdnsHost: "localhost");
         var lanFallback = Assert.Single(invalidMdns);
         Assert.Equal(ethIp.ToString(), lanFallback.Address);
@@ -338,10 +331,10 @@ public sealed class PairedDevicePersistenceTests
         Assert.Equal(ethIp.ToString(), NetworkGatewayService.ResolveGatewayHost(IPAddress.Any, tailscaleOnly: false, null, null, candidates));
     }
 
-    // ---- 2. HTTP vs HTTPS cookie isolation + /pair/session 400-day MaxAge ----------------------------------
+    // ---- 2. Mandatory HTTPS cookie scoping + /pair/session 400-day MaxAge ----------------------------------
 
     [Fact]
-    public async Task Http_and_https_cookies_use_distinct_names_coexist_in_one_jar_and_pair_session_persists_400_days()
+    public async Task Https_cookies_are_strictly_scoped_and_pair_session_persists_400_days()
     {
         await using var scratch = new ScratchHost();
         var tokenFile = Path.Combine(scratch.Paths.State, "photos.token");
@@ -349,7 +342,17 @@ public sealed class PairedDevicePersistenceTests
         WriteAppRecord(scratch.Paths.Apps, "photos", Path.Combine(scratch.Paths.State, "minnex-photos"), upstream.Url, tokenFile);
 
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            Capabilities = settings.SecurityPolicy.Capabilities with
+            {
+                ShareApps = new Dictionary<string, Tjalve.Minnex.Storage.Security.ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1),
+                },
+            },
+            Transport = settings.SecurityPolicy.Transport with { BindAddress = "127.0.0.1" },
+        };
         settings.Save(scratch.Paths.Data);
 
         await using var gateway = new NetworkGatewayService(
@@ -357,10 +360,13 @@ public sealed class PairedDevicePersistenceTests
         await gateway.StartIfEnabledAsync();
 
         var httpsBase = $"https://127.0.0.1:{gateway.ListeningPort}";
-        var httpBase = $"http://127.0.0.1:{gateway.ListeningHttpPort}";
-        var session = await gateway.OpenPairingWindowAsync(TimeSpan.FromMinutes(5));
+        var session = await gateway.OpenPairingWindowAsync(
+            TimeSpan.FromMinutes(5),
+            approvedGrants: [new Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate(
+                Tjalve.Minnex.Storage.Security.GrantTypes.AppView,
+                Target: Tjalve.Minnex.Storage.Security.AppGrantTarget.ForApp("photos"))],
+            landingApp: "photos");
 
-        // Use ONE shared CookieContainer (matching a real browser on the same host across :httpsPort and :httpPort).
         var sharedJar = new CookieContainer();
         using var browserHandler = new HttpClientHandler
         {
@@ -371,42 +377,33 @@ public sealed class PairedDevicePersistenceTests
         };
         using var browser = new HttpClient(browserHandler);
 
-        // 1. Pair over HTTPS -> sets Secure minnex_photos_gw with 400-day max-age.
+        // 1. Single-app pair over HTTPS -> sets ONLY Secure minnex_photos_gw with 400-day max-age (NO minnex_gw).
         using (var req = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/redeem")
         {
-            Content = JsonContent.Create(new { code = session.Code, label = "HTTPS Phone", deviceKind = "mobile-browser", app = "photos" }),
+            Content = JsonContent.Create(new { code = session.Code, inviteId = session.InviteId, label = "Phone", deviceKind = "mobile-browser", app = "photos" }),
         })
         {
             req.Headers.Add("Origin", httpsBase);
             using var resp = await browser.SendAsync(req);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            var setCookie = Assert.Single(resp.Headers.GetValues("Set-Cookie"), s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
+            var setCookies = resp.Headers.GetValues("Set-Cookie").ToArray();
+            var setCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
             Assert.Contains("; secure", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("path=/photos/", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("max-age=34560000", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
         }
 
-        // 2. Pair over HTTP in the SAME browser jar -> sets non-Secure minnex_photos_gw_http with 400-day max-age.
-        using (var req = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/pair/redeem")
-        {
-            Content = JsonContent.Create(new { code = session.Code, label = "HTTP Phone", deviceKind = "mobile-browser", app = "photos" }),
-        })
-        {
-            req.Headers.Add("Origin", httpBase);
-            using var resp = await browser.SendAsync(req);
-            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            var setCookie = Assert.Single(resp.Headers.GetValues("Set-Cookie"), s => s.StartsWith("minnex_photos_gw_http=", StringComparison.Ordinal));
-            Assert.DoesNotContain("; secure", setCookie, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("max-age=34560000", setCookie, StringComparison.OrdinalIgnoreCase);
-        }
-
-        // 3. Both HTTPS and HTTP tabs stay authenticated simultaneously without clobbering each other.
+        // 2. Authenticated browser reaches /photos/api/ping cleanly.
         using (var httpsResp = await browser.GetAsync($"{httpsBase}/photos/api/ping"))
             Assert.Equal(HttpStatusCode.OK, httpsResp.StatusCode);
-        using (var httpResp = await browser.GetAsync($"{httpBase}/photos/api/ping"))
-            Assert.Equal(HttpStatusCode.OK, httpResp.StatusCode);
 
-        // 4. Negative cross-scheme isolation: wrong-scheme cookie name is rejected with 401.
-        var (_, token) = gateway.StateStore.AddDevice("Isolation Check", "browser");
+        // 3. Retired plaintext cookie name minnex_photos_gw_http is rejected with 401.
+        var (_, token) = gateway.StateStore.AddDevice(
+            "Isolation Check",
+            "browser",
+            approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos")]);
         using var rawHandler = new HttpClientHandler
         {
             UseCookies = false,
@@ -421,14 +418,7 @@ public sealed class PairedDevicePersistenceTests
             Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
         }
 
-        using (var httpsCookieOnHttp = new HttpRequestMessage(HttpMethod.Get, $"{httpBase}/photos/api/ping"))
-        {
-            httpsCookieOnHttp.Headers.Add("Cookie", $"minnex_photos_gw={token}");
-            using var resp = await rawClient.SendAsync(httpsCookieOnHttp);
-            Assert.Equal(HttpStatusCode.Unauthorized, resp.StatusCode);
-        }
-
-        // 5. POST /pair/session over HTTPS sets minnex_photos_gw with Secure and 400-day max-age.
+        // 4. POST /pair/session for single-app grant emits ONLY minnex_photos_gw (no minnex_gw).
         using (var sessionReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/session")
         {
             Content = JsonContent.Create(new { app = "photos" }),
@@ -438,12 +428,36 @@ public sealed class PairedDevicePersistenceTests
             sessionReq.Headers.Add("Origin", httpsBase);
             using var resp = await rawClient.SendAsync(sessionReq);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-            var setCookie = Assert.Single(resp.Headers.GetValues("Set-Cookie"));
-            Assert.StartsWith("minnex_photos_gw=", setCookie, StringComparison.Ordinal);
+            var setCookies = resp.Headers.GetValues("Set-Cookie").ToArray();
+            var setCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
             Assert.Contains("; secure", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("httponly", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("path=/photos/", setCookie, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("max-age=34560000", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+        }
+
+        // 5. Explicit suite-granted device DOES receive both minnex_photos_gw and Path=/ minnex_gw with 400-day max-age.
+        var (_, suiteToken) = gateway.StateStore.AddDevice(
+            "Suite Tablet",
+            "mobile-browser",
+            approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.SuiteView(includeFutureApps: false, grantedAppsSnapshot: ["photos"])]);
+        using (var sessionReq = new HttpRequestMessage(HttpMethod.Post, $"{httpsBase}/pair/session")
+        {
+            Content = JsonContent.Create(new { app = "photos" }),
+        })
+        {
+            sessionReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", suiteToken);
+            sessionReq.Headers.Add("Origin", httpsBase);
+            using var resp = await rawClient.SendAsync(sessionReq);
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var setCookies = resp.Headers.GetValues("Set-Cookie").ToArray();
+            Assert.Single(setCookies, s => s.StartsWith("minnex_photos_gw=", StringComparison.Ordinal));
+            var sharedCookie = Assert.Single(setCookies, s => s.StartsWith("minnex_gw=", StringComparison.Ordinal));
+            Assert.Contains("; secure", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("httponly", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("path=/", sharedCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("max-age=34560000", sharedCookie, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -609,7 +623,7 @@ public sealed class PairedDevicePersistenceTests
         LocalUpstream? booted = null;
         var startCalls = 0;
         var settings = NodeSettings.Load(scratch.Paths.Data);
-        settings.Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1");
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"], allowEdits: true);
         settings.Save(scratch.Paths.Data);
 
         await using var gateway = new NetworkGatewayService(
@@ -631,7 +645,14 @@ public sealed class PairedDevicePersistenceTests
 
         try
         {
-            var (_, deviceToken) = gateway.StateStore.AddDevice("Phone", "mobile-browser");
+            var (_, deviceToken) = gateway.StateStore.AddDevice(
+                "Phone",
+                "mobile-browser",
+                approvedGrants:
+                [
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos"),
+                    Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppEdit("photos"),
+                ]);
             var gwBase = $"https://127.0.0.1:{gateway.ListeningPort}";
             using var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (_, _, _, _) => true };
             using var client = new HttpClient(handler);
@@ -839,25 +860,28 @@ public sealed class PairedDevicePersistenceTests
             using var local = new HttpClient { BaseAddress = new Uri(transport.Started(host).Url!) };
             local.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", transport.Token);
 
-            using (var enable = await local.PutAsJsonAsync("/v1/network/settings", new { enabled = true, bindAddress = "127.0.0.1" }))
+            var policy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
+            using (var enable = await local.PutAsJsonAsync("/v1/network/policy", policy.ToJson(), NodeJson.Options))
                 Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
 
             string code;
+            string inviteId;
             int gwPort;
-            using (var openResp = await local.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300 }))
+            using (var openResp = await local.PostAsJsonAsync("/v1/network/pair", new { ttlSeconds = 300, usageMode = "multi_device_window" }))
             {
                 Assert.Equal(HttpStatusCode.OK, openResp.StatusCode);
                 var openJson = JsonNode.Parse(await openResp.Content.ReadAsStringAsync())!;
                 code = (string)openJson["code"]!;
+                inviteId = (string)openJson["inviteId"]!;
                 gwPort = new Uri((string)openJson["gatewayUrl"]!).Port;
             }
             var gwBase = $"https://127.0.0.1:{gwPort}";
 
-            using var gwHandler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (_, _, _, _) => true };
+            using var gwHandler = new HttpClientHandler { AllowAutoRedirect = false, ServerCertificateCustomValidationCallback = (_, _, _, _) => true };
             using var gwClient = new HttpClient(gwHandler);
 
-            // 1. GET /pair pre-fills from Sec-CH-UA-Model / User-Agent and renders clean placeholder & 64-char limit.
-            using (var pairReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/pair?app=photos&code={Uri.EscapeDataString(code)}"))
+            // 1. GET /pair?app=photos (no ?code= secret in query!) pre-fills from Sec-CH-UA-Model / User-Agent and sets no-store.
+            using (var pairReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/pair?app=photos&invite={Uri.EscapeDataString(inviteId)}"))
             {
                 pairReq.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) Chrome/128.0.0.0 Mobile Safari/537.36");
                 pairReq.Headers.TryAddWithoutValidation("Sec-CH-UA-Model", "\"Pixel 8\"");
@@ -867,7 +891,7 @@ public sealed class PairedDevicePersistenceTests
                 var html = await pairResp.Content.ReadAsStringAsync();
                 Assert.Contains("id=\"device-name\"", html, StringComparison.Ordinal);
                 Assert.Contains("maxlength=\"64\"", html, StringComparison.Ordinal);
-                Assert.Contains("placeholder=\"e.g. Emma's iPhone\"", html, StringComparison.Ordinal);
+                Assert.Contains("placeholder=\"e.g. Phone\"", html, StringComparison.Ordinal);
                 Assert.Contains("value=\"Pixel 8\"", html, StringComparison.Ordinal);
                 Assert.DoesNotContain("\u00B7", html, StringComparison.Ordinal);
             }
@@ -877,7 +901,7 @@ public sealed class PairedDevicePersistenceTests
             string deviceId;
             using (var redeemReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/redeem")
             {
-                Content = JsonContent.Create(new { code, label = longLabel, deviceKind = "mobile-browser", app = "photos" }),
+                Content = JsonContent.Create(new { code, inviteId, label = longLabel, deviceKind = "mobile-browser", app = "photos" }),
             })
             {
                 redeemReq.Headers.Add("Origin", gwBase);
@@ -891,7 +915,7 @@ public sealed class PairedDevicePersistenceTests
             // 3. POST /pair/redeem with blank label falls back to User-Agent auto-detected label.
             using (var blankReq = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/pair/redeem")
             {
-                Content = JsonContent.Create(new { code, label = "   ", deviceKind = "mobile-browser", app = "photos" }),
+                Content = JsonContent.Create(new { code, inviteId, label = "   ", deviceKind = "mobile-browser", app = "photos" }),
             })
             {
                 blankReq.Headers.Add("Origin", gwBase);

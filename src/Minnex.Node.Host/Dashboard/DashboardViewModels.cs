@@ -40,7 +40,9 @@ public sealed record DashboardPackView(
     IReadOnlyList<string> UsedBy,
     bool IsSharedCore,
     bool IsForInstalledApp,
-    IReadOnlyList<string> Capabilities);
+    IReadOnlyList<string> Capabilities,
+    string? Publisher = null,
+    long TotalBytes = 0);
 
 /// <summary>
 /// Summary of a Minnex app known to this Node, either registered locally or referenced by the catalog.
@@ -60,6 +62,8 @@ public static class DashboardViewModels
 {
     public const string CategoryVision = "vision";
     public const string CategoryMapsPlaces = "maps-places";
+    public const string CategoryBooksTexts = "books-texts";
+    public const string CategoryReferenceData = "reference-data";
     public const string CategorySpeechAudio = "speech-audio";
     public const string CategoryTextSearch = "text-search";
 
@@ -73,6 +77,8 @@ public static class DashboardViewModels
     [
         (CategoryVision, "Vision"),
         (CategoryMapsPlaces, "Maps & Places"),
+        (CategoryBooksTexts, "Books & Texts"),
+        (CategoryReferenceData, "Reference & Data"),
         (CategorySpeechAudio, "Speech & Audio"),
         (CategoryTextSearch, "Text & Search"),
     ];
@@ -87,6 +93,21 @@ public static class DashboardViewModels
     static readonly HashSet<string> HiddenShelfPacks = new(StringComparer.OrdinalIgnoreCase)
     {
         "sface-2021dec",
+    };
+
+    static readonly HashSet<string> KnownStudyFilePackIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "world-history-atlas",
+        "historical-map",
+        "open-historical-map",
+        "wikidata-realms",
+        "lineage",
+        "world-settlements",
+        "world-settlement-art",
+        "world-map-art",
+        "world-landmarks",
+        "ohm-boundaries",
+        "environment-layers",
     };
 
     static readonly Dictionary<string, (string Category, string Title, string Description, string[] Apps, bool Shared)> KnownPacks =
@@ -127,9 +148,11 @@ public static class DashboardViewModels
     {
         CategoryVision => "Vision",
         CategoryMapsPlaces => "Maps & Places",
+        CategoryBooksTexts => "Books & Texts",
+        CategoryReferenceData => "Reference & Data",
         CategorySpeechAudio => "Speech & Audio",
         CategoryTextSearch => "Text & Search",
-        _ => "Vision",
+        _ => "Reference & Data",
     };
 
     /// <summary>
@@ -182,6 +205,36 @@ public static class DashboardViewModels
         }
     }
 
+    /// <summary>Computes a pack's active or manifest byte size reliably for display and size sorting.</summary>
+    public static long ComputeTotalBytes(PackView pack)
+    {
+        if (pack.Install is { Phase: "downloading" or "verifying" or "activating", BytesTotal: > 0 })
+            return pack.Install.BytesTotal;
+
+        var targetVersion = pack.Active ?? pack.Manifest?.Version;
+        if (targetVersion is not null)
+        {
+            var match = pack.Versions.FirstOrDefault(v => string.Equals(v.Version, targetVersion, StringComparison.Ordinal));
+            if (match is { Bytes: > 0 })
+                return match.Bytes;
+        }
+
+        if (pack.Manifest is { TotalBytes: > 0 })
+            return pack.Manifest.TotalBytes;
+
+        var installed = pack.Versions.FirstOrDefault(v => v.Installed && v.Bytes > 0);
+        if (installed is not null)
+            return installed.Bytes;
+
+        for (var i = pack.Versions.Count - 1; i >= 0; i--)
+        {
+            if (pack.Versions[i].Bytes > 0)
+                return pack.Versions[i].Bytes;
+        }
+
+        return pack.Install?.BytesTotal is > 0 ? pack.Install.BytesTotal : 0L;
+    }
+
     public static PackDashboardMeta ClassifyPack(
         PackView pack,
         IReadOnlySet<string> installedApps,
@@ -193,7 +246,10 @@ public static class DashboardViewModels
         if (registeredPackApps.TryGetValue(pack.Id, out var declaredApps))
         {
             foreach (var app in declaredApps)
-                usedBy.Add(app);
+            {
+                if (!string.IsNullOrWhiteSpace(app))
+                    usedBy.Add(app);
+            }
         }
 
         foreach (var app in pack.UsedBy)
@@ -218,9 +274,12 @@ public static class DashboardViewModels
         }
         else
         {
+            if (usedBy.Count == 0 && IsStudyFilePack(pack))
+                usedBy.Add(AppStudy);
+
             category = InferCategory(pack.Kind, capabilities);
             displayTitle = pack.Title;
-            description = InferDescription(category, pack.Kind);
+            description = InferDescription(pack, category);
             isSharedCore = usedBy.Count > 1 || usedBy.Count == 0;
         }
 
@@ -248,10 +307,20 @@ public static class DashboardViewModels
 
     public static IReadOnlyList<DashboardPackView> EnrichPacks(
         IReadOnlyList<PackView> packs,
-        IReadOnlyList<RegisteredFunction> functions)
+        IReadOnlyList<RegisteredFunction> functions,
+        IReadOnlyCollection<string>? registeredApps = null)
     {
         var installedApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var packApps = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        if (registeredApps is not null)
+        {
+            foreach (var app in registeredApps)
+            {
+                if (!string.IsNullOrWhiteSpace(app))
+                    installedApps.Add(app);
+            }
+        }
 
         foreach (var fn in functions)
         {
@@ -292,21 +361,36 @@ public static class DashboardViewModels
                 UsedBy: meta.UsedBy,
                 IsSharedCore: meta.IsSharedCore,
                 IsForInstalledApp: meta.IsForInstalledApp,
-                Capabilities: capabilities);
+                Capabilities: capabilities,
+                Publisher: pack.Manifest?.Source?.Publisher,
+                TotalBytes: ComputeTotalBytes(pack));
         }).ToArray();
     }
 
     public static IReadOnlyList<DashboardAppSummary> SummarizeApps(
         IReadOnlyList<DashboardPackView> packs,
-        IReadOnlyList<RegisteredFunction> functions)
+        IReadOnlyList<RegisteredFunction> functions,
+        IReadOnlyCollection<string>? registeredApps = null)
     {
         var installedCounts = functions
             .Where(f => !string.IsNullOrWhiteSpace(f.App))
             .GroupBy(f => f.App, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
 
+        var registeredSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (registeredApps is not null)
+        {
+            foreach (var app in registeredApps)
+            {
+                if (!string.IsNullOrWhiteSpace(app))
+                    registeredSet.Add(app);
+            }
+        }
+
         var allAppIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var id in installedCounts.Keys)
+            allAppIds.Add(id);
+        foreach (var id in registeredSet)
             allAppIds.Add(id);
         foreach (var pack in packs)
         {
@@ -320,7 +404,7 @@ public static class DashboardViewModels
             .Select(id =>
             {
                 var fnCount = installedCounts.GetValueOrDefault(id, 0);
-                var installed = fnCount > 0;
+                var installed = fnCount > 0 || registeredSet.Contains(id);
                 var packCount = packs.Count(p => p.UsedBy.Contains(id, StringComparer.OrdinalIgnoreCase));
                 return new DashboardAppSummary(id, AppLabel(id), installed, fnCount, packCount);
             })
@@ -329,8 +413,45 @@ public static class DashboardViewModels
             .ToArray();
     }
 
+    static bool IsStudyFilePack(PackView pack)
+    {
+        if (string.Equals(pack.Kind, "corpus", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var isFilePack = pack.Manifest is null
+            ? pack.Kind is "data" or "map"
+            : string.Equals(pack.Manifest.Engine, "files", StringComparison.OrdinalIgnoreCase);
+
+        if (!isFilePack)
+            return false;
+
+        if (KnownStudyFilePackIds.Contains(pack.Id)
+            || pack.Id.EndsWith("-annotations", StringComparison.OrdinalIgnoreCase)
+            || pack.Id.EndsWith("-evidence", StringComparison.OrdinalIgnoreCase)
+            || pack.Id.EndsWith("-editions", StringComparison.OrdinalIgnoreCase)
+            || pack.Id.StartsWith("ebible-", StringComparison.OrdinalIgnoreCase)
+            || pack.Id.StartsWith("study-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var homepage = pack.Manifest?.Source?.Homepage;
+        if (!string.IsNullOrWhiteSpace(homepage)
+            && homepage.Contains("minnex.study", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var derivedUrl = pack.Manifest?.DerivedFrom?.Url;
+        return !string.IsNullOrWhiteSpace(derivedUrl)
+            && derivedUrl.Contains("minnex.study", StringComparison.OrdinalIgnoreCase);
+    }
+
     static string InferCategory(string kind, IReadOnlyList<string> capabilities)
     {
+        if (string.Equals(kind, "corpus", StringComparison.OrdinalIgnoreCase))
+            return CategoryBooksTexts;
+
         if (string.Equals(kind, "map", StringComparison.OrdinalIgnoreCase)
             || capabilities.Any(c => c.StartsWith("map.", StringComparison.OrdinalIgnoreCase) || c.StartsWith("places.", StringComparison.OrdinalIgnoreCase)))
         {
@@ -347,16 +468,53 @@ public static class DashboardViewModels
         {
             return CategoryTextSearch;
         }
+        if (string.Equals(kind, "data", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "tool", StringComparison.OrdinalIgnoreCase))
+        {
+            return CategoryReferenceData;
+        }
         return CategoryVision;
     }
 
-    static string InferDescription(string category, string kind) => category switch
+    static string InferDescription(PackView pack, string category)
     {
-        CategoryMapsPlaces => kind == "map"
-            ? "Offline map tiles and cartography data stored locally."
-            : "Offline places and location lookup data.",
-        CategorySpeechAudio => "Local audio and speech processing model.",
-        CategoryTextSearch => "Local text recognition, search, or language model.",
-        _ => "Local computer-vision model running privately on this computer.",
-    };
+        var notice = pack.Manifest?.DerivedFrom?.Notice?.Trim();
+        var rawPublisher = pack.Manifest?.Source?.Publisher?.Trim();
+        var publisher = string.IsNullOrWhiteSpace(rawPublisher) ? null : rawPublisher.TrimEnd('.');
+        var rawSpdx = pack.License?.Spdx?.Trim();
+        var spdx = !string.IsNullOrWhiteSpace(rawSpdx) && !string.Equals(rawSpdx, "unknown", StringComparison.OrdinalIgnoreCase)
+            ? rawSpdx
+            : null;
+
+        static string EnsureSentence(string text) =>
+            text[^1] is '.' or '!' or '?' ? text : text + ".";
+
+        return category switch
+        {
+            CategoryBooksTexts => !string.IsNullOrWhiteSpace(notice)
+                ? EnsureSentence(notice)
+                : !string.IsNullOrWhiteSpace(publisher)
+                    ? (spdx is not null
+                        ? $"Offline text corpus from {publisher} ({spdx})."
+                        : $"Offline text corpus from {publisher}.")
+                    : "Offline text corpus stored locally.",
+            CategoryReferenceData => !string.IsNullOrWhiteSpace(notice)
+                ? EnsureSentence(notice)
+                : !string.IsNullOrWhiteSpace(publisher)
+                    ? $"Offline reference data from {publisher}."
+                    : "Offline reference and annotation data stored locally.",
+            CategoryMapsPlaces => !string.IsNullOrWhiteSpace(notice)
+                ? EnsureSentence(notice)
+                : !string.IsNullOrWhiteSpace(publisher)
+                    ? (string.Equals(pack.Kind, "map", StringComparison.OrdinalIgnoreCase)
+                        ? $"Offline map data from {publisher}."
+                        : $"Offline places and location data from {publisher}.")
+                    : (string.Equals(pack.Kind, "map", StringComparison.OrdinalIgnoreCase)
+                        ? "Offline map tiles and cartography data stored locally."
+                        : "Offline places and location lookup data."),
+            CategorySpeechAudio => "Local audio and speech processing model.",
+            CategoryTextSearch => "Local text recognition, search, or language model.",
+            _ => "Local computer-vision model running privately on this computer.",
+        };
+    }
 }

@@ -2,21 +2,41 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Minnex.Node.Host.Network;
 using Minnex.Node.Host.Updates;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host;
 
 /// <summary>
-/// The settings of Node in <c>settings.json</c> of the data folder (~/Minnex/Node): the routes and
-/// the backends that the user adds, the idle timeout, and network gateway settings. API keys never go in
-/// this file; they go to the OS credential store.
+/// The settings of Node in <c>settings.json</c> of the data folder (~/Minnex/Node): routes, backends,
+/// idle timeout, zero-trust security policy (<c>minnex.security-policy/1</c>), and standalone update settings.
+/// API keys never go in this file; they go to the OS credential store.
+/// Written atomically at mode <c>0600</c> inside a <c>0700</c> directory (or Windows current-user ACL).
 /// </summary>
 public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? IdleTimeoutSeconds = null)
 {
+    SecurityPolicy _securityPolicy = SecurityPolicy.CreateDefault();
+
     /// <summary>Tuning of the scheduler (<c>scheduler</c> in settings.json); see <see cref="Broker.SchedulerOptions"/>.</summary>
     public JsonObject? Scheduler { get; init; }
 
-    /// <summary>Network gateway settings (<c>network</c> in settings.json). Off by default.</summary>
-    public NetworkSettings Network { get; set; } = new();
+    /// <summary>Canonical zero-trust host security policy (<c>securityPolicy</c> in settings.json).</summary>
+    public SecurityPolicy SecurityPolicy
+    {
+        get => _securityPolicy;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            value.Validate();
+            _securityPolicy = value;
+        }
+    }
+
+    /// <summary>Derived compatibility projection of <see cref="SecurityPolicy"/> for network gateway helpers.</summary>
+    public NetworkSettings Network
+    {
+        get => NetworkSettings.FromPolicy(_securityPolicy);
+        set => _securityPolicy = (value ?? new NetworkSettings()).ApplyToPolicy(_securityPolicy);
+    }
 
     /// <summary>Standalone update check settings (<c>updates</c> in settings.json).</summary>
     public NodeUpdateSettings Updates { get; set; } = new();
@@ -63,12 +83,32 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
             idle = seconds;
         }
 
-        NetworkSettings network = new();
-        if (obj["network"] is { } netNode && netNode.GetValueKind() != JsonValueKind.Null)
+        SecurityPolicy securityPolicy;
+        var migratedLegacyNetwork = false;
+        if (obj["securityPolicy"] is { } policyNode && policyNode.GetValueKind() != JsonValueKind.Null)
+        {
+            if (policyNode is not JsonObject policyObj)
+                throw new NodeSettingsException($"{path}: \"securityPolicy\" must be an object.");
+            try
+            {
+                securityPolicy = SecurityPolicy.FromJson(policyObj);
+            }
+            catch (ZeroTrustPolicyException e)
+            {
+                throw new NodeSettingsException($"{path}: {e.Message}");
+            }
+        }
+        else if (obj["network"] is { } netNode && netNode.GetValueKind() != JsonValueKind.Null)
         {
             if (netNode is not JsonObject netObj)
                 throw new NodeSettingsException($"{path}: \"network\" must be an object.");
-            network = NetworkSettings.FromJson(netObj, path);
+            var legacy = NetworkSettings.ParseLegacyV1(netObj, path);
+            securityPolicy = ZeroTrustPolicy.MigrateLegacyNetworkSettings(legacy);
+            migratedLegacyNetwork = true;
+        }
+        else
+        {
+            securityPolicy = SecurityPolicy.CreateDefault();
         }
 
         NodeUpdateSettings updates = new();
@@ -92,25 +132,32 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
             }
         }
 
-        return new NodeSettings(
+        var loaded = new NodeSettings(
             (obj["routes"] as JsonObject)?.DeepClone().AsObject() ?? Default().Routes,
             (obj["backends"] as JsonArray)?.DeepClone().AsArray() ?? [],
             idle)
         {
             Scheduler = (obj["scheduler"] as JsonObject)?.DeepClone().AsObject(),
-            Network = network,
+            SecurityPolicy = securityPolicy,
             Updates = updates,
             TrayEnabled = trayEnabled,
         };
+
+        if (migratedLegacyNetwork)
+            loaded.Save(dataDir);
+
+        return loaded;
     }
 
-    public void Save(string dataDir)
+    public void Save(string dataDir, WorkAdmissionTracker? workTracker = null)
     {
+        using var writeOp = workTracker?.Track(WorkKind.BackgroundWrite, out _);
         lock (Gate) SaveLocked(dataDir);
     }
 
     void SaveLocked(string dataDir)
     {
+        AppRecordWriter.EnsurePrivateDirectory(dataDir);
         var path = Path.Combine(dataDir, FileName);
         var json = new JsonObject
         {
@@ -120,13 +167,15 @@ public sealed record NodeSettings(JsonObject Routes, JsonArray Backends, int? Id
         };
         if (IdleTimeoutSeconds is { } idle) json["idleTimeoutSeconds"] = idle;
         if (Scheduler is not null) json["scheduler"] = Scheduler.DeepClone();
-        if (Network != new NetworkSettings()) json["network"] = Network.ToJson();
+        var policyJson = _securityPolicy.ToJson();
+        if (policyJson.ToJsonString() != SecurityPolicy.CreateDefault().ToJson().ToJsonString())
+            json["securityPolicy"] = policyJson;
         if (Updates != new NodeUpdateSettings()) json["updates"] = Updates.ToJson();
         if (!TrayEnabled) json["tray"] = new JsonObject { ["enabled"] = false };
         var temp = $"{path}.{Environment.ProcessId}-{Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4))}.tmp";
-        File.WriteAllText(temp, json.ToJsonString(NodeJson.Indented) + "\n");
+        AppRecordWriter.WritePrivate(temp, json.ToJsonString(NodeJson.Indented) + "\n");
         try { File.Move(temp, path, overwrite: true); }
-        catch { try { File.Delete(temp); } catch (IOException) { } throw; }
+        catch { try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } throw; }
     }
 }
 

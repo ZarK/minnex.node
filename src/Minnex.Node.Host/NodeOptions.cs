@@ -55,6 +55,7 @@ public sealed record NodeOptions
                minnex-node open [options]      (see minnex-node open --help)
                minnex-node packs <command>     (see minnex-node packs --help)
                minnex-node pair [options]      (see minnex-node pair --help)
+               minnex-node supervise-upgrade   (see minnex-node supervise-upgrade --help)
 
         Runs Minnex Node for the current user. It listens on a named pipe with a new
         random name at each start (Windows) or a Unix socket (macOS, Linux), names it

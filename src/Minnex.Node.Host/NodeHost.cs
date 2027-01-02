@@ -44,7 +44,8 @@ public static class NodeHost
         NodeUpdateEnvironment? updateEnvironment = null,
         HttpClient? updateHttpClient = null,
         IUpdateRestartVerifier? updateRestartVerifier = null,
-        Func<double>? updateRandom01 = null)
+        Func<double>? updateRandom01 = null,
+        INodeUpgradeSupervisorLauncher? upgradeSupervisorLauncher = null)
     {
         time ??= TimeProvider.System;
         devices ??= () => NodeDevices.Current;
@@ -69,7 +70,9 @@ public static class NodeHost
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(paths);
         builder.Services.AddSingleton(settings);
-        var tracker = new IdleTracker(time);
+        var workTracker = new WorkAdmissionTracker(time);
+        var tracker = new IdleTracker(time, workTracker);
+        builder.Services.AddSingleton(workTracker);
         builder.Services.AddSingleton(tracker);
         builder.Services.AddSingleton(_ => new LeaseBroker(time, tracker, devices));
         builder.Services.AddSingleton(_ => packs?.Invoke(tracker)
@@ -79,17 +82,24 @@ public static class NodeHost
             native, credentials, inputIdle: inputIdle,
             deviceMemory: id => devices().FirstOrDefault(d => d.Id == id)?.MemoryBytes));
         builder.Services.AddSingleton(new NodeRun());
-        builder.Services.AddSingleton(new NodeDrain(time, tracker, releaseInstance ?? (() => { })));
+        var drainService = new NodeDrain(time, workTracker, releaseInstance ?? (() => { }));
+        builder.Services.AddSingleton(drainService);
+        var cancellationHub = new SecurityCancellationHub();
+        builder.Services.AddSingleton(cancellationHub);
         builder.Services.AddSingleton(services => new NodeUpdateService(
             paths,
             settings,
-            services.GetRequiredService<NodeDrain>(),
+            drainService,
             tracker,
             updateEnvironment,
             time,
             updateHttpClient,
             updateRandom01,
-            updateRestartVerifier ?? new DefaultUpdateRestartVerifier(services.GetRequiredService<IHostApplicationLifetime>())));
+            updateRestartVerifier,
+            supervisorLauncher: upgradeSupervisorLauncher
+                ?? (updateRestartVerifier is null
+                    ? new ProcessNodeUpgradeSupervisorLauncher(services.GetRequiredService<IHostApplicationLifetime>())
+                    : null)));
         var gateway = new NetworkGatewayService(
             paths,
             settings,
@@ -99,7 +109,10 @@ public static class NodeHost
             mdnsPacketSink,
             defaultComputerName,
             excludedPortRanges,
-            startAppOnDemand);
+            startAppOnDemand,
+            workTracker: workTracker,
+            drain: drainService,
+            cancellationHub: cancellationHub);
         builder.Services.AddSingleton(gateway);
         builder.Services.AddSingleton(_ => new PauseControl(time));
         builder.Services.AddSingleton<ILibraryAnalysisEngine>(services =>
@@ -112,7 +125,9 @@ public static class NodeHost
             devices,
             hardwareProbe,
             peerClient,
-            time));
+            time,
+            workTracker: workTracker,
+            cancellationHub: cancellationHub));
         builder.Services.AddSingleton(_ => new AutostartManager(autostartEnvironment));
         builder.Services.AddSingleton(services => new TrayController(
             services.GetRequiredService<ComputePoolManager>(),
@@ -135,7 +150,8 @@ public static class NodeHost
             services.GetRequiredService<ISystemTrayAdapter>(),
             services.GetRequiredService<SystemTrayHostedService>(),
             devices,
-            time));
+            time,
+            registeredApps: () => AppRecordReader.InstalledApps(paths.Apps)));
         builder.Services.AddHostedService<NetworkGatewayHostedService>();
         builder.Services.AddSingleton<SystemTrayHostedService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<SystemTrayHostedService>());
@@ -196,13 +212,14 @@ public static class NodeHost
                 : NodeErrors.Write(context, 500, "internal", "Minnex Node failed on this request.")));
         app.Use(async (context, next) =>
         {
-            using var hold = tracker.Hold();
+            using var hold = workTracker.Track(WorkKind.HttpRequest, out var opId);
+            context.Items[WorkAdmissionTracker.OperationIdItemKey] = opId;
             await next();
         });
         transport.UseChecks(app);
         app.Use(async (context, next) =>
         {
-            if (drain.Draining && !NodeDrain.AllowedWhileDraining(context.Request.Method, context.Request.Path.Value ?? ""))
+            if (drain.RefusingNewWork && !NodeDrain.AllowedWhileDraining(context.Request.Method, context.Request.Path.Value ?? ""))
             {
                 await NodeErrors.Write(context, 503, "draining", "This Minnex Node drains: a newer copy takes over.",
                     "Read the app record node.json again and send the request to the Node that it names.");
@@ -221,16 +238,21 @@ public static class NodeHost
         });
         app.UseWebSockets();
 
-        app.MapGet("/health", () => new Health(drain.Draining ? "draining" : "ok", NodePaths.AppId, Version));
-        app.MapPost("/v1/drain", () =>
+        app.MapGet("/health", () => new Health(drain.RefusingNewWork ? "draining" : "ok", NodePaths.AppId, Version));
+        app.MapPost("/v1/drain", (HttpContext ctx) =>
         {
-            var held = drain.Start();
+            var callerOpId = ctx.Items.TryGetValue(WorkAdmissionTracker.OperationIdItemKey, out var rawId) && rawId is Guid g
+                ? g
+                : (Guid?)null;
+            var held = drain.Start(callerOpId);
             app.Logger.LogInformation("Minnex Node drains: a newer copy takes over. {Held} held.", held);
             return Results.Json(new DrainResult(true, Environment.ProcessId, Version, held), NodeJson.Options, statusCode: 202);
         });
         var broker = app.Services.GetRequiredService<NodeBroker>();
         var packStore = app.Services.GetRequiredService<PackStore>();
-        packStore.UsageProvider ??= () => PackUsageContext.FromFunctions(broker.Apps.Functions());
+        packStore.UsageProvider ??= () => PackUsageContext.FromFunctions(
+            broker.Apps.Functions(),
+            AppRecordReader.InstalledApps(paths.Apps));
         var pool = app.Services.GetRequiredService<ComputePoolManager>();
         var autostart = app.Services.GetRequiredService<AutostartManager>();
         var trayController = app.Services.GetRequiredService<TrayController>();

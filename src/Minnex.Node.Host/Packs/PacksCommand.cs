@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Minnex.Node.Host.Dashboard;
 using Minnex.Node.Runtime;
 
 namespace Minnex.Node.Host.Packs;
@@ -23,6 +24,14 @@ public static class PacksCommand
 
         Commands:
           list [--json]                     The packs, their versions and their state.
+               [--app <id>]                 Filter to packs for one app (photos, study, shared, ...).
+               [--kind <kind>]              Filter by manifest kind (model, map, data, corpus, tool).
+               [--category <id>]            Filter by category (vision, maps-places, books-texts,
+                                            reference-data, speech-audio, text-search).
+               [--state <state>]            Filter by state (installed, available, needs-acceptance,
+                                            installing).
+               [--search <text>]            Match id, title, description, publisher, license or app.
+               [--sort <name|size|category>] Sort output by title, largest size first, or category.
           install <id> [--version <v>]      Installs a pack from its publisher and shows the progress.
                                             An interrupted install continues where it stopped.
           accept <id> [--version <v>]       Shows the license text and records your acceptance.
@@ -42,9 +51,54 @@ public static class PacksCommand
         (Windows), ~/Library/Application Support/Minnex/Packs (macOS) or $XDG_DATA_HOME/minnex/packs (Linux).
         """;
 
-    sealed record Options(string Command, string? Argument, string? Version, string? Manifest, string? Data, bool Json, bool Yes, string? From, bool DryRun, bool IncludeUnused);
+    static readonly HashSet<string> ValidKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "model", "map", "data", "corpus", "tool",
+    };
 
-    public static async Task<int> Run(IReadOnlyList<string> args, TextWriter? stdout = null, TextWriter? stderr = null, TextReader? stdin = null, bool? interactive = null)
+    static readonly HashSet<string> ValidCategories = new(
+        DashboardViewModels.KnownCategories.Select(c => c.Id),
+        StringComparer.OrdinalIgnoreCase);
+
+    static readonly HashSet<string> ValidStates = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "installed", "available", "not-installed", "needs-acceptance", "installing", "refused",
+    };
+
+    static readonly HashSet<string> ValidSorts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "name", "size", "category",
+    };
+
+    static readonly Dictionary<string, int> CategoryOrder = DashboardViewModels.KnownCategories
+        .Select((c, i) => (c.Id, i))
+        .ToDictionary(x => x.Id, x => x.i, StringComparer.OrdinalIgnoreCase);
+
+    sealed record Options(
+        string Command,
+        string? Argument,
+        string? Version,
+        string? Manifest,
+        string? Data,
+        bool Json,
+        bool Yes,
+        string? From,
+        bool DryRun,
+        bool IncludeUnused,
+        string? App = null,
+        string? Kind = null,
+        string? Category = null,
+        string? State = null,
+        string? Search = null,
+        string? Sort = null);
+
+    public static async Task<int> Run(
+        IReadOnlyList<string> args,
+        TextWriter? stdout = null,
+        TextWriter? stderr = null,
+        TextReader? stdin = null,
+        bool? interactive = null,
+        Func<string, string?>? env = null)
     {
         stdout ??= Console.Out;
         stderr ??= Console.Error;
@@ -76,13 +130,26 @@ public static class PacksCommand
         Console.CancelKeyPress += onCancel;
         try
         {
-            var paths = NodePaths.Resolve(options.Data);
+            var resolveEnv = env ?? Environment.GetEnvironmentVariable;
+            var paths = NodePaths.Resolve(
+                NodePaths.CurrentPlatform,
+                resolveEnv,
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                options.Data);
             using var http = PackDownloader.CreateClient(NodeHost.Version);
-            var store = new PackStore(paths.Data, PackCatalog.Embedded(), http);
+            var store = new PackStore(paths.Data, PackCatalog.Embedded(), http, env: resolveEnv);
+            // Only consult Apps/*.json in production runs or when MINNEX_APPS_DIR is explicitly supplied
+            // so MINNEX_HOME dev/test runs never leak the developer's host machine apps.
+            var readLocalApps = string.IsNullOrWhiteSpace(resolveEnv("MINNEX_HOME"))
+                || !string.IsNullOrWhiteSpace(resolveEnv("MINNEX_APPS_DIR"));
+            var localApps = readLocalApps ? AppRecordReader.InstalledApps(paths.Apps) : [];
+            if (localApps.Count > 0)
+                store.UsageProvider = () => PackUsageContext.FromFunctions([], localApps);
+
             var manifest = options.Manifest is null ? null : ReadManifest(options.Manifest, options.Argument);
             return options.Command switch
             {
-                "list" => await List(store, options, stdout),
+                "list" => await List(store, options, localApps, stdout),
                 "install" => await Install(store, options, manifest, stdout, stderr, cancel.Token),
                 "accept" => await Accept(store, options, manifest, stdout, stderr, stdin, tty, cancel.Token),
                 "remove" => await Remove(store, options, stdout),
@@ -121,6 +188,7 @@ public static class PacksCommand
         if (command is not ("list" or "install" or "accept" or "remove" or "prune" or "location" or "move"))
             throw new ArgumentException($"Unknown packs command: {command}");
         string? argument = null, version = null, manifest = null, data = null, from = null;
+        string? app = null, kind = null, category = null, state = null, search = null, sort = null;
         bool json = false, yes = false, dryRun = false, includeUnused = false;
         for (var i = 1; i < args.Count; i++)
         {
@@ -135,6 +203,12 @@ public static class PacksCommand
                 case "--manifest": manifest = Value(); break;
                 case "--from": from = Value(); break;
                 case "--data": data = Value(); break;
+                case "--app": app = Value(); break;
+                case "--kind": kind = Value(); break;
+                case "--category": category = Value(); break;
+                case "--state": state = Value(); break;
+                case "--search": search = Value(); break;
+                case "--sort": sort = Value(); break;
                 default:
                     if (args[i].StartsWith("--", StringComparison.Ordinal) || argument is not null)
                         throw new ArgumentException($"Unknown argument: {args[i]}");
@@ -148,7 +222,22 @@ public static class PacksCommand
         if (manifest is not null && command is not ("install" or "accept")) throw new ArgumentException("--manifest is for install and accept.");
         if (from is not null && command != "install") throw new ArgumentException("--from is for install.");
         if ((dryRun || includeUnused) && command != "prune") throw new ArgumentException("--dry-run and --include-unused are for prune.");
-        return new Options(command, argument, version, manifest, data, json, yes, from, dryRun, includeUnused);
+
+        var hasListFilter = app is not null || kind is not null || category is not null || state is not null || search is not null || sort is not null;
+        if (hasListFilter && command != "list")
+            throw new ArgumentException("--app, --kind, --category, --state, --search and --sort are for list.");
+        if (app is not null && string.IsNullOrWhiteSpace(app))
+            throw new ArgumentException("--app must not be empty.");
+        if (kind is not null && !ValidKinds.Contains(kind))
+            throw new ArgumentException($"Unknown --kind '{kind}'. Expected one of: model, map, data, corpus, tool.");
+        if (category is not null && !ValidCategories.Contains(category))
+            throw new ArgumentException($"Unknown --category '{category}'. Expected one of: {string.Join(", ", DashboardViewModels.KnownCategories.Select(c => c.Id))}.");
+        if (state is not null && !ValidStates.Contains(state))
+            throw new ArgumentException($"Unknown --state '{state}'. Expected one of: installed, available, needs-acceptance, installing.");
+        if (sort is not null && !ValidSorts.Contains(sort))
+            throw new ArgumentException($"Unknown --sort '{sort}'. Expected one of: name, size, category.");
+
+        return new Options(command, argument, version, manifest, data, json, yes, from, dryRun, includeUnused, app, kind, category, state, search, sort);
     }
 
     static PackManifest ReadManifest(string file, string? id)
@@ -158,9 +247,9 @@ public static class PacksCommand
         return manifest;
     }
 
-    static async Task<int> List(PackStore store, Options options, TextWriter stdout)
+    static async Task<int> List(PackStore store, Options options, IReadOnlyCollection<string> localApps, TextWriter stdout)
     {
-        var packs = store.List();
+        var packs = FilterAndSortPacks(store.List(), options, localApps);
         if (options.Json)
         {
             await stdout.WriteLineAsync(JsonSerializer.Serialize(new PackEndpoints.PackList(packs), NodeJson.Indented));
@@ -172,13 +261,114 @@ public static class PacksCommand
             p.Id,
             p.State,
             p.Active ?? "-",
-            LocationCheck.FormatBytes(p.Versions.FirstOrDefault(v => v.Version == (p.Active ?? p.Manifest.Version))?.Bytes ?? p.Manifest.TotalBytes),
+            LocationCheck.FormatBytes(DashboardViewModels.ComputeTotalBytes(p)),
             p.License.Spdx + (p.License.Acceptance == "required" ? " (accept first)" : ""),
         }).Prepend(["ID", "STATE", "ACTIVE", "SIZE", "LICENSE"]).ToArray();
         var widths = Enumerable.Range(0, 5).Select(c => rows.Max(r => r[c].Length)).ToArray();
         foreach (var row in rows)
             await stdout.WriteLineAsync(string.Join("  ", row.Select((cell, c) => c == 4 ? cell : cell.PadRight(widths[c]))).TrimEnd());
         return 0;
+    }
+
+    static IReadOnlyList<PackView> FilterAndSortPacks(
+        IReadOnlyList<PackView> rawPacks,
+        Options options,
+        IReadOnlyCollection<string> localApps)
+    {
+        var hasFilters = options.App is not null
+            || options.Kind is not null
+            || options.Category is not null
+            || options.State is not null
+            || options.Search is not null
+            || options.Sort is not null;
+
+        if (!hasFilters)
+            return rawPacks;
+
+        var installedApps = new HashSet<string>(localApps, StringComparer.OrdinalIgnoreCase);
+        var emptyRegistered = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        var items = rawPacks.Select(pack => (
+            Pack: pack,
+            Meta: DashboardViewModels.ClassifyPack(pack, installedApps, emptyRegistered),
+            TotalBytes: DashboardViewModels.ComputeTotalBytes(pack),
+            Publisher: pack.Manifest?.Source?.Publisher ?? ""));
+
+        if (options.App is { } appFilter)
+        {
+            var targetApp = appFilter.Trim();
+            items = string.Equals(targetApp, DashboardViewModels.AppShared, StringComparison.OrdinalIgnoreCase)
+                ? items.Where(x => x.Meta.IsSharedCore)
+                : items.Where(x => x.Meta.UsedBy.Contains(targetApp, StringComparer.OrdinalIgnoreCase));
+        }
+
+        if (options.Kind is { } kindFilter)
+        {
+            items = items.Where(x => string.Equals(x.Pack.Kind, kindFilter, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (options.Category is { } categoryFilter)
+        {
+            items = items.Where(x => string.Equals(x.Meta.Category, categoryFilter, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (options.State is { } stateFilter)
+        {
+            var expectedState = string.Equals(stateFilter, "available", StringComparison.OrdinalIgnoreCase)
+                ? "not-installed"
+                : stateFilter;
+            items = items.Where(x => string.Equals(x.Pack.State, expectedState, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.Search))
+        {
+            var q = options.Search.Trim();
+            items = items.Where(x => MatchesSearch(x.Pack, x.Meta, x.Publisher, q));
+        }
+
+        items = options.Sort?.ToLowerInvariant() switch
+        {
+            "name" => items
+                .OrderBy(x => x.Meta.DisplayTitle, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Pack.Id, StringComparer.Ordinal),
+            "size" => items
+                .OrderByDescending(x => x.TotalBytes)
+                .ThenBy(x => x.Meta.DisplayTitle, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Pack.Id, StringComparer.Ordinal),
+            "category" => items
+                .OrderBy(x => CategoryOrder.GetValueOrDefault(x.Meta.Category, int.MaxValue))
+                .ThenBy(x => x.Meta.DisplayTitle, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(x => x.Pack.Id, StringComparer.Ordinal),
+            _ => items,
+        };
+
+        return items.Select(x => x.Pack).ToArray();
+    }
+
+    static bool MatchesSearch(PackView pack, PackDashboardMeta meta, string publisher, string query)
+    {
+        bool Contains(string? value) => !string.IsNullOrEmpty(value) && value.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+        if (Contains(pack.Id)
+            || Contains(pack.Title)
+            || Contains(meta.DisplayTitle)
+            || Contains(meta.Description)
+            || Contains(meta.Category)
+            || Contains(meta.CategoryLabel)
+            || Contains(pack.Kind)
+            || Contains(publisher)
+            || Contains(pack.License?.Spdx))
+        {
+            return true;
+        }
+
+        foreach (var app in meta.UsedBy)
+        {
+            if (Contains(app) || Contains(DashboardViewModels.AppLabel(app)))
+                return true;
+        }
+
+        return false;
     }
 
     static async Task<int> Install(PackStore store, Options options, PackManifest? manifest, TextWriter stdout, TextWriter stderr, CancellationToken ct)

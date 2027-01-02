@@ -71,12 +71,50 @@ public sealed class AppRecordWriter(string appsDir, string version, string execu
     }
 
     /// <summary>
+    /// Ensures <paramref name="directory"/> exists with owner-only permissions: mode <c>0700</c> on POSIX,
+    /// or a protected current-user-only ACL on Windows.
+    /// </summary>
+    internal static void EnsurePrivateDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory)) return;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!Directory.Exists(directory))
+            {
+                using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+                var user = identity.User ?? throw new InvalidOperationException("The current account has no SID.");
+                var security = new System.Security.AccessControl.DirectorySecurity();
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                security.SetOwner(user);
+                security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    user,
+                    System.Security.AccessControl.FileSystemRights.FullControl,
+                    System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                    System.Security.AccessControl.PropagationFlags.None,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                FileSystemAclExtensions.CreateDirectory(security, directory);
+            }
+        }
+        else
+        {
+            const UnixFileMode dirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            if (!Directory.Exists(directory))
+                Directory.CreateDirectory(directory, dirMode);
+            try { File.SetUnixFileMode(directory, dirMode); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>
     /// Writes a new file that only the current account can read (node-api.md, Transport): on Windows an access
-    /// list with one allow entry for the account and nothing inherited, elsewhere mode 0600. The rename over
-    /// the record keeps it.
+    /// list with one allow entry for the account and nothing inherited, elsewhere mode 0600 inside a 0700 directory.
+    /// Flushes data to disk (<c>fsync</c>) before closing so an atomic rename over the target is crash-safe.
     /// </summary>
     internal static void WritePrivate(string path, string text)
     {
+        if (Path.GetDirectoryName(path) is { Length: > 0 } dir)
+            EnsurePrivateDirectory(dir);
         var bytes = System.Text.Encoding.UTF8.GetBytes(text);
         if (OperatingSystem.IsWindows())
         {
@@ -93,6 +131,7 @@ public sealed class AppRecordWriter(string appsDir, string version, string execu
             using var file = new FileInfo(path).Create(FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.FullControl,
                 FileShare.None, 4096, FileOptions.None, security);
             file.Write(bytes);
+            file.Flush(flushToDisk: true);
         }
         else
         {
@@ -104,11 +143,12 @@ public sealed class AppRecordWriter(string appsDir, string version, string execu
                 UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
             });
             file.Write(bytes);
+            file.Flush(flushToDisk: true);
         }
     }
 }
 
-/// <summary>Reads the app record of Node, for a second start that points at the first.</summary>
+/// <summary>Reads app records from the shared Apps folder.</summary>
 public static class AppRecordReader
 {
     /// <summary>The <c>running.pid</c> of the record, or null when the record is missing, stopped, or unreadable.</summary>
@@ -126,5 +166,48 @@ public static class AppRecordReader
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Lists locally installed user app ids discovered in <paramref name="appsDir"/> (<c>minnex.app/1</c>
+    /// records with <c>kind == "app"</c>, excluding services such as <c>node</c> and <c>user</c>).
+    /// Corrupt, partial, or unreadable records are skipped cleanly.
+    /// </summary>
+    public static IReadOnlyList<string> InstalledApps(string? appsDir)
+    {
+        if (string.IsNullOrWhiteSpace(appsDir) || !Directory.Exists(appsDir))
+            return [];
+
+        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(appsDir, "*.json"))
+            {
+                var appId = Path.GetFileNameWithoutExtension(file);
+                if (string.IsNullOrWhiteSpace(appId)
+                    || string.Equals(appId, NodePaths.AppId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(appId, "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var record = Tjalve.Minnex.Storage.Surfaces.AppRecord.Read(appId, appsDir);
+                    if (record is not null && string.Equals(record.Kind, "app", StringComparison.Ordinal))
+                        installed.Add(record.App);
+                }
+                catch (Exception e) when (e is Tjalve.Minnex.Storage.Surfaces.SurfaceException or IOException or UnauthorizedAccessException)
+                {
+                    // Ignore invalid, temporary, or locked app records.
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+
+        return installed.Order(StringComparer.Ordinal).ToArray();
     }
 }

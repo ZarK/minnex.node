@@ -85,7 +85,10 @@ public sealed class Node85And86Tests
         gateway.AttachComputePool(pool);
         await gateway.StartIfEnabledAsync();
 
-        var token = gateway.StateStore.AddDevice("Paired Peer", "desktop").Token;
+        var token = gateway.StateStore.AddDevice(
+            "Paired Peer",
+            "desktop",
+            approvedGrants: [TestStageOutputs.PhotosComputeGrant()]).Token;
         using var client = CreatePinnedLoopbackClient(gateway.ServerCertSha256!);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
@@ -134,7 +137,9 @@ public sealed class Node85And86Tests
         var peerClient = new ScriptedPeerClient((_, _, _) =>
             throw new PeerNodeException(retryable: true, statusCode: 429, code: "rate_limited", message: "Too many requests.", retryAfter: TimeSpan.FromSeconds(12)));
 
-        await using var gateway = new NetworkGatewayService(paths, NodeSettings.Load(paths.Data), time: clock, mdnsPacketSink: _ => { });
+        var settings429 = NodeSettings.Load(paths.Data);
+        settings429.SecurityPolicy = TestStageOutputs.PolicyWith(sendCompute: true);
+        await using var gateway = new NetworkGatewayService(paths, settings429, time: clock, mdnsPacketSink: _ => { });
         var pause = new PauseControl(clock);
         using var pool = new ComputePoolManager(
             paths.State,
@@ -189,7 +194,9 @@ public sealed class Node85And86Tests
         var peerClient = new ScriptedPeerClient((_, _, _) =>
             throw new PeerNodeException(retryable: true, statusCode: null, code: "peer_unreachable", message: "Connection refused."));
 
-        await using var gateway = new NetworkGatewayService(paths, NodeSettings.Load(paths.Data), time: clock, mdnsPacketSink: _ => { });
+        var settings429 = NodeSettings.Load(paths.Data);
+        settings429.SecurityPolicy = TestStageOutputs.PolicyWith(sendCompute: true);
+        await using var gateway = new NetworkGatewayService(paths, settings429, time: clock, mdnsPacketSink: _ => { });
         var pause = new PauseControl(clock);
         using var pool = new ComputePoolManager(
             paths.State,
@@ -295,7 +302,7 @@ public sealed class Node85And86Tests
 
         public static LibraryAnalyzeResponse BuildResponse(LibraryAnalyzeRequest request, string nodeId) =>
             new(
-                request.Items.Select(i => new LibraryAnalyzeItemResult(i.Id, new JsonObject { ["visual"] = new JsonObject { ["node"] = nodeId } })).ToArray(),
+                request.Items.Select((i, idx) => new LibraryAnalyzeItemResult(i.Id, TestStageOutputs.BuildOutputsForStages(request.Stages, idx))).ToArray(),
                 [new ModelUsed("visual-stub", "1.0", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")],
                 nodeId,
                 "stub-device");

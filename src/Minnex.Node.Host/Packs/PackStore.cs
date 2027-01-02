@@ -1484,10 +1484,21 @@ public sealed record PackUsageContext(
         new HashSet<string>(StringComparer.OrdinalIgnoreCase),
         new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase));
 
-    public static PackUsageContext FromFunctions(IReadOnlyList<Broker.RegisteredFunction> functions)
+    public static PackUsageContext FromFunctions(
+        IReadOnlyList<Broker.RegisteredFunction> functions,
+        IReadOnlyCollection<string>? registeredApps = null)
     {
         var installedApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var packApps = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        if (registeredApps is not null)
+        {
+            foreach (var app in registeredApps)
+            {
+                if (!string.IsNullOrWhiteSpace(app))
+                    installedApps.Add(app);
+            }
+        }
 
         foreach (var fn in functions)
         {

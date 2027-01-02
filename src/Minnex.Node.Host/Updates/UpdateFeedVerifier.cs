@@ -29,6 +29,23 @@ public sealed record KeyRevocationList(
     int Sequence,
     DateTimeOffset PublishedAt,
     IReadOnlyList<RevokedKeyEntry> RevokedKeys,
+    HybridSignatures Signatures,
+    DateTimeOffset? ExpiresAt = null);
+
+public sealed record TimestampTargetDescriptor(
+    int Sequence,
+    string Sha256,
+    long SizeBytes);
+
+public sealed record UpdateTimestampDocument(
+    string Format,
+    string App,
+    int TimestampSequence,
+    DateTimeOffset PublishedAt,
+    DateTimeOffset ExpiresAt,
+    TimestampTargetDescriptor Feed,
+    TimestampTargetDescriptor Revocations,
+    ReleaseSigningCert SigningCert,
     HybridSignatures Signatures);
 
 public sealed record ReleaseSecurityMeta(
@@ -84,7 +101,8 @@ public sealed record UpdateFeedDocument(
     FeedChannelHead? Beta,
     IReadOnlyList<ReleaseManifest> Releases,
     ReleaseSigningCert SigningCert,
-    HybridSignatures Signatures);
+    HybridSignatures Signatures,
+    DateTimeOffset? ExpiresAt = null);
 
 public sealed record VerifyResult<T>(bool Ok, T? Value, string? Code, string? Reason)
 {
@@ -101,6 +119,15 @@ public sealed record VerifyFeedOptions(
     IReadOnlySet<string>? CachedRevokedKeyIds = null,
     int? MinFeedSequence = null,
     int? MinRevocationSequence = null,
+    PqcBackend PqcBackend = PqcBackend.Auto,
+    DateTimeOffset? Now = null);
+
+public sealed record VerifyTimestampOptions(
+    string? ExpectedApp = null,
+    IReadOnlyList<ColdRootTrustAnchor>? TrustAnchors = null,
+    IReadOnlySet<string>? RevokedKeyIds = null,
+    int? MinTimestampSequence = null,
+    DateTimeOffset? Now = null,
     PqcBackend PqcBackend = PqcBackend.Auto);
 
 /// <summary>
@@ -198,8 +225,19 @@ public static partial class UpdateFeedVerifier
     public const string KeyRevocationFormat = "minnex.key-revocation/1";
     public const string ReleaseManifestFormat = "minnex.release-manifest/1";
     public const string UpdateFeedFormat = "minnex.update-feed/1";
+    public const string UpdateTimestampFormat = "minnex.update-timestamp/1";
+    public const string PurposeUpdateFeedSigning = "update-feed-signing";
+    public const string PurposeUpdateTimestampSigning = "update-timestamp-signing";
+
+    public static readonly TimeSpan ClockSkewTolerance = TimeSpan.FromMilliseconds(300_000);
+    public static readonly TimeSpan MaxTimestampValiditySpan = TimeSpan.FromDays(14);
+    public static readonly TimeSpan DefaultTimestampValiditySpan = TimeSpan.FromDays(7);
+    public static readonly TimeSpan MaxFeedValiditySpan = TimeSpan.FromDays(90);
 
     static readonly TimeSpan MaxCertValiditySpan = TimeSpan.FromDays(370);
+    static readonly HashSet<string> ValidCertPurposes = [PurposeUpdateFeedSigning, PurposeUpdateTimestampSigning];
+    static readonly string[] FeedAllowedPurposes = [PurposeUpdateFeedSigning];
+    static readonly string[] TimestampAllowedPurposes = [PurposeUpdateTimestampSigning, PurposeUpdateFeedSigning];
     static readonly HashSet<string> ValidCategories = ["silent", "recommended", "security", "migration", "manual"];
     static readonly HashSet<string> ValidPlatforms = ["all", "win-x64", "win-arm64", "osx-arm64", "osx-x64", "linux-x64", "linux-arm64"];
     static readonly HashSet<string> ValidSecurityScopes = ["always", "network", "node"];
@@ -250,11 +288,18 @@ public static partial class UpdateFeedVerifier
         IReadOnlyList<ColdRootTrustAnchor>? trustAnchors = null,
         DateTimeOffset? referenceTime = null,
         IReadOnlySet<string>? revokedKeyIds = null,
-        PqcBackend pqcBackend = PqcBackend.Auto)
+        PqcBackend pqcBackend = PqcBackend.Auto,
+        DateTimeOffset? now = null,
+        IReadOnlyCollection<string>? allowedPurposes = null)
     {
         ReleaseSigningCert cert;
         try { cert = ParseSigningCert(certElement); }
         catch (Exception ex) { return VerifyResult<ReleaseSigningCert>.Fail("invalid_cert_schema", ex.Message); }
+
+        var effectiveAllowedPurposes = allowedPurposes ?? FeedAllowedPurposes;
+        if (!effectiveAllowedPurposes.Contains(cert.Purpose, StringComparer.Ordinal))
+            return VerifyResult<ReleaseSigningCert>.Fail("cert_wrong_purpose",
+                $"Signing certificate \"{cert.KeyId}\" has purpose \"{cert.Purpose}\", which is not permitted for this document.");
 
         if (revokedKeyIds is not null && revokedKeyIds.Contains(cert.IssuerRootKeyId))
             return VerifyResult<ReleaseSigningCert>.Fail("root_key_revoked", $"Issuer root key \"{cert.IssuerRootKeyId}\" is revoked.");
@@ -275,6 +320,15 @@ public static partial class UpdateFeedVerifier
                     $"Signing certificate \"{cert.KeyId}\" is outside its validity window.");
         }
 
+        if (now is { } nowTime)
+        {
+            if (nowTime + ClockSkewTolerance < root.NotBefore || nowTime > root.NotAfter)
+                return VerifyResult<ReleaseSigningCert>.Fail("root_key_expired", $"Root key \"{root.KeyId}\" is outside its validity window at current time.");
+            if (nowTime + ClockSkewTolerance < cert.NotBefore || nowTime > cert.NotAfter)
+                return VerifyResult<ReleaseSigningCert>.Fail("cert_outside_validity_window",
+                    $"Signing certificate \"{cert.KeyId}\" is outside its validity window at current time.");
+        }
+
         var sigCheck = VerifyHybridDocument(
             SigningCertFormat,
             certElement,
@@ -290,7 +344,8 @@ public static partial class UpdateFeedVerifier
         string revocationsJson,
         IReadOnlyList<ColdRootTrustAnchor>? trustAnchors = null,
         int? minSequence = null,
-        PqcBackend pqcBackend = PqcBackend.Auto)
+        PqcBackend pqcBackend = PqcBackend.Auto,
+        DateTimeOffset? now = null)
     {
         JsonDocument doc;
         try { doc = JsonDocument.Parse(revocationsJson); }
@@ -298,7 +353,7 @@ public static partial class UpdateFeedVerifier
 
         using (doc)
         {
-            return VerifyRevocationList(doc.RootElement, trustAnchors, minSequence, pqcBackend);
+            return VerifyRevocationList(doc.RootElement, trustAnchors, minSequence, pqcBackend, now);
         }
     }
 
@@ -306,7 +361,8 @@ public static partial class UpdateFeedVerifier
         JsonElement element,
         IReadOnlyList<ColdRootTrustAnchor>? trustAnchors = null,
         int? minSequence = null,
-        PqcBackend pqcBackend = PqcBackend.Auto)
+        PqcBackend pqcBackend = PqcBackend.Auto,
+        DateTimeOffset? now = null)
     {
         KeyRevocationList parsed;
         try { parsed = ParseKeyRevocationList(element); }
@@ -316,11 +372,23 @@ public static partial class UpdateFeedVerifier
             return VerifyResult<KeyRevocationList>.Fail("revocation_sequence_rollback",
                 $"Revocation sequence {parsed.Sequence} is lower than minimum monotonic sequence {floor}.");
 
+        var effectiveNow = now ?? TimeProvider.System.GetUtcNow();
+        if (parsed.PublishedAt > effectiveNow + ClockSkewTolerance)
+            return VerifyResult<KeyRevocationList>.Fail("revocation_published_in_future",
+                $"Revocation ledger publishedAt ({parsed.PublishedAt:O}) is ahead of current time.");
+        if (parsed.ExpiresAt is { } expiresAt && effectiveNow > expiresAt)
+            return VerifyResult<KeyRevocationList>.Fail("revocation_expired",
+                $"Revocation ledger expired at {expiresAt:O}.");
+
         var rootLookup = UpdateTrustAnchors.FindColdRootAnchor(parsed.IssuerRootKeyId, trustAnchors);
         if (!rootLookup.Ok || rootLookup.Anchor is null)
             return VerifyResult<KeyRevocationList>.Fail(rootLookup.ErrorCode!, rootLookup.ErrorReason!);
 
         var root = rootLookup.Anchor;
+        if (parsed.PublishedAt < root.NotBefore || parsed.PublishedAt > root.NotAfter
+            || effectiveNow + ClockSkewTolerance < root.NotBefore || effectiveNow > root.NotAfter)
+            return VerifyResult<KeyRevocationList>.Fail("root_key_expired", $"Root key \"{root.KeyId}\" is outside its validity window.");
+
         var sigCheck = VerifyHybridDocument(
             KeyRevocationFormat,
             element,
@@ -330,6 +398,64 @@ public static partial class UpdateFeedVerifier
             return VerifyResult<KeyRevocationList>.Fail($"revocation_{sigCheck.Code}", $"Revocation list verification failed: {sigCheck.Reason}");
 
         return VerifyResult<KeyRevocationList>.Success(parsed);
+    }
+
+    public static VerifyResult<UpdateTimestampDocument> VerifyUpdateTimestamp(
+        string timestampJson,
+        VerifyTimestampOptions? options = null)
+    {
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(timestampJson); }
+        catch (JsonException ex) { return VerifyResult<UpdateTimestampDocument>.Fail("invalid_timestamp_schema", ex.Message); }
+
+        using (doc)
+        {
+            return VerifyUpdateTimestamp(doc.RootElement, options);
+        }
+    }
+
+    public static VerifyResult<UpdateTimestampDocument> VerifyUpdateTimestamp(
+        JsonElement element,
+        VerifyTimestampOptions? options = null)
+    {
+        options ??= new VerifyTimestampOptions();
+        UpdateTimestampDocument ts;
+        try { ts = ParseUpdateTimestampDocument(element); }
+        catch (Exception ex) { return VerifyResult<UpdateTimestampDocument>.Fail("invalid_timestamp_schema", ex.Message); }
+
+        if (options.ExpectedApp is not null && !string.Equals(ts.App, options.ExpectedApp, StringComparison.Ordinal))
+            return VerifyResult<UpdateTimestampDocument>.Fail("timestamp_app_mismatch",
+                $"Timestamp app \"{ts.App}\" does not match expected app \"{options.ExpectedApp}\".");
+
+        if (options.MinTimestampSequence is { } minSeq && ts.TimestampSequence < minSeq)
+            return VerifyResult<UpdateTimestampDocument>.Fail("timestamp_sequence_rollback",
+                $"Timestamp sequence {ts.TimestampSequence} is lower than minimum monotonic sequence {minSeq}.");
+
+        var effectiveNow = options.Now ?? TimeProvider.System.GetUtcNow();
+        if (ts.PublishedAt > effectiveNow + ClockSkewTolerance)
+            return VerifyResult<UpdateTimestampDocument>.Fail("timestamp_published_in_future",
+                $"Timestamp publishedAt ({ts.PublishedAt:O}) is ahead of current time.");
+        if (effectiveNow > ts.ExpiresAt)
+            return VerifyResult<UpdateTimestampDocument>.Fail("timestamp_expired",
+                $"Signed update timestamp expired at {ts.ExpiresAt:O}.");
+
+        var certElement = element.GetProperty("signingCert");
+        var certRes = VerifyReleaseCertificate(
+            certElement,
+            options.TrustAnchors,
+            referenceTime: ts.PublishedAt,
+            revokedKeyIds: options.RevokedKeyIds,
+            pqcBackend: options.PqcBackend,
+            now: effectiveNow,
+            allowedPurposes: TimestampAllowedPurposes);
+        if (!certRes.Ok)
+            return VerifyResult<UpdateTimestampDocument>.Fail(certRes.Code!, certRes.Reason!);
+
+        var sigCheck = VerifyHybridDocument(UpdateTimestampFormat, element, certRes.Value!.PublicKeys, options.PqcBackend);
+        if (!sigCheck.Ok)
+            return VerifyResult<UpdateTimestampDocument>.Fail($"timestamp_{sigCheck.Code}", $"Update timestamp verification failed: {sigCheck.Reason}");
+
+        return VerifyResult<UpdateTimestampDocument>.Success(ts);
     }
 
     public static VerifyResult<VerifiedFeedBundle> VerifyFeed(string feedJson, VerifyFeedOptions? options = null)
@@ -353,11 +479,19 @@ public static partial class UpdateFeedVerifier
                 return VerifyResult<VerifiedFeedBundle>.Fail("feed_sequence_rollback",
                     $"Feed sequence {feed.FeedSequence} is lower than minimum monotonic sequence {minSeq}.");
 
+            var effectiveNow = options.Now ?? TimeProvider.System.GetUtcNow();
+            if (feed.PublishedAt > effectiveNow + ClockSkewTolerance)
+                return VerifyResult<VerifiedFeedBundle>.Fail("feed_published_in_future",
+                    $"Update feed publishedAt ({feed.PublishedAt:O}) is ahead of current time.");
+            if (feed.ExpiresAt is { } feedExpiresAt && effectiveNow > feedExpiresAt)
+                return VerifyResult<VerifiedFeedBundle>.Fail("feed_expired",
+                    $"Update feed expired at {feedExpiresAt:O}.");
+
             var revokedIds = new HashSet<string>(options.CachedRevokedKeyIds ?? (IEnumerable<string>)[], StringComparer.Ordinal);
             KeyRevocationList? verifiedRevocations = null;
             if (!string.IsNullOrEmpty(options.RevocationsJson))
             {
-                var revRes = VerifyRevocationList(options.RevocationsJson, options.TrustAnchors, options.MinRevocationSequence, options.PqcBackend);
+                var revRes = VerifyRevocationList(options.RevocationsJson, options.TrustAnchors, options.MinRevocationSequence, options.PqcBackend, effectiveNow);
                 if (!revRes.Ok)
                     return VerifyResult<VerifiedFeedBundle>.Fail(revRes.Code!, revRes.Reason!);
                 verifiedRevocations = revRes.Value!;
@@ -371,7 +505,9 @@ public static partial class UpdateFeedVerifier
                 options.TrustAnchors,
                 referenceTime: feed.PublishedAt,
                 revokedKeyIds: revokedIds,
-                pqcBackend: options.PqcBackend);
+                pqcBackend: options.PqcBackend,
+                now: effectiveNow,
+                allowedPurposes: FeedAllowedPurposes);
             if (!certRes.Ok)
                 return VerifyResult<VerifiedFeedBundle>.Fail(certRes.Code!, certRes.Reason!);
 
@@ -393,11 +529,11 @@ public static partial class UpdateFeedVerifier
         var format = RequireString(obj, "format", label);
         if (format != SigningCertFormat) throw new FormatException($"{label}.format must be \"{SigningCertFormat}\".");
         var keyId = RequireString(obj, "keyId", label);
-        if (!ReleaseKeyIdPattern().IsMatch(keyId)) throw new FormatException($"{label}.keyId must match release-YYYY-vN.");
+        if (!SigningKeyIdPattern().IsMatch(keyId)) throw new FormatException($"{label}.keyId must match (release|timestamp)-YYYY-vN.");
         var issuer = RequireString(obj, "issuerRootKeyId", label);
         if (!RootKeyIdPattern().IsMatch(issuer)) throw new FormatException($"{label}.issuerRootKeyId must match root-YYYY-vN.");
         var purpose = RequireString(obj, "purpose", label);
-        if (purpose != "update-feed-signing") throw new FormatException($"{label}.purpose must be \"update-feed-signing\".");
+        if (!ValidCertPurposes.Contains(purpose)) throw new FormatException($"{label}.purpose must be \"update-feed-signing\" or \"update-timestamp-signing\".");
         var notBefore = RequireIsoDateTime(obj, "notBefore", label);
         var notAfter = RequireIsoDateTime(obj, "notAfter", label);
         var span = notAfter - notBefore;
@@ -412,7 +548,7 @@ public static partial class UpdateFeedVerifier
     static KeyRevocationList ParseKeyRevocationList(JsonElement obj, string label = "revocations")
     {
         EnsureObject(obj, label);
-        EnsureAllowedKeys(obj, ["format", "issuerRootKeyId", "sequence", "publishedAt", "revokedKeys", "signatures"], label);
+        EnsureAllowedKeys(obj, ["format", "issuerRootKeyId", "sequence", "publishedAt", "expiresAt", "revokedKeys", "signatures"], label);
 
         var format = RequireString(obj, "format", label);
         if (format != KeyRevocationFormat) throw new FormatException($"{label}.format must be \"{KeyRevocationFormat}\".");
@@ -420,6 +556,9 @@ public static partial class UpdateFeedVerifier
         if (!RootKeyIdPattern().IsMatch(issuer)) throw new FormatException($"{label}.issuerRootKeyId must match root-YYYY-vN.");
         var seq = RequireInt(obj, "sequence", label, min: 1);
         var publishedAt = RequireIsoDateTime(obj, "publishedAt", label);
+        var expiresAt = OptionalIsoDateTime(obj, "expiresAt", label);
+        if (expiresAt is { } exp && exp <= publishedAt)
+            throw new FormatException($"{label}.expiresAt must be later than publishedAt.");
 
         var arrEl = RequireProp(obj, "revokedKeys", label);
         if (arrEl.ValueKind != JsonValueKind.Array) throw new FormatException($"{label}.revokedKeys must be an array.");
@@ -439,13 +578,50 @@ public static partial class UpdateFeedVerifier
         }
 
         var sigs = ParseHybridSignatures(RequireProp(obj, "signatures", label), $"{label}.signatures");
-        return new KeyRevocationList(format, issuer, seq, publishedAt, revoked, sigs);
+        return new KeyRevocationList(format, issuer, seq, publishedAt, revoked, sigs, expiresAt);
+    }
+
+    static UpdateTimestampDocument ParseUpdateTimestampDocument(JsonElement obj, string label = "updateTimestamp")
+    {
+        EnsureObject(obj, label);
+        EnsureAllowedKeys(obj, [
+            "format", "app", "timestampSequence", "publishedAt", "expiresAt",
+            "feed", "revocations", "signingCert", "signatures",
+        ], label);
+
+        var format = RequireString(obj, "format", label);
+        if (format != UpdateTimestampFormat) throw new FormatException($"{label}.format must be \"{UpdateTimestampFormat}\".");
+        var app = RequireString(obj, "app", label);
+        if (!AppIdPattern().IsMatch(app)) throw new FormatException($"{label}.app must be lowercase letters and digits.");
+        var seq = RequireInt(obj, "timestampSequence", label, min: 1);
+        var publishedAt = RequireIsoDateTime(obj, "publishedAt", label);
+        var expiresAt = RequireIsoDateTime(obj, "expiresAt", label);
+        var span = expiresAt - publishedAt;
+        if (span <= TimeSpan.Zero) throw new FormatException($"{label}.expiresAt must be later than publishedAt.");
+        if (span > MaxTimestampValiditySpan) throw new FormatException($"{label} validity window exceeds 14 days.");
+
+        var feedDesc = ParseTimestampTargetDescriptor(RequireProp(obj, "feed", label), $"{label}.feed");
+        var revDesc = ParseTimestampTargetDescriptor(RequireProp(obj, "revocations", label), $"{label}.revocations");
+        var signingCert = ParseSigningCert(RequireProp(obj, "signingCert", label), $"{label}.signingCert");
+        var sigs = ParseHybridSignatures(RequireProp(obj, "signatures", label), $"{label}.signatures");
+        return new UpdateTimestampDocument(format, app, seq, publishedAt, expiresAt, feedDesc, revDesc, signingCert, sigs);
+    }
+
+    static TimestampTargetDescriptor ParseTimestampTargetDescriptor(JsonElement obj, string label)
+    {
+        EnsureObject(obj, label);
+        EnsureAllowedKeys(obj, ["sequence", "sha256", "sizeBytes"], label);
+        var seq = RequireInt(obj, "sequence", label, min: 1);
+        var sha = RequireString(obj, "sha256", label);
+        if (!Sha256Pattern().IsMatch(sha)) throw new FormatException($"{label}.sha256 must be 64 lowercase hex characters.");
+        var size = RequireLong(obj, "sizeBytes", label, min: 1);
+        return new TimestampTargetDescriptor(seq, sha, size);
     }
 
     static UpdateFeedDocument ParseUpdateFeedDocument(JsonElement obj, string label = "updateFeed")
     {
         EnsureObject(obj, label);
-        EnsureAllowedKeys(obj, ["format", "app", "feedSequence", "publishedAt", "revocationsUrl", "channels", "releases", "signingCert", "signatures"], label);
+        EnsureAllowedKeys(obj, ["format", "app", "feedSequence", "publishedAt", "expiresAt", "revocationsUrl", "channels", "releases", "signingCert", "signatures"], label);
 
         var format = RequireString(obj, "format", label);
         if (format != UpdateFeedFormat) throw new FormatException($"{label}.format must be \"{UpdateFeedFormat}\".");
@@ -453,6 +629,13 @@ public static partial class UpdateFeedVerifier
         if (!AppIdPattern().IsMatch(app)) throw new FormatException($"{label}.app must be lowercase letters and digits.");
         var feedSequence = RequireInt(obj, "feedSequence", label, min: 1);
         var publishedAt = RequireIsoDateTime(obj, "publishedAt", label);
+        var expiresAt = OptionalIsoDateTime(obj, "expiresAt", label);
+        if (expiresAt is { } exp)
+        {
+            var span = exp - publishedAt;
+            if (span <= TimeSpan.Zero) throw new FormatException($"{label}.expiresAt must be later than publishedAt.");
+            if (span > MaxFeedValiditySpan) throw new FormatException($"{label} validity window exceeds 90 days.");
+        }
         var revocationsUrl = RequireHttpUri(obj, "revocationsUrl", label);
 
         var channelsEl = RequireProp(obj, "channels", label);
@@ -478,7 +661,7 @@ public static partial class UpdateFeedVerifier
 
         var signingCert = ParseSigningCert(RequireProp(obj, "signingCert", label), $"{label}.signingCert");
         var sigs = ParseHybridSignatures(RequireProp(obj, "signatures", label), $"{label}.signatures");
-        return new UpdateFeedDocument(format, app, feedSequence, publishedAt, revocationsUrl, latest, beta, releases, signingCert, sigs);
+        return new UpdateFeedDocument(format, app, feedSequence, publishedAt, revocationsUrl, latest, beta, releases, signingCert, sigs, expiresAt);
     }
 
     static FeedChannelHead ParseChannelHead(JsonElement obj, string label)
@@ -705,6 +888,18 @@ public static partial class UpdateFeedVerifier
         return dto;
     }
 
+    static DateTimeOffset? OptionalIsoDateTime(JsonElement obj, string name, string label)
+    {
+        if (!obj.TryGetProperty(name, out var el) || el.ValueKind == JsonValueKind.Null) return null;
+        if (el.ValueKind != JsonValueKind.String)
+            throw new FormatException($"{label}.{name} must be an ISO 8601 date-time or null.");
+        var raw = el.GetString()!;
+        if (!IsoDateTimePattern().IsMatch(raw)
+            || !DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
+            throw new FormatException($"{label}.{name} must be an ISO 8601 date-time.");
+        return dto;
+    }
+
     static string RequireHttpUri(JsonElement obj, string name, string label)
     {
         var raw = RequireString(obj, name, label);
@@ -761,8 +956,8 @@ public static partial class UpdateFeedVerifier
     [GeneratedRegex(@"^[a-z][a-z0-9]*$")]
     private static partial Regex AppIdPattern();
 
-    [GeneratedRegex(@"^release-[0-9]{4}-v[0-9]+$")]
-    private static partial Regex ReleaseKeyIdPattern();
+    [GeneratedRegex(@"^(?:release|timestamp)-[0-9]{4}-v[0-9]+$")]
+    private static partial Regex SigningKeyIdPattern();
 
     [GeneratedRegex(@"^root-[0-9]{4}-v[0-9]+$")]
     private static partial Regex RootKeyIdPattern();

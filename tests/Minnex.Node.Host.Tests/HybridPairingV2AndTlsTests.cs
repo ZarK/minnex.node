@@ -97,10 +97,8 @@ public class HybridPairingV2AndTlsTests
     public async Task Live_node24_client_completes_minnex_pair_v2_handshake_over_https_against_dotnet_gateway()
     {
         await using var scratch = new ScratchHost();
-        var settings = NodeSettings.Load(scratch.Paths.Data) with
-        {
-            Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", RequireHttps: true),
-        };
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", acceptCompute: true, sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var transport = new LoopbackTokenTransport(scratch.Paths.State);
@@ -346,10 +344,8 @@ public class HybridPairingV2AndTlsTests
     public async Task Invalid_mlkem768_ek_counts_toward_5_attempt_lockout_and_protocol_mismatch_is_rejected()
     {
         await using var scratch = new ScratchHost();
-        var settings = NodeSettings.Load(scratch.Paths.Data) with
-        {
-            Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", RequireHttps: true),
-        };
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var transport = new LoopbackTokenTransport(scratch.Paths.State);

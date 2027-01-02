@@ -23,6 +23,10 @@ if (args.Length > 0 && args[0] == "pair")
 {
     return await PairCommand.Run(args[1..]);
 }
+if (args.Length > 0 && args[0] == "supervise-upgrade")
+{
+    return await NodeUpgradeSupervisor.RunCliAsync(args[1..]);
+}
 if (args.Length > 0 && args[0] == "serve")
 {
     args = args[1..];
@@ -103,6 +107,37 @@ async Task<int> ServeAsync(string[] args)
         return 0;
     }
 
+    // Boot-time convergence if an earlier external upgrade supervisor was interrupted mid-rename
+    // with no live supervisor PID.
+    try
+    {
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(
+            paths,
+            NodeHost.Version,
+            log: Console.Error.WriteLine);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or StorageContractException or MigrationSnapshotCorruptException)
+    {
+        Console.Error.WriteLine($"Minnex Node boot upgrade convergence failed: {e.Message}");
+        return 1;
+    }
+
+    async Task TryRollbackInterruptedUpgradeAsync(string reason)
+    {
+        try
+        {
+            await NodeUpgradeSupervisor.RollbackInterruptedUpgradeOnBootFailureAsync(
+                paths,
+                NodeHost.Version,
+                reason,
+                log: Console.Error.WriteLine);
+        }
+        catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException or StorageContractException or MigrationSnapshotCorruptException)
+        {
+            Console.Error.WriteLine($"Minnex Node interrupted upgrade rollback failed: {rollbackEx.Message}");
+        }
+    }
+
     // Boot crash-recovery & guarded schema migration on ~/Minnex/Node (or MINNEX_HOME/Node)
     // before loading settings.json.
     try
@@ -112,14 +147,18 @@ async Task<int> ServeAsync(string[] args)
             NodeHost.Version,
             log: Console.Error.WriteLine);
         if (migration.RecoveryOutcome == MigrationRecoveryOutcome.AutoFallbackPrev
+            || (migration.RecoveryOutcome == MigrationRecoveryOutcome.RolledBack && !migration.IsRestoredPreviousVersion)
             || migration.MigrationOutcome is GuardedMigrationOutcome.RolledBack or GuardedMigrationOutcome.AutoFallbackPrev)
         {
+            await TryRollbackInterruptedUpgradeAsync(
+                $"Startup schema migration did not commit ({migration.MigrationOutcome?.ToString() ?? migration.RecoveryOutcome.ToString()}).");
             return 1;
         }
     }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException or StorageContractException or MigrationSnapshotCorruptException or MigrationInsufficientDiskSpaceException or MigrationLockBusyException)
     {
         Console.Error.WriteLine($"Minnex Node startup migration failed: {e.Message}");
+        await TryRollbackInterruptedUpgradeAsync($"Startup schema migration failed: {e.Message}");
         return 1;
     }
 
@@ -131,6 +170,7 @@ async Task<int> ServeAsync(string[] args)
     catch (NodeSettingsException e)
     {
         Console.Error.WriteLine(e.Message);
+        await TryRollbackInterruptedUpgradeAsync($"Startup settings load failed: {e.Message}");
         return 1;
     }
     options = options.WithSettings(settings);
@@ -156,15 +196,30 @@ async Task<int> ServeAsync(string[] args)
     catch (AddressInUseException e)
     {
         Console.Error.WriteLine($"Minnex Node cannot listen: {e.Message}");
+        await TryRollbackInterruptedUpgradeAsync($"Minnex Node failed to start listener: {e.Message}");
         return 1;
     }
     catch (NodePathException e)
     {
         Console.Error.WriteLine($"Minnex Node cannot listen: {e.Message}");
+        await TryRollbackInterruptedUpgradeAsync($"Minnex Node failed to start listener: {e.Message}");
         return 1;
     }
     var app = started.App;
     var run = app.Services.GetRequiredService<NodeHost.NodeRun>();
+    if (run.Failed)
+    {
+        await TryRollbackInterruptedUpgradeAsync("Minnex Node failed to register running app record after Kestrel start.");
+    }
+    else
+    {
+        // Defer committing an interrupted swapped/verifying upgrade until AFTER migration,
+        // settings load, and Kestrel listener startup all succeeded cleanly!
+        NodeUpgradeSupervisor.CommitPendingUpgradeAfterHealthyBoot(
+            paths,
+            NodeHost.Version,
+            log: Console.Error.WriteLine);
+    }
     // Waits for the stop (idle exit, Ctrl+C, a failed record) and then stops the host, which sets running to null.
     await app.WaitForShutdownAsync();
     await app.DisposeAsync();

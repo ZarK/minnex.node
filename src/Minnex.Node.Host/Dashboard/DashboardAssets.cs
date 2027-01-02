@@ -188,7 +188,7 @@ internal static class DashboardAssets
                     <div>
                       <p class="eyebrow">App-First Shelf</p>
                       <h2 id="packs-heading" class="page-title">Models &amp; Packs</h2>
-                      <p class="page-sub">Browse offline AI models, maps, and place data grouped by the Minnex apps you use.</p>
+                      <p class="page-sub">Browse offline AI models, maps, books, and reference data grouped by the Minnex apps you use.</p>
                     </div>
                     <span id="packs-summary-pill" class="meta-pill">0 installed</span>
                   </header>
@@ -216,12 +216,18 @@ internal static class DashboardAssets
                     <button type="button" id="prune-open-btn" class="btn btn-secondary btn-sm">Clean up&hellip;</button>
                   </div>
 
-                  <!-- Primary Axis: App Scope Tabs -->
+                  <!-- Primary Axis: Per-App Scope Tabs -->
                   <div class="filter-bar">
                     <div id="pack-app-tabs" class="segmented-tabs" role="tablist" aria-label="Filter packs by Minnex app"></div>
                   </div>
 
-                  <!-- Secondary Axis: Category Pills, Status Filter, Search -->
+                  <!-- Optional uninstalled-app quick filter (shown only inside All apps) -->
+                  <div id="pack-other-app-bar" class="other-app-filter-bar" hidden>
+                    <span class="other-app-filter-label">Other apps:</span>
+                    <div id="pack-other-app-pills" class="category-pills" role="group" aria-label="Filter by non-installed Minnex app"></div>
+                  </div>
+
+                  <!-- Secondary Axis: Dynamic Category Pills, Status, Sort & Search -->
                   <div class="filter-bar filter-bar-secondary">
                     <div id="pack-category-pills" class="category-pills" role="group" aria-label="Filter packs by type"></div>
                     <div class="filter-controls">
@@ -229,11 +235,28 @@ internal static class DashboardAssets
                       <select id="pack-status-select" class="select-pill">
                         <option value="all">All statuses</option>
                         <option value="installed">Installed</option>
-                        <option value="needed">Needed</option>
+                        <option value="installing">Installing</option>
+                        <option value="needs-acceptance">Needs license</option>
                         <option value="available">Available</option>
                       </select>
+                      <label class="sr-only" for="pack-sort-select">Sort packs</label>
+                      <select id="pack-sort-select" class="select-pill">
+                        <option value="category">Group by category</option>
+                        <option value="size-desc">Largest first</option>
+                        <option value="size-asc">Smallest first</option>
+                        <option value="name-asc">Name (A&ndash;Z)</option>
+                      </select>
                       <label class="sr-only" for="pack-search-input">Search models and packs</label>
-                      <input id="pack-search-input" class="search-pill" type="search" placeholder="Search models &amp; packs&hellip;" />
+                      <input id="pack-search-input" class="search-pill" type="search" placeholder="Search packs, publishers, licenses&hellip;" />
+                    </div>
+                  </div>
+
+                  <!-- Active filter summary & quick reset -->
+                  <div id="pack-results-bar" class="pack-results-bar" hidden>
+                    <span id="pack-filter-summary" class="pack-results-summary"></span>
+                    <div class="pack-results-actions">
+                      <button type="button" id="pack-toggle-groups-btn" class="btn btn-ghost btn-sm" hidden>Collapse all</button>
+                      <button type="button" id="pack-reset-filters-btn" class="btn btn-secondary btn-sm" hidden>Reset filters</button>
                     </div>
                   </div>
 
@@ -1370,8 +1393,21 @@ internal static class DashboardAssets
         }
 
         .filter-bar-secondary {
-          padding-bottom: 4px;
+          padding-bottom: 10px;
           border-bottom: 1px solid var(--line);
+        }
+
+        .other-app-filter-bar {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+
+        .other-app-filter-label {
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--ink-3);
         }
 
         .segmented-tabs {
@@ -1386,13 +1422,16 @@ internal static class DashboardAssets
         }
 
         .app-tab {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
           border: none;
           background: transparent;
           color: var(--ink-2);
           font: inherit;
           font-size: 13px;
           font-weight: 500;
-          padding: 6px 14px;
+          padding: 6px 13px;
           border-radius: 999px;
           cursor: pointer;
           transition: background 120ms ease, color 120ms ease;
@@ -1411,6 +1450,26 @@ internal static class DashboardAssets
           box-shadow: var(--shadow);
         }
 
+        .tab-count {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-variant-numeric: tabular-nums;
+          font-size: 11.5px;
+          font-weight: 500;
+          color: var(--ink-3);
+          background: var(--bar);
+          padding: 0 7px;
+          min-height: 18px;
+          border-radius: 999px;
+        }
+
+        .app-tab.is-active .tab-count {
+          background: var(--accent-soft);
+          color: var(--accent-ink);
+          font-weight: 600;
+        }
+
         .category-pills {
           display: flex;
           align-items: center;
@@ -1419,6 +1478,9 @@ internal static class DashboardAssets
         }
 
         .cat-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
           border: 1px solid var(--line);
           background: var(--card);
           color: var(--ink-2);
@@ -1443,6 +1505,12 @@ internal static class DashboardAssets
           font-weight: 600;
         }
 
+        .pill-count {
+          font-variant-numeric: tabular-nums;
+          font-size: 11.5px;
+          opacity: 0.78;
+        }
+
         .filter-controls {
           display: flex;
           align-items: center;
@@ -1460,34 +1528,95 @@ internal static class DashboardAssets
           padding: 6px 14px;
         }
 
+        .select-pill {
+          padding-right: 18px;
+        }
+
         .search-pill {
-          min-width: 210px;
+          min-width: 265px;
+        }
+
+        .pack-results-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          min-height: 30px;
+        }
+
+        .pack-results-summary {
+          font-size: 12.5px;
+          color: var(--ink-2);
+          font-variant-numeric: tabular-nums;
+        }
+
+        .pack-results-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
         }
 
         .packs-groups {
           display: flex;
           flex-direction: column;
-          gap: 20px;
+          gap: 16px;
         }
 
         .pack-group {
-          display: flex;
-          flex-direction: column;
-          gap: 10px;
+          display: block;
         }
 
         .pack-group-head {
+          list-style: none;
           display: flex;
-          align-items: baseline;
+          align-items: center;
           justify-content: space-between;
           gap: 12px;
           flex-wrap: wrap;
+          padding: 9px 14px;
+          border-radius: var(--radius-sm);
+          background: var(--bg-2);
+          border: 1px solid var(--line);
+          cursor: pointer;
+          user-select: none;
+          transition: background 120ms ease, border-color 120ms ease;
+        }
+
+        .pack-group-head::-webkit-details-marker {
+          display: none;
+        }
+
+        .pack-group-head:hover {
+          background: var(--bar);
+          border-color: var(--line-2);
+        }
+
+        .pack-group-head-left {
+          display: inline-flex;
+          align-items: center;
+          gap: 9px;
+        }
+
+        .pack-group-chevron {
+          width: 7px;
+          height: 7px;
+          border-right: 1.75px solid var(--ink-2);
+          border-bottom: 1.75px solid var(--ink-2);
+          transform: rotate(-45deg);
+          transition: transform 140ms ease;
+          flex-shrink: 0;
+        }
+
+        .pack-group[open] .pack-group-chevron {
+          transform: rotate(45deg);
         }
 
         .pack-group-title {
           margin: 0;
           font-family: var(--serif);
-          font-size: 16px;
+          font-size: 15.5px;
           font-weight: 500;
           color: var(--ink);
         }
@@ -1496,6 +1625,11 @@ internal static class DashboardAssets
           font-size: 12.5px;
           color: var(--ink-2);
           font-weight: 500;
+          font-variant-numeric: tabular-nums;
+        }
+
+        .pack-group[open] .pack-grid {
+          margin-top: 10px;
         }
 
         .pack-grid {
@@ -1937,19 +2071,25 @@ internal static class DashboardAssets
           let expiredRefreshFor = null;
           let pollTimer = null;
 
-          // Two-axis Models & Packs filter state
+          // Multi-app Models & Packs filter & sort state
           let activeAppScope = "your-apps";
+          let activeOtherApp = "";
           let activeCategory = "all";
           let activeStatus = "all";
+          let activeSort = "category";
           let searchQuery = "";
           let selectedPairUrl = "";
+          const collapsedGroups = new Set();
+          let renderedGroupKeys = [];
 
           const $ = (id) => document.getElementById(id);
 
           const CATEGORIES = [
-            { id: "all", label: "All types" },
+            { id: "all", label: "All" },
             { id: "vision", label: "Vision" },
             { id: "maps-places", label: "Maps & Places" },
+            { id: "books-texts", label: "Books & Texts" },
+            { id: "reference-data", label: "Reference & Data" },
             { id: "speech-audio", label: "Speech & Audio" },
             { id: "text-search", label: "Text & Search" },
           ];
@@ -2148,10 +2288,17 @@ internal static class DashboardAssets
                 const label = document.createElement("span");
                 label.textContent = app.label || appLabel(app.id);
                 chip.appendChild(label);
+                const metaParts = [];
                 if (app.functionCount > 0) {
+                  metaParts.push(app.functionCount + (app.functionCount === 1 ? " fn" : " fns"));
+                }
+                if (app.packCount > 0) {
+                  metaParts.push(app.packCount + (app.packCount === 1 ? " pack" : " packs"));
+                }
+                if (metaParts.length > 0) {
                   const count = document.createElement("span");
                   count.className = "app-chip-count";
-                  count.textContent = app.functionCount + (app.functionCount === 1 ? " fn" : " fns");
+                  count.textContent = metaParts.join(" · ");
                   chip.appendChild(count);
                 }
                 appsList.appendChild(chip);
@@ -2696,48 +2843,99 @@ internal static class DashboardAssets
           }
 
           function packTotalBytes(pack) {
+            if (pack.state === "installing" && pack.install && typeof pack.install.bytesTotal === "number" && pack.install.bytesTotal > 0) {
+              return pack.install.bytesTotal;
+            }
+            if (typeof pack.totalBytes === "number" && pack.totalBytes > 0) {
+              return pack.totalBytes;
+            }
             if (pack.install && typeof pack.install.bytesTotal === "number" && pack.install.bytesTotal > 0) {
               return pack.install.bytesTotal;
             }
             if (Array.isArray(pack.versions) && pack.versions.length > 0) {
-              const last = pack.versions[pack.versions.length - 1];
-              if (typeof last.bytes === "number" && last.bytes > 0) return last.bytes;
-              if (typeof last.totalBytes === "number" && last.totalBytes > 0) return last.totalBytes;
+              const activeVer = pack.active
+                ? pack.versions.find((v) => v && v.version === pack.active)
+                : null;
+              const chosen = activeVer || pack.versions[pack.versions.length - 1];
+              if (chosen && typeof chosen.bytes === "number" && chosen.bytes > 0) return chosen.bytes;
+              if (chosen && typeof chosen.totalBytes === "number" && chosen.totalBytes > 0) return chosen.totalBytes;
             }
             return 0;
           }
 
           function packCategoryLabel(category) {
             const found = CATEGORIES.find((c) => c.id === category);
-            return found ? found.label : "Vision";
+            return found ? found.label : "Reference & Data";
+          }
+
+          function packTitleForSort(pack) {
+            return String(pack.displayTitle || pack.title || pack.id || "");
+          }
+
+          function comparePacks(a, b, sortMode) {
+            const titleCmp = packTitleForSort(a).localeCompare(packTitleForSort(b), undefined, { sensitivity: "base", numeric: true });
+            if (sortMode === "size-desc") {
+              const diff = packTotalBytes(b) - packTotalBytes(a);
+              return diff !== 0 ? diff : titleCmp;
+            }
+            if (sortMode === "size-asc") {
+              const diff = packTotalBytes(a) - packTotalBytes(b);
+              return diff !== 0 ? diff : titleCmp;
+            }
+            return titleCmp;
+          }
+
+          function matchesAppScope(pack, scope, otherApp) {
+            if (scope === "your-apps") return pack.isForInstalledApp !== false;
+            if (scope === "shared") return Boolean(pack.isSharedCore);
+            if (scope === "all") {
+              if (!otherApp) return true;
+              return Array.isArray(pack.usedBy) && pack.usedBy.some((a) => String(a).toLowerCase() === otherApp);
+            }
+            if (scope.startsWith("app:")) {
+              const targetApp = scope.slice(4).toLowerCase();
+              return Array.isArray(pack.usedBy) && pack.usedBy.some((a) => String(a).toLowerCase() === targetApp);
+            }
+            return true;
+          }
+
+          function matchesStatusFilter(pack) {
+            if (activeStatus === "all") return true;
+            if (activeStatus === "installed") return pack.state === "installed";
+            if (activeStatus === "installing") return pack.state === "installing";
+            if (activeStatus === "needs-acceptance") return pack.state === "needs-acceptance";
+            if (activeStatus === "available") return pack.state === "not-installed";
+            return true;
+          }
+
+          function matchesSearchFilter(pack) {
+            if (!searchQuery) return true;
+            const q = searchQuery.toLowerCase();
+            const usedBy = Array.isArray(pack.usedBy) ? pack.usedBy : [];
+            const hay = [
+              pack.displayTitle || "",
+              pack.title || "",
+              pack.id || "",
+              pack.description || "",
+              pack.categoryLabel || "",
+              pack.category || "",
+              pack.kind || "",
+              pack.publisher || "",
+              (pack.license && pack.license.spdx) || "",
+              ...usedBy,
+              ...usedBy.map(appLabel),
+            ].join(" ").toLowerCase();
+            return hay.includes(q);
           }
 
           function matchesSecondaryFilters(pack) {
             if (activeCategory !== "all" && (pack.category || "vision") !== activeCategory) {
               return false;
             }
-            if (activeStatus === "installed" && pack.state !== "installed") {
+            if (!matchesStatusFilter(pack)) {
               return false;
             }
-            if (activeStatus === "needed" && !(pack.state === "needs-acceptance" || pack.state === "installing")) {
-              return false;
-            }
-            if (activeStatus === "available" && pack.state !== "not-installed") {
-              return false;
-            }
-            if (searchQuery) {
-              const q = searchQuery.toLowerCase();
-              const hay = [
-                pack.displayTitle || "",
-                pack.title || "",
-                pack.id || "",
-                pack.description || "",
-                pack.categoryLabel || "",
-                ...(Array.isArray(pack.usedBy) ? pack.usedBy : []),
-              ].join(" ").toLowerCase();
-              if (!hay.includes(q)) return false;
-            }
-            return true;
+            return matchesSearchFilter(pack);
           }
 
           function buildPackCard(pack) {
@@ -2788,7 +2986,12 @@ internal static class DashboardAssets
             meta.className = "pack-meta";
             const bytesLabel = formatBytes(packTotalBytes(pack));
             const spdx = pack.license && pack.license.spdx ? pack.license.spdx : "open";
-            meta.textContent = bytesLabel + " · License: " + spdx;
+            const metaParts = [bytesLabel];
+            if (pack.publisher && !(pack.description || "").toLowerCase().includes(String(pack.publisher).toLowerCase())) {
+              metaParts.push(pack.publisher);
+            }
+            metaParts.push("License: " + spdx);
+            meta.textContent = metaParts.join(" · ");
             top.appendChild(meta);
 
             if (pack.state === "installing" && pack.install) {
@@ -2878,54 +3081,124 @@ internal static class DashboardAssets
             return card;
           }
 
-          function renderPackGroup(container, title, items) {
+          function renderPackGroup(container, groupKey, title, items, trackToggle) {
             if (!items || items.length === 0) return;
-            const groupEl = document.createElement("div");
+            const sorted = items.slice().sort((a, b) => comparePacks(a, b, "name-asc"));
+            const groupEl = document.createElement("details");
             groupEl.className = "pack-group";
+            groupEl.open = !collapsedGroups.has(groupKey);
+            groupEl.addEventListener("toggle", () => {
+              if (groupEl.open) collapsedGroups.delete(groupKey);
+              else collapsedGroups.add(groupKey);
+              updateToggleGroupsButton();
+            });
+            if (trackToggle) renderedGroupKeys.push(groupKey);
 
-            const head = document.createElement("div");
+            const head = document.createElement("summary");
             head.className = "pack-group-head";
 
-            const heading = document.createElement("h3");
+            const headLeft = document.createElement("span");
+            headLeft.className = "pack-group-head-left";
+            const chevron = document.createElement("span");
+            chevron.className = "pack-group-chevron";
+            chevron.setAttribute("aria-hidden", "true");
+            headLeft.appendChild(chevron);
+
+            const heading = document.createElement("span");
             heading.className = "pack-group-title";
             heading.textContent = title;
-            head.appendChild(heading);
+            headLeft.appendChild(heading);
+            head.appendChild(headLeft);
 
-            const installed = items.filter((p) => p.state === "installed");
+            const installed = sorted.filter((p) => p.state === "installed");
             const installedBytes = installed.reduce((sum, p) => sum + packTotalBytes(p), 0);
+            const countText = installed.length === sorted.length
+              ? (sorted.length + " installed")
+              : (installed.length + " of " + sorted.length + " installed");
             const stats = document.createElement("span");
             stats.className = "pack-group-stats";
-            stats.textContent = installed.length + " of " + items.length + " installed"
-              + (installedBytes > 0 ? (" · " + formatBytes(installedBytes)) : "");
+            stats.textContent = countText + (installedBytes > 0 ? (" · " + formatBytes(installedBytes)) : "");
             head.appendChild(stats);
 
             groupEl.appendChild(head);
 
             const grid = document.createElement("div");
             grid.className = "pack-grid";
-            items.forEach((pack) => grid.appendChild(buildPackCard(pack)));
+            sorted.forEach((pack) => grid.appendChild(buildPackCard(pack)));
             groupEl.appendChild(grid);
 
             container.appendChild(groupEl);
           }
 
-          function renderPackFilters(data) {
+          function renderFlatPackGrid(container, items, sortMode) {
+            const sorted = items.slice().sort((a, b) => comparePacks(a, b, sortMode));
+            const grid = document.createElement("div");
+            grid.className = "pack-grid";
+            sorted.forEach((pack) => grid.appendChild(buildPackCard(pack)));
+            container.appendChild(grid);
+          }
+
+          function updateToggleGroupsButton() {
+            const btn = $("pack-toggle-groups-btn");
+            if (!btn) return;
+            if (activeSort !== "category" || renderedGroupKeys.length < 2) {
+              btn.hidden = true;
+              return;
+            }
+            btn.hidden = false;
+            const allCollapsed = renderedGroupKeys.every((key) => collapsedGroups.has(key));
+            btn.textContent = allCollapsed ? "Expand all" : "Collapse all";
+          }
+
+          function updateStatusOptionCounts(scopePacks) {
+            const sel = $("pack-status-select");
+            if (!sel) return;
+            const counts = {
+              all: scopePacks.length,
+              installed: scopePacks.filter((p) => p.state === "installed").length,
+              installing: scopePacks.filter((p) => p.state === "installing").length,
+              "needs-acceptance": scopePacks.filter((p) => p.state === "needs-acceptance").length,
+              available: scopePacks.filter((p) => p.state === "not-installed").length,
+            };
+            const labels = {
+              all: "All statuses",
+              installed: "Installed",
+              installing: "Installing",
+              "needs-acceptance": "Needs license",
+              available: "Available",
+            };
+            Array.from(sel.options).forEach((opt) => {
+              const base = labels[opt.value] || opt.value;
+              const n = counts[opt.value];
+              opt.textContent = typeof n === "number" ? (base + " (" + n + ")") : base;
+            });
+          }
+
+          function renderPackFilters(data, packs) {
             const apps = Array.isArray(data.apps) ? data.apps : [];
             const installedApps = apps.filter((a) => a && a.installed);
             const otherApps = apps.filter((a) => a && !a.installed);
 
-            const yourAppsLabel = installedApps.length > 0
-              ? ("Your apps · " + installedApps.map((a) => a.label || appLabel(a.id)).join(", "))
-              : "Your apps · Photos";
+            const yourAppsCount = packs.filter((p) => p.isForInstalledApp !== false).length;
+            const sharedCount = packs.filter((p) => Boolean(p.isSharedCore)).length;
 
             const tabs = [
-              { id: "your-apps", label: yourAppsLabel },
-              { id: "shared", label: "Shared core" },
-              { id: "all", label: "All apps" },
+              { id: "your-apps", label: "Your apps", count: yourAppsCount },
             ];
-            otherApps.forEach((app) => {
-              tabs.push({ id: "app:" + app.id, label: app.label || appLabel(app.id) });
+            installedApps.forEach((app) => {
+              const idLower = String(app.id || "").toLowerCase();
+              const count = packs.filter((p) => Array.isArray(p.usedBy) && p.usedBy.some((u) => String(u).toLowerCase() === idLower)).length;
+              tabs.push({ id: "app:" + app.id, label: app.label || appLabel(app.id), count });
             });
+            tabs.push({ id: "shared", label: "Shared", count: sharedCount });
+            tabs.push({ id: "all", label: "All apps", count: packs.length });
+
+            if (!tabs.some((t) => t.id === activeAppScope)) {
+              activeAppScope = "your-apps";
+            }
+            if (activeAppScope !== "all") {
+              activeOtherApp = "";
+            }
 
             const tabWrap = $("pack-app-tabs");
             clearChildren(tabWrap);
@@ -2935,28 +3208,102 @@ internal static class DashboardAssets
               btn.className = "app-tab" + (activeAppScope === tab.id ? " is-active" : "");
               btn.setAttribute("role", "tab");
               btn.setAttribute("aria-selected", activeAppScope === tab.id ? "true" : "false");
-              btn.textContent = tab.label;
+              const lbl = document.createElement("span");
+              lbl.textContent = tab.label;
+              const cnt = document.createElement("span");
+              cnt.className = "tab-count";
+              cnt.textContent = String(tab.count);
+              btn.appendChild(lbl);
+              btn.appendChild(cnt);
               btn.addEventListener("click", () => {
                 activeAppScope = tab.id;
+                if (tab.id !== "all") activeOtherApp = "";
                 renderPacks(state);
               });
               tabWrap.appendChild(btn);
             });
 
+            // Quiet secondary app filter pills for non-installed apps when viewing All apps
+            const otherBar = $("pack-other-app-bar");
+            const otherWrap = $("pack-other-app-pills");
+            clearChildren(otherWrap);
+            const otherAppsWithPacks = otherApps
+              .map((app) => {
+                const idLower = String(app.id || "").toLowerCase();
+                const count = packs.filter((p) => Array.isArray(p.usedBy) && p.usedBy.some((u) => String(u).toLowerCase() === idLower)).length;
+                return { id: idLower, label: app.label || appLabel(app.id), count };
+              })
+              .filter((app) => app.count > 0);
+
+            if (activeAppScope === "all" && otherAppsWithPacks.length > 0) {
+              otherBar.hidden = false;
+              const makeOtherPill = (id, label, count) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                const active = activeOtherApp === id;
+                btn.className = "cat-pill" + (active ? " is-active" : "");
+                btn.setAttribute("aria-pressed", active ? "true" : "false");
+                const lbl = document.createElement("span");
+                lbl.textContent = label;
+                const cnt = document.createElement("span");
+                cnt.className = "pill-count";
+                cnt.textContent = "(" + count + ")";
+                btn.appendChild(lbl);
+                btn.appendChild(cnt);
+                btn.addEventListener("click", () => {
+                  activeOtherApp = active ? "" : id;
+                  renderPacks(state);
+                });
+                return btn;
+              };
+              otherWrap.appendChild(makeOtherPill("", "All apps", packs.length));
+              otherAppsWithPacks.forEach((app) => {
+                otherWrap.appendChild(makeOtherPill(app.id, app.label, app.count));
+              });
+            } else {
+              otherBar.hidden = true;
+              activeOtherApp = "";
+            }
+
+            // Compute active app scope packs to drive dynamic category pills & status counts
+            const scopePacks = packs.filter((p) => matchesAppScope(p, activeAppScope, activeOtherApp));
+            updateStatusOptionCounts(scopePacks);
+
+            const catCounts = new Map();
+            scopePacks.forEach((p) => {
+              const key = CATEGORIES.some((c) => c.id !== "all" && c.id === p.category) ? p.category : "reference-data";
+              catCounts.set(key, (catCounts.get(key) || 0) + 1);
+            });
+
+            if (activeCategory !== "all" && !(catCounts.get(activeCategory) > 0)) {
+              activeCategory = "all";
+            }
+
             const catWrap = $("pack-category-pills");
             clearChildren(catWrap);
             CATEGORIES.forEach((cat) => {
+              const count = cat.id === "all" ? scopePacks.length : (catCounts.get(cat.id) || 0);
+              if (cat.id !== "all" && count === 0) return;
+
               const btn = document.createElement("button");
               btn.type = "button";
               btn.className = "cat-pill" + (activeCategory === cat.id ? " is-active" : "");
               btn.setAttribute("aria-pressed", activeCategory === cat.id ? "true" : "false");
-              btn.textContent = cat.label;
+              const lbl = document.createElement("span");
+              lbl.textContent = cat.label;
+              const cnt = document.createElement("span");
+              cnt.className = "pill-count";
+              cnt.textContent = "(" + count + ")";
+              btn.appendChild(lbl);
+              btn.appendChild(cnt);
               btn.addEventListener("click", () => {
                 activeCategory = cat.id;
                 renderPacks(state);
               });
               catWrap.appendChild(btn);
             });
+
+            return scopePacks;
           }
 
           async function openLicenseModal(pack) {
@@ -3099,85 +3446,91 @@ internal static class DashboardAssets
             $("packs-summary-pill").textContent = totalInstalled.length + " of " + packs.length + " installed"
               + (totalBytes > 0 ? (" · " + formatBytes(totalBytes)) : "");
 
-            renderPackFilters(data);
-
-            const filtered = packs.filter(matchesSecondaryFilters);
+            const scopePacks = renderPackFilters(data, packs);
+            const primaryFiltered = scopePacks.filter(matchesSecondaryFilters);
             const groupsContainer = $("packs-groups");
             const otherShelf = $("other-apps-shelf");
             const otherContainer = $("other-apps-groups");
             clearChildren(groupsContainer);
             clearChildren(otherContainer);
+            renderedGroupKeys = [];
 
-            const categoryOrder = ["vision", "maps-places", "speech-audio", "text-search"];
-            const groupByCategory = (items, target) => {
+            const categoryOrder = ["vision", "maps-places", "books-texts", "reference-data", "speech-audio", "text-search"];
+            const renderCollection = (items, target, keyPrefix, trackToggle) => {
+              if (activeSort !== "category") {
+                renderFlatPackGrid(target, items, activeSort);
+                return;
+              }
               const map = new Map();
               items.forEach((p) => {
-                const key = categoryOrder.includes(p.category) ? p.category : "vision";
+                const key = categoryOrder.includes(p.category) ? p.category : "reference-data";
                 if (!map.has(key)) map.set(key, []);
                 map.get(key).push(p);
               });
               categoryOrder.forEach((key) => {
                 const bucket = map.get(key);
                 if (bucket && bucket.length > 0) {
-                  renderPackGroup(target, packCategoryLabel(key), bucket);
+                  renderPackGroup(target, keyPrefix + ":" + key, packCategoryLabel(key), bucket, trackToggle);
                 }
               });
             };
 
-            if (activeAppScope === "your-apps") {
-              const primary = filtered.filter((p) => p.isForInstalledApp !== false);
-              const optionalOther = filtered.filter((p) => p.isForInstalledApp === false);
+            // Active filter summary & one-click Reset filters
+            const resultsBar = $("pack-results-bar");
+            const summaryEl = $("pack-filter-summary");
+            const resetBtn = $("pack-reset-filters-btn");
+            const hasActiveFilter = activeAppScope !== "your-apps"
+              || activeOtherApp !== ""
+              || activeCategory !== "all"
+              || activeStatus !== "all"
+              || activeSort !== "category"
+              || searchQuery.length > 0;
+            if (packs.length > 0) {
+              resultsBar.hidden = false;
+              const shownInstalledBytes = primaryFiltered
+                .filter((p) => p.state === "installed")
+                .reduce((sum, p) => sum + packTotalBytes(p), 0);
+              summaryEl.textContent = "Showing " + primaryFiltered.length + " of " + scopePacks.length + " "
+                + (scopePacks.length === 1 ? "pack" : "packs")
+                + " (" + formatBytes(shownInstalledBytes) + " installed)";
+              resetBtn.hidden = !hasActiveFilter;
+            } else {
+              resultsBar.hidden = true;
+              resetBtn.hidden = true;
+            }
 
-              if (primary.length === 0) {
-                const empty = document.createElement("div");
-                empty.className = "empty-state";
-                empty.textContent = "No packs match your current filters.";
-                groupsContainer.appendChild(empty);
+            if (primaryFiltered.length === 0) {
+              const empty = document.createElement("div");
+              empty.className = "empty-state";
+              if (activeAppScope === "shared") {
+                empty.textContent = "No shared core packs match your current filters.";
+              } else if (activeAppScope.startsWith("app:")) {
+                const targetApp = activeAppScope.slice(4);
+                empty.textContent = hasActiveFilter
+                  ? "No " + appLabel(targetApp) + " packs match your current filters."
+                  : "No packs are currently assigned to " + appLabel(targetApp) + ".";
               } else {
-                groupByCategory(primary, groupsContainer);
+                empty.textContent = "No packs match your current filters.";
               }
+              groupsContainer.appendChild(empty);
+            } else {
+              renderCollection(primaryFiltered, groupsContainer, activeAppScope, true);
+            }
 
+            updateToggleGroupsButton();
+
+            if (activeAppScope === "your-apps") {
+              const optionalOther = packs.filter((p) => p.isForInstalledApp === false && matchesSecondaryFilters(p));
               if (optionalOther.length > 0) {
                 otherShelf.hidden = false;
                 $("other-apps-meta").textContent = optionalOther.length + " optional "
                   + (optionalOther.length === 1 ? "pack" : "packs") + " for apps not installed on this computer.";
-                groupByCategory(optionalOther, otherContainer);
+                renderCollection(optionalOther, otherContainer, "other-apps", false);
               } else {
                 otherShelf.hidden = true;
               }
-            } else if (activeAppScope === "shared") {
-              otherShelf.hidden = true;
-              const shared = filtered.filter((p) => Boolean(p.isSharedCore));
-              if (shared.length === 0) {
-                const empty = document.createElement("div");
-                empty.className = "empty-state";
-                empty.textContent = "No shared core packs match your current filters.";
-                groupsContainer.appendChild(empty);
-              } else {
-                groupByCategory(shared, groupsContainer);
-              }
-            } else if (activeAppScope.startsWith("app:")) {
-              otherShelf.hidden = true;
-              const targetApp = activeAppScope.slice(4).toLowerCase();
-              const scoped = filtered.filter((p) => Array.isArray(p.usedBy) && p.usedBy.some((a) => String(a).toLowerCase() === targetApp));
-              if (scoped.length === 0) {
-                const empty = document.createElement("div");
-                empty.className = "empty-state";
-                empty.textContent = "No packs are currently assigned to " + appLabel(targetApp) + ".";
-                groupsContainer.appendChild(empty);
-              } else {
-                groupByCategory(scoped, groupsContainer);
-              }
             } else {
               otherShelf.hidden = true;
-              if (filtered.length === 0) {
-                const empty = document.createElement("div");
-                empty.className = "empty-state";
-                empty.textContent = "No packs match your current filters.";
-                groupsContainer.appendChild(empty);
-              } else {
-                groupByCategory(filtered, groupsContainer);
-              }
             }
           }
 
@@ -3195,13 +3548,37 @@ internal static class DashboardAssets
               refreshAll().then(() => showToast("Refreshed Node status.")).catch((e) => showToast(e.message, true));
             });
 
-            // Pack filters
+            // Pack filters & sorting
             $("pack-status-select").addEventListener("change", (e) => {
               activeStatus = e.target.value || "all";
               if (state) renderPacks(state);
             });
+            $("pack-sort-select").addEventListener("change", (e) => {
+              activeSort = e.target.value || "category";
+              if (state) renderPacks(state);
+            });
             $("pack-search-input").addEventListener("input", (e) => {
               searchQuery = e.target.value.trim();
+              if (state) renderPacks(state);
+            });
+            $("pack-reset-filters-btn").addEventListener("click", () => {
+              activeAppScope = "your-apps";
+              activeOtherApp = "";
+              activeCategory = "all";
+              activeStatus = "all";
+              activeSort = "category";
+              searchQuery = "";
+              $("pack-status-select").value = "all";
+              $("pack-sort-select").value = "category";
+              $("pack-search-input").value = "";
+              if (state) renderPacks(state);
+            });
+            $("pack-toggle-groups-btn").addEventListener("click", () => {
+              const allCollapsed = renderedGroupKeys.length > 0 && renderedGroupKeys.every((k) => collapsedGroups.has(k));
+              renderedGroupKeys.forEach((k) => {
+                if (allCollapsed) collapsedGroups.delete(k);
+                else collapsedGroups.add(k);
+              });
               if (state) renderPacks(state);
             });
             $("other-apps-shelf").addEventListener("toggle", (e) => {
