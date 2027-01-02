@@ -1767,6 +1767,236 @@ public sealed class MigrationSnapshotTests : IDisposable
     }
 
     [Fact]
+    public async Task Rollback_with_stateDir_equal_to_dataDir_and_wildcard_globs_preserves_migration_journal_across_crash()
+    {
+        var sharedRoot = Path.Combine(root, "sec5-state-equals-data");
+        Directory.CreateDirectory(sharedRoot);
+        var paths = new MigrationPaths(Data: sharedRoot, State: sharedRoot, Logs: sharedRoot);
+
+        var notePath = Path.Combine(sharedRoot, "note.md");
+        var lockPath = Path.Combine(sharedRoot, "migration.lock");
+        await File.WriteAllTextAsync(notePath, "ORIGINAL-CLEAN-NOTE\n");
+        await File.WriteAllTextAsync(lockPath, "active-lock");
+
+        var contract = new StorageContract
+        {
+            App = "study",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [],
+            NoteFormatVersion = 2,
+            BackupGlobs = ["**"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        var journalPath = MigrationSnapshot.JournalPath(paths.State);
+        var journalExistedDuringRollback = false;
+
+        var crashEx = await Assert.ThrowsAsync<MigrationFailpointException>(() =>
+            MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+            {
+                App = "study",
+                Paths = paths,
+                Contract = contract,
+                FromVersion = "0.9.7",
+                ToVersion = "0.9.8",
+                ForceStreamingFallback = true,
+                OnFailpoint = (fp, _) =>
+                {
+                    if (fp == FailpointBarrier.DuringRollbackCopy)
+                    {
+                        journalExistedDuringRollback = File.Exists(journalPath);
+                        throw new MigrationFailpointException(fp);
+                    }
+                    return Task.CompletedTask;
+                },
+                MigrateAsync = async (ctx, ct) =>
+                {
+                    await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "CORRUPTED-HALF-MIGRATED-DATA", ct);
+                    Directory.CreateDirectory(Path.Combine(ctx.DataDir, "indexes"));
+                    await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "indexes", "new.idx"), "junk", ct);
+                    throw new InvalidOperationException("simulated migration failure");
+                },
+            }));
+
+        Assert.Equal(FailpointBarrier.DuringRollbackCopy, crashEx.Failpoint);
+        Assert.True(journalExistedDuringRollback, "Rollback cleanup must NEVER delete migration-journal.json when stateDir == dataDir.");
+        Assert.True(File.Exists(journalPath), "migration-journal.json must survive crash mid-rollback when stateDir == dataDir.");
+        Assert.True(File.Exists(lockPath), "migration.lock must survive rollback cleanup.");
+
+        var recovered = await MigrationSnapshot.RecoverPendingMigrationOnBootAsync(new RecoverPendingMigrationOptions
+        {
+            App = "study",
+            Paths = paths,
+            ForceStreamingFallback = true,
+        });
+
+        Assert.NotEqual(MigrationRecoveryOutcome.None, recovered.Outcome);
+        Assert.Equal("ORIGINAL-CLEAN-NOTE\n", await File.ReadAllTextAsync(notePath));
+        Assert.False(File.Exists(Path.Combine(sharedRoot, "indexes", "new.idx")));
+        Assert.False(Directory.Exists(Path.Combine(sharedRoot, "indexes")));
+        Assert.True(File.Exists(journalPath));
+        Assert.True(File.Exists(lockPath));
+
+        // Also verify nested stateDir/logsDir inside dataDir are protected!
+        var nestedRoot = Path.Combine(root, "sec5-nested-state-dir");
+        var nestedPaths = new MigrationPaths(
+            Data: nestedRoot,
+            State: Path.Combine(nestedRoot, "state"),
+            Logs: Path.Combine(nestedRoot, "logs"));
+        Directory.CreateDirectory(nestedPaths.Data);
+        Directory.CreateDirectory(nestedPaths.State);
+        Directory.CreateDirectory(nestedPaths.Logs);
+        await File.WriteAllTextAsync(Path.Combine(nestedPaths.Data, "note.md"), "NESTED-ORIGINAL\n");
+
+        var nestedRes = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "study",
+            Paths = nestedPaths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            ForceStreamingFallback = true,
+            MigrateAsync = async (ctx, ct) =>
+            {
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "NESTED-CORRUPT", ct);
+                throw new InvalidOperationException("nested failure");
+            },
+        });
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, nestedRes.Outcome);
+        Assert.Equal("NESTED-ORIGINAL\n", await File.ReadAllTextAsync(Path.Combine(nestedPaths.Data, "note.md")));
+        Assert.True(File.Exists(MigrationSnapshot.JournalPath(nestedPaths.State)));
+        Assert.NotNull(nestedRes.RollbackLogPath);
+        Assert.True(File.Exists(nestedRes.RollbackLogPath!));
+    }
+
+    [Fact]
+    public async Task PreMigrationInventory_removes_new_files_outside_backupGlobs_and_preserves_empty_dirs_and_unmanaged_files()
+    {
+        var paths = MakePaths("sec5-pre-inventory");
+        var dbPath = Path.Combine(paths.Data, "study.sqlite");
+        CreateSampleWalDb(dbPath, 1, (1, "Original"));
+
+        Directory.CreateDirectory(Path.Combine(paths.Data, "library"));
+        Directory.CreateDirectory(Path.Combine(paths.Data, "notes", "empty-notebook"));
+        Directory.CreateDirectory(Path.Combine(paths.Data, "unmanaged"));
+        await File.WriteAllTextAsync(Path.Combine(paths.Data, "library", "personal.restoring"), "keep-restoring\n");
+        await File.WriteAllTextAsync(Path.Combine(paths.Data, "notes", "note1.md"), "original note\n");
+        await File.WriteAllTextAsync(Path.Combine(paths.Data, "unmanaged", "keep.txt"), "pre-existing unmanaged\n");
+
+        var contract = new StorageContract
+        {
+            App = "study",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [new StorageContractSqliteDatabase("study.sqlite", 2)],
+            NoteFormatVersion = 2,
+            BackupGlobs = ["library/**", "notes/**"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        var result = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "study",
+            Paths = paths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            ForceStreamingFallback = true,
+            MigrateAsync = async (ctx, ct) =>
+            {
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "notes", "note1.md"), "CORRUPTED", ct);
+                Directory.Delete(Path.Combine(ctx.DataDir, "notes", "empty-notebook"));
+                Directory.CreateDirectory(Path.Combine(ctx.DataDir, "indexes"));
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "indexes", "new.idx"), "leaked-outside-globs", ct);
+                Directory.CreateDirectory(Path.Combine(ctx.DataDir, "new-empty-outside"));
+                throw new InvalidOperationException("migration blew up after creating files outside backupGlobs");
+            },
+        });
+
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, result.Outcome);
+        Assert.NotNull(result.Manifest.PreMigrationInventory);
+        Assert.Contains("notes/empty-notebook", result.Manifest.PreMigrationInventory!.Dirs);
+        Assert.Contains("unmanaged/keep.txt", result.Manifest.PreMigrationInventory.Files);
+
+        // Wire round-trip validation of preMigrationInventory
+        var manifestRaw = await File.ReadAllTextAsync(MigrationSnapshot.ManifestPath(result.SnapshotDir));
+        var parsedManifest = SnapshotManifest.ParseJson(manifestRaw);
+        Assert.Equal(result.Manifest.PreMigrationInventory.Files, parsedManifest.PreMigrationInventory!.Files);
+        Assert.Equal(result.Manifest.PreMigrationInventory.Dirs, parsedManifest.PreMigrationInventory.Dirs);
+
+        // Newly created files/dirs OUTSIDE backupGlobs MUST be removed on rollback.
+        Assert.False(File.Exists(Path.Combine(paths.Data, "indexes", "new.idx")));
+        Assert.False(Directory.Exists(Path.Combine(paths.Data, "indexes")));
+        Assert.False(Directory.Exists(Path.Combine(paths.Data, "new-empty-outside")));
+
+        // Pre-existing empty dirs, unmanaged files, and .restoring user files MUST be preserved!
+        Assert.True(Directory.Exists(Path.Combine(paths.Data, "notes", "empty-notebook")));
+        Assert.Equal("pre-existing unmanaged\n", await File.ReadAllTextAsync(Path.Combine(paths.Data, "unmanaged", "keep.txt")));
+        Assert.Equal("keep-restoring\n", await File.ReadAllTextAsync(Path.Combine(paths.Data, "library", "personal.restoring")));
+        Assert.Equal("original note\n", await File.ReadAllTextAsync(Path.Combine(paths.Data, "notes", "note1.md")));
+    }
+
+    [Fact]
+    public async Task RunGuardedMigrationAsync_supersedes_prior_rolled_back_journal_for_different_target_version()
+    {
+        var paths = MakePaths("sec6-supersede-rolled-back");
+        Directory.CreateDirectory(paths.Data);
+        await File.WriteAllTextAsync(Path.Combine(paths.Data, "settings.json"), "{\"v\":1}\n");
+
+        var contract = new StorageContract
+        {
+            App = "node",
+            DataSchemaVersion = 2,
+            SqliteDatabases = [],
+            NoteFormatVersion = 0,
+            BackupGlobs = ["settings.json"],
+            ExcludeGlobs = [".backups/**"],
+        };
+
+        // 0.9.7 -> 0.9.8 fails and rolls back (BootFailureCount = 1).
+        var fail098 = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "node",
+            Paths = paths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            MigrateAsync = (_, _) => throw new InvalidOperationException("0.9.8 broken"),
+        });
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, fail098.Outcome);
+
+        // Retrying the SAME broken 0.9.8 escalates to AutoFallbackPrev (BootFailureCount = 2).
+        var retry098 = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "node",
+            Paths = paths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.8",
+            MigrateAsync = (_, _) => Task.CompletedTask,
+        });
+        Assert.Equal(GuardedMigrationOutcome.AutoFallbackPrev, retry098.Outcome);
+
+        // A NEW fixed release 0.9.9 supersedes 0.9.8's rolled_back journal and commits cleanly!
+        var migrated099 = false;
+        var fix099 = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+        {
+            App = "node",
+            Paths = paths,
+            Contract = contract,
+            FromVersion = "0.9.7",
+            ToVersion = "0.9.9",
+            MigrateAsync = async (ctx, ct) =>
+            {
+                migrated099 = true;
+                await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "settings.json"), "{\"v\":2}\n", ct);
+            },
+        });
+        Assert.True(migrated099);
+        Assert.Equal(GuardedMigrationOutcome.Committed, fix099.Outcome);
+        Assert.Equal("{\"v\":2}\n", await File.ReadAllTextAsync(Path.Combine(paths.Data, "settings.json")));
+    }
+
+    [Fact]
     public void Windows_TrySetWindowsSparse_toggles_sparse_attribute_cleanly()
     {
         if (!OperatingSystem.IsWindows()) return;

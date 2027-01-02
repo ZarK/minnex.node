@@ -284,6 +284,12 @@ public sealed class CreateMigrationSnapshotOptions
     /// <summary>Optional explicit snapshot directory name inside <c>.backups/</c>.</summary>
     public string? SnapshotName { get; init; }
 
+    /// <summary>Optional app state directory (<c>paths.state</c>); protected from snapshots and rollback cleanup when located at or under <see cref="DataDir"/>.</summary>
+    public string? StateDir { get; init; }
+
+    /// <summary>Optional app logs directory (<c>paths.logs</c>); protected from snapshots and rollback cleanup when located at or under <see cref="DataDir"/>.</summary>
+    public string? LogsDir { get; init; }
+
     /// <summary>Optional callback invoked in Phase A to close active DB pools and workers before WAL truncate.</summary>
     public Func<CancellationToken, Task>? CloseConnectionsAsync { get; init; }
 
@@ -357,6 +363,12 @@ public sealed class RestoreMigrationSnapshotOptions
 
     /// <summary>Optional storage contract used to remove newly created or renamed managed files not present in <c>snapshot-manifest.json</c> (falls back to <see cref="SnapshotManifest.Contract"/>).</summary>
     public StorageContract? Contract { get; init; }
+
+    /// <summary>Optional app state directory (<c>paths.state</c>); protected from rollback cleanup when located at or under <see cref="DataDir"/>.</summary>
+    public string? StateDir { get; init; }
+
+    /// <summary>Optional app logs directory (<c>paths.logs</c>); protected from rollback cleanup when located at or under <see cref="DataDir"/>.</summary>
+    public string? LogsDir { get; init; }
 
     /// <summary>Optional custom SQLite verification delegate (defaults to built-in <c>PRAGMA quick_check</c> up to <see cref="SqliteFullQuickCheckThresholdBytes"/> and on streaming-copy, or fast read-only schema check above threshold on CoW clones when <c>sqliteMeta</c> is verified).</summary>
     public SqliteVerifyDelegate? VerifySqliteDatabase { get; init; }
@@ -951,7 +963,8 @@ public static partial class MigrationSnapshot
 
         ThrowIfCancelled(cancellationToken);
 
-        var targets = StorageContract.ResolveBackupTargets(options.DataDir, contract);
+        var targets = StorageContract.ResolveBackupTargets(options.DataDir, contract, options.StateDir, options.LogsDir, options.App);
+        var preMigrationInventory = StorageContract.CapturePreMigrationInventory(options.DataDir, contract, options.StateDir, options.LogsDir, options.App);
         var totalBytes = targets.Sum(t => t.SizeBytes);
         var maxSingleFileBytes = targets.Count == 0 ? 0L : targets.Max(t => t.SizeBytes);
         var backupsDir = BackupsDir(options.DataDir);
@@ -978,6 +991,7 @@ public static partial class MigrationSnapshot
             options.DataDir,
             contract,
             targets,
+            preMigrationInventory,
             options.FromVersion,
             options.ToVersion,
             snapshotName,
@@ -1073,11 +1087,18 @@ public static partial class MigrationSnapshot
         // Sweep ONLY transaction-owned staging under .backups/.tx-restore (never touch user files by suffix!).
         TrySweepTxRestoreDirectory(backupsDir, options.FsOps);
 
-        // Whole-state rollback: remove any managed files created or renamed after the snapshot was taken,
-        // and prune newly created empty subdirectories that were not part of the snapshot.
-        if (effectiveContract is not null)
+        // Whole-state rollback: prefer manifest.PreMigrationInventory (removing newly created non-excluded
+        // files and directories even outside backupGlobs while preserving pre-existing empty directories,
+        // untouched non-backed-up files, .backups/**, and internal migration-journal/lock paths); fall back
+        // to contract-scoped cleanup only for legacy manifests lacking preMigrationInventory.
+        var protectedFilter = new StorageContract.ProtectedPathFilter(options.DataDir, options.StateDir, options.LogsDir, manifest.App);
+        if (manifest.PreMigrationInventory is { } inventory)
         {
-            RemoveExtraManagedFilesBeforeRestore(options.DataDir, effectiveContract, manifest, options.FsOps);
+            RemoveExtraneousFromInventory(options.DataDir, inventory, effectiveContract, manifest, protectedFilter, options.FsOps);
+        }
+        else if (effectiveContract is not null)
+        {
+            RemoveExtraManagedFilesBeforeRestore(options.DataDir, effectiveContract, manifest, protectedFilter, options.FsOps);
         }
 
         DurableFileIO.EnsureDirectory(txRestoreDir, options.FsOps);
@@ -1275,7 +1296,17 @@ public static partial class MigrationSnapshot
         ThrowIfCancelled(cancellationToken);
 
         // Never overwrite an active uncommitted migration journal; recover it first.
+        // If a prior rolled_back journal belongs to a DIFFERENT target version (e.g. broken 0.9.8 rolled back
+        // and now fixed 0.9.9 runs), supersede it so future releases are never permanently bricked.
         var existingJournal = await MigrationJournal.ReadAsync(journalFile, cancellationToken).ConfigureAwait(false);
+        if (existingJournal is not null
+            && existingJournal.Phase == MigrationPhase.RolledBack
+            && !string.Equals(existingJournal.ToVersion, options.ToVersion, StringComparison.Ordinal))
+        {
+            AcknowledgeRolledBackMigration(options.Paths.State, options.FsOps);
+            existingJournal = null;
+        }
+
         if (existingJournal is not null && existingJournal.Phase != MigrationPhase.Committed)
         {
             var recovered = await RecoverPendingMigrationOnBootAsync(
@@ -1323,7 +1354,8 @@ public static partial class MigrationSnapshot
 
         ThrowIfCancelled(cancellationToken);
 
-        var targets = StorageContract.ResolveBackupTargets(options.Paths.Data, contract);
+        var targets = StorageContract.ResolveBackupTargets(options.Paths.Data, contract, options.Paths.State, options.Paths.Logs, options.App);
+        var preMigrationInventory = StorageContract.CapturePreMigrationInventory(options.Paths.Data, contract, options.Paths.State, options.Paths.Logs, options.App);
         var totalBytes = targets.Sum(t => t.SizeBytes);
         var maxSingleFileBytes = targets.Count == 0 ? 0L : targets.Max(t => t.SizeBytes);
 
@@ -1408,6 +1440,7 @@ public static partial class MigrationSnapshot
                 options.Paths.Data,
                 contract,
                 targets,
+                preMigrationInventory,
                 options.FromVersion,
                 options.ToVersion,
                 snapshotName,
@@ -1519,6 +1552,8 @@ public static partial class MigrationSnapshot
                     DataDir = options.Paths.Data,
                     SnapshotDir = snapshotBuild.SnapshotDir,
                     Contract = contract,
+                    StateDir = options.Paths.State,
+                    LogsDir = options.Paths.Logs,
                     VerifySqliteDatabase = options.VerifySqliteDatabase,
                     OnFailpoint = options.OnFailpoint,
                     ForceStreamingFallback = options.ForceStreamingFallback,
@@ -1678,6 +1713,8 @@ public static partial class MigrationSnapshot
                 DataDir = options.Paths.Data,
                 SnapshotDir = snapshotFullPath,
                 Contract = options.Contract,
+                StateDir = options.Paths.State,
+                LogsDir = options.Paths.Logs,
                 VerifySqliteDatabase = options.VerifySqliteDatabase,
                 OnFailpoint = options.OnFailpoint,
                 ForceStreamingFallback = options.ForceStreamingFallback,
@@ -1974,6 +2011,7 @@ public static partial class MigrationSnapshot
         string dataDir,
         StorageContract contract,
         IReadOnlyList<ResolvedBackupTarget> targets,
+        SnapshotPreMigrationInventory preMigrationInventory,
         string fromVersion,
         string toVersion,
         string snapshotName,
@@ -2128,6 +2166,7 @@ public static partial class MigrationSnapshot
                 TotalBytes = totalBytes,
                 Files = manifestFiles,
                 Contract = contract,
+                PreMigrationInventory = preMigrationInventory,
             };
 
             await InvokeFailpointAsync(
@@ -2253,10 +2292,178 @@ public static partial class MigrationSnapshot
         }
     }
 
+    static void RemoveExtraneousFromInventory(
+        string dataDir,
+        SnapshotPreMigrationInventory inventory,
+        StorageContract? contract,
+        SnapshotManifest manifest,
+        StorageContract.ProtectedPathFilter protectedFilter,
+        MigrationFsOps? fsOps)
+    {
+        var excludeMatchers = (contract?.ExcludeGlobs ?? [])
+            .Select(StorageContract.CompileRelativeGlob)
+            .ToArray();
+        var sqliteSet = new HashSet<string>(
+            contract?.SqliteDatabases.Select(db => db.Path) ?? [],
+            StringComparer.Ordinal);
+        foreach (var entry in manifest.Files)
+        {
+            if (entry.Kind == SnapshotFileKind.Sqlite)
+            {
+                sqliteSet.Add(entry.RelativePath);
+            }
+        }
+
+        foreach (var dbRel in sqliteSet)
+        {
+            TryRemoveSqliteSidecars(CombineRelativePosix(dataDir, dbRel), fsOps);
+        }
+
+        var allowedFiles = new HashSet<string>(inventory.Files, StringComparer.Ordinal);
+        var allowedDirs = new HashSet<string>(inventory.Dirs, StringComparer.Ordinal);
+        foreach (var f in manifest.Files)
+        {
+            allowedFiles.Add(f.RelativePath);
+            var slash = f.RelativePath.LastIndexOf('/');
+            while (slash > 0)
+            {
+                var dir = f.RelativePath[..slash];
+                allowedDirs.Add(dir);
+                slash = dir.LastIndexOf('/');
+            }
+        }
+
+        foreach (var f in inventory.Files)
+        {
+            var slash = f.LastIndexOf('/');
+            while (slash > 0)
+            {
+                var dir = f[..slash];
+                allowedDirs.Add(dir);
+                slash = dir.LastIndexOf('/');
+            }
+        }
+
+        var rootFull = Path.GetFullPath(dataDir);
+        var dirsToSync = new HashSet<string>(StringComparer.Ordinal);
+        var extraneousDirs = new List<(string Rel, string Abs)>();
+
+        void Walk(string absDir, string relPrefix)
+        {
+            DirectoryInfo dirInfo;
+            FileSystemInfo[] entries;
+            try
+            {
+                dirInfo = new DirectoryInfo(absDir);
+                if (!dirInfo.Exists) return;
+                entries = dirInfo.GetFileSystemInfos();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+
+            foreach (var entry in entries)
+            {
+                if (entry.LinkTarget is not null || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+
+                var rel = relPrefix.Length == 0 ? entry.Name : $"{relPrefix}/{entry.Name}";
+
+                if (entry is DirectoryInfo subDir)
+                {
+                    if (protectedFilter.IsProtectedDir(rel)) continue;
+                    if (excludeMatchers.Any(m => m.IsMatch(rel) || m.IsMatch($"{rel}/"))) continue;
+                    Walk(subDir.FullName, rel);
+                    if (!allowedDirs.Contains(rel) && !protectedFilter.ContainsProtectedDescendant(rel))
+                    {
+                        extraneousDirs.Add((rel, subDir.FullName));
+                    }
+                    continue;
+                }
+
+                if (entry is not FileInfo fileInfo) continue;
+                if (protectedFilter.IsProtectedFile(rel)) continue;
+                if (StorageContract.IsTransientOrSidecar(rel, sqliteSet))
+                {
+                    DurableFileIO.DeleteFileIfExists(fileInfo.FullName, fsOps);
+                    continue;
+                }
+                if (excludeMatchers.Any(m => m.IsMatch(rel))) continue;
+
+                if (!allowedFiles.Contains(rel))
+                {
+                    DurableFileIO.DeleteFileIfExists(fileInfo.FullName, fsOps);
+                    var parent = Path.GetDirectoryName(fileInfo.FullName);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        dirsToSync.Add(parent);
+                    }
+                }
+            }
+        }
+
+        Walk(rootFull, "");
+
+        // Remove newly created directories deepest-first; pre-existing empty dirs in allowedDirs are preserved.
+        extraneousDirs.Sort((a, b) =>
+        {
+            var depthCmp = b.Rel.Count(c => c == '/').CompareTo(a.Rel.Count(c => c == '/'));
+            return depthCmp != 0 ? depthCmp : string.CompareOrdinal(a.Rel, b.Rel);
+        });
+
+        foreach (var (_, absDir) in extraneousDirs)
+        {
+            try
+            {
+                var dirInfo = new DirectoryInfo(absDir);
+                if (!dirInfo.Exists || dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (!Directory.EnumerateFileSystemEntries(absDir).Any())
+                {
+                    Directory.Delete(absDir, recursive: false);
+                    var parent = Path.GetDirectoryName(absDir);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        dirsToSync.Add(parent);
+                    }
+                    dirsToSync.Remove(absDir);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        // Re-ensure any pre-existing empty directories that the failed migration may have removed.
+        foreach (var dirRel in inventory.Dirs)
+        {
+            var absDir = CombineRelativePosix(dataDir, dirRel);
+            if (!Directory.Exists(absDir))
+            {
+                DurableFileIO.EnsureDirectory(absDir, fsOps);
+                var parent = Path.GetDirectoryName(absDir);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    dirsToSync.Add(parent);
+                }
+            }
+        }
+
+        foreach (var dir in dirsToSync.OrderByDescending(d => d.Length))
+        {
+            if (Directory.Exists(dir))
+            {
+                TrySyncDirectory(dir, fsOps);
+            }
+        }
+    }
+
     static void RemoveExtraManagedFilesBeforeRestore(
         string dataDir,
         StorageContract contract,
         SnapshotManifest manifest,
+        StorageContract.ProtectedPathFilter protectedFilter,
         MigrationFsOps? fsOps)
     {
         var manifestPaths = new HashSet<string>(manifest.Files.Select(f => f.RelativePath), StringComparer.Ordinal);
@@ -2279,6 +2486,7 @@ public static partial class MigrationSnapshot
         foreach (var target in currentTargets)
         {
             if (manifestPaths.Contains(target.RelativePath)) continue;
+            if (protectedFilter.IsProtectedFile(target.RelativePath)) continue;
 
             if (target.Kind == SnapshotFileKind.Sqlite)
             {
@@ -2304,7 +2512,7 @@ public static partial class MigrationSnapshot
         foreach (var relDir in prunableRelDirs.OrderByDescending(d => d.Length))
         {
             if (snapshotAncestorDirs.Contains(relDir)) continue;
-            if (relDir == BackupsDirName || relDir.StartsWith($"{BackupsDirName}/", StringComparison.Ordinal)) continue;
+            if (protectedFilter.IsProtectedDir(relDir) || protectedFilter.ContainsProtectedDescendant(relDir)) continue;
 
             var absDir = CombineRelativePosix(dataDir, relDir);
             try
