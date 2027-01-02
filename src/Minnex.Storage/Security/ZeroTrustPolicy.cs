@@ -152,6 +152,12 @@ public sealed class ZeroTrustPolicyException : Exception
         Status = status;
     }
 
+    /// <summary>Creates a policy validation or concurrency conflict exception with explicit HTTP status and code.</summary>
+    public ZeroTrustPolicyException(string message, string? field, int status, string code)
+        : this(message, field, code, status)
+    {
+    }
+
     /// <summary>Optional failing schema field path.</summary>
     public string? Field { get; }
 
@@ -785,8 +791,14 @@ public static partial class ZeroTrustPolicy
     static readonly HashSet<string> PolicyRootKeys = new(
         ["format", "policyVersion", "capabilities", "transport", "outboundPeers"], StringComparer.Ordinal);
 
+    static readonly HashSet<string> PolicyPatchRootKeys = new(
+        ["expectedPolicyVersion", "capabilities", "transport", "outboundPeers", "computerName"], StringComparer.Ordinal);
+
     static readonly HashSet<string> CapabilityKeys = new(
         ["runLocal", "sendCompute", "acceptCompute", "shareApps", "allowRemoteAdmin"], StringComparer.Ordinal);
+
+    static readonly HashSet<string> PolicyPatchCapabilityKeys = new(
+        ["sendCompute", "acceptCompute", "shareApps", "allowRemoteAdmin"], StringComparer.Ordinal);
 
     static readonly HashSet<string> SendComputeKeys = new(
         ["enabled", "localOnlyCategories"], StringComparer.Ordinal);
@@ -2204,6 +2216,297 @@ public static partial class ZeroTrustPolicy
         }
         var peerGen = ReadRequiredLong(obj, "peerGeneration", prefix);
         return new OutboundPeerPolicy(peerId, label, enabled, allowedApps, allowedCats, deniedCats, peerGen);
+    }
+
+    /// <summary>
+    /// Atomically merges a scoped partial patch object onto <paramref name="current"/> with fail-closed
+    /// unknown-key rejection at every level, optional <c>expectedPolicyVersion</c> optimistic concurrency checking
+    /// (<c>409 policy_version_conflict</c>), monotonic <c>ShareGeneration</c>/<c>PeerGeneration</c>/<c>PolicyVersion</c>,
+    /// and full <see cref="ValidateSecurityPolicy"/> verification.
+    /// </summary>
+    public static SecurityPolicy ApplyPatch(SecurityPolicy current, JsonObject? patchObj)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        if (patchObj is null)
+            throw new ZeroTrustPolicyException("Security policy patch object is required.");
+
+        RejectUnknownKeys(patchObj, PolicyPatchRootKeys, "patch");
+
+        if (patchObj.TryGetPropertyValue("computerName", out var cnNode)
+            && cnNode is not null
+            && cnNode.GetValueKind() != JsonValueKind.Null)
+        {
+            if (cnNode is not JsonValue cnVal || cnVal.GetValueKind() != JsonValueKind.String)
+                throw new ZeroTrustPolicyException("computerName must be a string or null.", "computerName");
+            var trimmedName = cnVal.GetValue<string>().Trim();
+            if (trimmedName.Length == 0 || trimmedName.Length > 120 || trimmedName.Any(char.IsControl))
+            {
+                throw new ZeroTrustPolicyException(
+                    "computerName must be between 1 and 120 characters and must not contain control characters.",
+                    "computerName");
+            }
+        }
+
+        int? expectedPolicyVersion = null;
+        if (patchObj.TryGetPropertyValue("expectedPolicyVersion", out var expectedNode))
+        {
+            if (expectedNode is not JsonValue ev || ev.GetValueKind() != JsonValueKind.Number || !ev.TryGetValue<int>(out var parsedExpected))
+                throw new ZeroTrustPolicyException("expectedPolicyVersion must be an integer.", "expectedPolicyVersion");
+            if (parsedExpected < 1)
+                throw new ZeroTrustPolicyException("expectedPolicyVersion must be >= 1.", "expectedPolicyVersion");
+            expectedPolicyVersion = parsedExpected;
+        }
+
+        var sendCompute = current.Capabilities.SendCompute;
+        var acceptCompute = current.Capabilities.AcceptCompute;
+        IReadOnlyDictionary<string, ShareAppEntry> shareApps = current.Capabilities.ShareApps;
+        var allowRemoteAdmin = current.Capabilities.AllowRemoteAdmin;
+
+        if (patchObj.TryGetPropertyValue("capabilities", out var rawCaps))
+        {
+            if (rawCaps is not JsonObject capsObj)
+                throw new ZeroTrustPolicyException("capabilities must be an object.", "capabilities");
+            RejectUnknownKeys(capsObj, PolicyPatchCapabilityKeys, "capabilities");
+
+            if (capsObj.TryGetPropertyValue("sendCompute", out var rawSend))
+            {
+                if (rawSend is not JsonObject sendObj)
+                    throw new ZeroTrustPolicyException("capabilities.sendCompute must be an object.", "capabilities.sendCompute");
+                RejectUnknownKeys(sendObj, SendComputeKeys, "capabilities.sendCompute");
+                var enabled = sendObj.ContainsKey("enabled")
+                    ? ReadRequiredBool(sendObj, "enabled", "capabilities.sendCompute")
+                    : sendCompute.Enabled;
+                var localOnly = sendObj.ContainsKey("localOnlyCategories")
+                    ? ReadUniqueStringArray(sendObj, "localOnlyCategories", "capabilities.sendCompute", DataCategories.IsValid, "must be a canonical data category")
+                    : sendCompute.LocalOnlyCategories;
+                sendCompute = new SendComputeCapability(enabled, localOnly);
+            }
+
+            if (capsObj.TryGetPropertyValue("acceptCompute", out var rawAccept))
+            {
+                if (rawAccept is not JsonObject acceptObj)
+                    throw new ZeroTrustPolicyException("capabilities.acceptCompute must be an object.", "capabilities.acceptCompute");
+                RejectUnknownKeys(acceptObj, AcceptComputeKeys, "capabilities.acceptCompute");
+                var enabled = acceptObj.ContainsKey("enabled")
+                    ? ReadRequiredBool(acceptObj, "enabled", "capabilities.acceptCompute")
+                    : acceptCompute.Enabled;
+                var allowedApps = acceptObj.ContainsKey("allowedApps")
+                    ? ScopeAllowList.FromJson(acceptObj["allowedApps"], "capabilities.acceptCompute.allowedApps", IsValidAppId, "must be a valid app id")
+                    : acceptCompute.AllowedApps;
+                var allowedCats = acceptObj.ContainsKey("allowedDataCategories")
+                    ? ScopeAllowList.FromJson(acceptObj["allowedDataCategories"], "capabilities.acceptCompute.allowedDataCategories", DataCategories.IsValid, "must be a canonical data category")
+                    : acceptCompute.AllowedDataCategories;
+                acceptCompute = new AcceptComputeCapability(enabled, allowedApps, allowedCats);
+            }
+
+            if (capsObj.TryGetPropertyValue("shareApps", out var rawShares))
+            {
+                if (rawShares is not JsonObject shareObj)
+                    throw new ZeroTrustPolicyException("capabilities.shareApps must be an object.", "capabilities.shareApps");
+                var nextShares = new Dictionary<string, ShareAppEntry>(current.Capabilities.ShareApps, StringComparer.Ordinal);
+                foreach (var (key, value) in shareObj)
+                {
+                    if (!IsValidShareKey(key))
+                        throw new ZeroTrustPolicyException($"Invalid shareApps key '{key}'.", $"capabilities.shareApps.{key}");
+
+                    if (value is null || value.GetValueKind() == JsonValueKind.Null)
+                    {
+                        nextShares.Remove(key);
+                        continue;
+                    }
+
+                    if (value is not JsonObject entryObj)
+                        throw new ZeroTrustPolicyException($"capabilities.shareApps.{key} must be an object or null.", $"capabilities.shareApps.{key}");
+
+                    RejectUnknownKeys(entryObj, ShareAppEntryKeys, $"capabilities.shareApps.{key}");
+                    var enabled = ReadRequiredBool(entryObj, "enabled", $"capabilities.shareApps.{key}");
+                    var app = ReadRequiredString(entryObj, "app", $"capabilities.shareApps.{key}");
+                    var libraryId = ReadOptionalString(entryObj, "libraryId", $"capabilities.shareApps.{key}");
+                    var allowEdits = ReadRequiredBool(entryObj, "allowEdits", $"capabilities.shareApps.{key}");
+
+                    current.Capabilities.ShareApps.TryGetValue(key, out var prevEntry);
+                    long shareGen;
+                    if (entryObj.TryGetPropertyValue("shareGeneration", out var sgNode) && sgNode is not null && sgNode.GetValueKind() != JsonValueKind.Null)
+                    {
+                        shareGen = ReadRequiredLong(entryObj, "shareGeneration", $"capabilities.shareApps.{key}");
+                        if (shareGen < 1)
+                            throw new ZeroTrustPolicyException($"shareGeneration must be >= 1 in shareApps['{key}'].", $"capabilities.shareApps.{key}.shareGeneration");
+                    }
+                    else
+                    {
+                        shareGen = prevEntry?.ShareGeneration ?? 1;
+                    }
+
+                    if (prevEntry is not null)
+                    {
+                        if (prevEntry.Enabled != enabled || prevEntry.AllowEdits != allowEdits)
+                        {
+                            if (shareGen <= prevEntry.ShareGeneration)
+                                shareGen = prevEntry.ShareGeneration + 1;
+                        }
+                        else if (shareGen < prevEntry.ShareGeneration)
+                        {
+                            shareGen = prevEntry.ShareGeneration;
+                        }
+                    }
+
+                    nextShares[key] = new ShareAppEntry(enabled, app, libraryId, allowEdits, shareGen);
+                }
+                shareApps = nextShares;
+            }
+
+            if (capsObj.TryGetPropertyValue("allowRemoteAdmin", out var rawAdmin))
+            {
+                if (rawAdmin is not JsonObject adminObj)
+                    throw new ZeroTrustPolicyException("capabilities.allowRemoteAdmin must be an object.", "capabilities.allowRemoteAdmin");
+                RejectUnknownKeys(adminObj, ["enabled"], "capabilities.allowRemoteAdmin");
+                allowRemoteAdmin = new AllowRemoteAdminCapability(ReadRequiredBool(adminObj, "enabled", "capabilities.allowRemoteAdmin"));
+            }
+        }
+
+        var transport = current.Transport;
+        if (patchObj.TryGetPropertyValue("transport", out var rawTransport))
+        {
+            if (rawTransport is not JsonObject transportObj)
+                throw new ZeroTrustPolicyException("transport must be an object.", "transport");
+            RejectUnknownKeys(transportObj, TransportKeys, "transport");
+
+            var reqHttps = transport.RequireHttps;
+            if (transportObj.ContainsKey("requireHttps"))
+            {
+                reqHttps = ReadRequiredBool(transportObj, "requireHttps", "transport");
+                if (!reqHttps)
+                    throw new ZeroTrustPolicyException("transport.requireHttps must be true.", "transport.requireHttps", "https_required");
+            }
+
+            var tsEnabled = transportObj.ContainsKey("tailscaleEnabled")
+                ? ReadRequiredBool(transportObj, "tailscaleEnabled", "transport")
+                : transport.TailscaleEnabled;
+            var tsOnly = transportObj.ContainsKey("tailscaleOnly")
+                ? ReadRequiredBool(transportObj, "tailscaleOnly", "transport")
+                : transport.TailscaleOnly;
+            var bindAddr = transportObj.ContainsKey("bindAddress")
+                ? ReadOptionalString(transportObj, "bindAddress", "transport")
+                : transport.BindAddress;
+            var port = transportObj.ContainsKey("port")
+                ? ReadOptionalInt(transportObj, "port", "transport")
+                : transport.Port;
+            var certPath = transportObj.ContainsKey("tlsCertPath")
+                ? ReadOptionalString(transportObj, "tlsCertPath", "transport")
+                : transport.TlsCertPath;
+            var keyPath = transportObj.ContainsKey("tlsKeyPath")
+                ? ReadOptionalString(transportObj, "tlsKeyPath", "transport")
+                : transport.TlsKeyPath;
+
+            transport = new SecurityTransportPolicy(reqHttps, tsEnabled, tsOnly, bindAddr, port, certPath, keyPath);
+        }
+
+        IReadOnlyDictionary<string, OutboundPeerPolicy> outboundPeers = current.OutboundPeers;
+        if (patchObj.TryGetPropertyValue("outboundPeers", out var rawPeers))
+        {
+            if (rawPeers is not JsonObject peersObj)
+                throw new ZeroTrustPolicyException("outboundPeers must be an object.", "outboundPeers");
+            var nextPeers = new Dictionary<string, OutboundPeerPolicy>(current.OutboundPeers, StringComparer.Ordinal);
+            foreach (var (peerKey, peerVal) in peersObj)
+            {
+                if (!IsValidPeerId(peerKey))
+                    throw new ZeroTrustPolicyException($"Invalid outboundPeer key '{peerKey}'.", $"outboundPeers.{peerKey}");
+
+                if (peerVal is null || peerVal.GetValueKind() == JsonValueKind.Null)
+                {
+                    nextPeers.Remove(peerKey);
+                    continue;
+                }
+
+                if (peerVal is not JsonObject peerObj)
+                    throw new ZeroTrustPolicyException($"outboundPeers.{peerKey} must be an object or null.", $"outboundPeers.{peerKey}");
+
+                var prefix = $"outboundPeers.{peerKey}";
+                RejectUnknownKeys(peerObj, OutboundPeerKeys, prefix);
+                var peerId = ReadRequiredString(peerObj, "peerId", prefix);
+                var label = ReadRequiredString(peerObj, "label", prefix);
+                var enabled = ReadRequiredBool(peerObj, "enabled", prefix);
+                var allowedApps = ScopeAllowList.FromJson(peerObj["allowedApps"], $"{prefix}.allowedApps", IsValidAppId, "must be a valid app id");
+                var allowedCats = ScopeAllowList.FromJson(peerObj["allowedDataCategories"], $"{prefix}.allowedDataCategories", DataCategories.IsValid, "must be a canonical data category");
+                IReadOnlyList<string>? deniedCats = null;
+                if (peerObj["deniedDataCategories"] is not null && peerObj["deniedDataCategories"]!.GetValueKind() != JsonValueKind.Null)
+                {
+                    deniedCats = ReadUniqueStringArray(peerObj, "deniedDataCategories", prefix, DataCategories.IsValid, "must be a canonical data category");
+                }
+
+                current.OutboundPeers.TryGetValue(peerKey, out var prevPeer);
+                long peerGen;
+                if (peerObj.TryGetPropertyValue("peerGeneration", out var pgNode) && pgNode is not null && pgNode.GetValueKind() != JsonValueKind.Null)
+                {
+                    peerGen = ReadRequiredLong(peerObj, "peerGeneration", prefix);
+                    if (peerGen < 1)
+                        throw new ZeroTrustPolicyException($"peerGeneration must be >= 1 on outboundPeer '{peerKey}'.", $"{prefix}.peerGeneration");
+                }
+                else
+                {
+                    peerGen = prevPeer?.PeerGeneration ?? 1;
+                }
+
+                if (prevPeer is not null)
+                {
+                    var permsChanged = prevPeer.Enabled != enabled
+                        || !prevPeer.AllowedApps.Equals(allowedApps)
+                        || !prevPeer.AllowedDataCategories.Equals(allowedCats)
+                        || !SameStringSet(prevPeer.DeniedDataCategories, deniedCats);
+                    if (permsChanged)
+                    {
+                        if (peerGen <= prevPeer.PeerGeneration)
+                            peerGen = prevPeer.PeerGeneration + 1;
+                    }
+                    else if (peerGen < prevPeer.PeerGeneration)
+                    {
+                        peerGen = prevPeer.PeerGeneration;
+                    }
+                }
+
+                nextPeers[peerKey] = new OutboundPeerPolicy(peerId, label, enabled, allowedApps, allowedCats, deniedCats, peerGen);
+            }
+            outboundPeers = nextPeers;
+        }
+
+        var nextVersion = current.PolicyVersion < int.MaxValue
+            ? current.PolicyVersion + 1
+            : throw new ZeroTrustPolicyException("policyVersion overflow.", "policyVersion");
+
+        var candidate = new SecurityPolicy(
+            Format: current.Format,
+            PolicyVersion: nextVersion,
+            Capabilities: new SecurityCapabilities(
+                RunLocal: current.Capabilities.RunLocal,
+                SendCompute: sendCompute,
+                AcceptCompute: acceptCompute,
+                ShareApps: shareApps,
+                AllowRemoteAdmin: allowRemoteAdmin),
+            Transport: transport,
+            OutboundPeers: outboundPeers);
+
+        candidate.Validate();
+
+        if (expectedPolicyVersion is { } expected && expected != current.PolicyVersion)
+        {
+            throw new ZeroTrustPolicyException(
+                $"Stale security policy version {expected}; current policyVersion is {current.PolicyVersion}.",
+                "expectedPolicyVersion",
+                409,
+                "policy_version_conflict");
+        }
+
+        return candidate;
+    }
+
+    static bool SameStringSet(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    {
+        var countA = a?.Count ?? 0;
+        var countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        if (countA == 0) return true;
+        var setA = new HashSet<string>(a!, StringComparer.Ordinal);
+        return setA.SetEquals(b!);
     }
 
     /// <summary>Serializes a <see cref="DeviceGrantsDocument"/> to canonical <c>minnex.device-grants/1</c> JSON.</summary>

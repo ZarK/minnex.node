@@ -248,6 +248,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
     /// <summary>
     /// Replaces the host's <c>minnex.security-policy/1</c> transactionally (Spec §9.4), enforcing
+    /// optimistic concurrency control against <see cref="CurrentPolicy"/> (<c>409 policy_version_conflict</c>),
     /// pre-flight validation, invite closure, active-stream cancellation, derived listener lifecycle,
     /// single atomic commit, and restriction fail-closed safety.
     /// </summary>
@@ -257,10 +258,49 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(requestedPolicy);
+        requestedPolicy.Validate();
         await _lifecycleGate.WaitAsync(ct);
         try
         {
+            var currentVersion = CurrentPolicy.PolicyVersion;
+            if (requestedPolicy.PolicyVersion != currentVersion)
+            {
+                throw new GatewayPolicyException(
+                    409,
+                    "policy_version_conflict",
+                    $"Stale security policy version {requestedPolicy.PolicyVersion}; current policyVersion is {currentVersion}.");
+            }
             return await ApplyPolicyTransactionLockedAsync(requestedPolicy, computerName, ct);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Atomically merges a scoped partial policy patch onto <see cref="CurrentPolicy"/> under <c>_lifecycleGate</c>
+    /// via <see cref="ZeroTrustPolicy.ApplyPatch"/> and executes the full zero-trust policy transaction
+    /// (invite closures, active-stream cancellation, derived HTTPS listener start/stop, fail-closed restriction safety,
+    /// and monotonic <c>PolicyVersion</c>).
+    /// </summary>
+    public async Task<SecurityPolicy> PatchPolicyAsync(
+        JsonObject patchBody,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(patchBody);
+        await _lifecycleGate.WaitAsync(ct);
+        try
+        {
+            var merged = ZeroTrustPolicy.ApplyPatch(CurrentPolicy, patchBody);
+            string? computerName = null;
+            if (patchBody.TryGetPropertyValue("computerName", out var cnNode)
+                && cnNode is not null
+                && cnNode.GetValueKind() != JsonValueKind.Null)
+            {
+                computerName = NetworkStateStore.ValidateComputerName(cnNode.GetValue<string>());
+            }
+            return await ApplyPolicyTransactionLockedAsync(merged, computerName, ct);
         }
         finally
         {
@@ -803,11 +843,21 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         var shares = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal);
         foreach (var (key, entry) in requested.Capabilities.ShareApps)
         {
-            if (previous.Capabilities.ShareApps.TryGetValue(key, out var prev)
-                && (prev.Enabled != entry.Enabled || prev.AllowEdits != entry.AllowEdits)
-                && entry.ShareGeneration <= prev.ShareGeneration)
+            if (previous.Capabilities.ShareApps.TryGetValue(key, out var prev))
             {
-                shares[key] = entry with { ShareGeneration = prev.ShareGeneration + 1 };
+                if ((prev.Enabled != entry.Enabled || prev.AllowEdits != entry.AllowEdits)
+                    && entry.ShareGeneration <= prev.ShareGeneration)
+                {
+                    shares[key] = entry with { ShareGeneration = prev.ShareGeneration + 1 };
+                }
+                else if (entry.ShareGeneration < prev.ShareGeneration)
+                {
+                    shares[key] = entry with { ShareGeneration = prev.ShareGeneration };
+                }
+                else
+                {
+                    shares[key] = entry;
+                }
             }
             else
             {
@@ -818,14 +868,24 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         var peers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal);
         foreach (var (peerId, entry) in requested.OutboundPeers)
         {
-            if (previous.OutboundPeers.TryGetValue(peerId, out var prev)
-                && (prev.Enabled != entry.Enabled
-                    || !prev.AllowedApps.Equals(entry.AllowedApps)
-                    || !prev.AllowedDataCategories.Equals(entry.AllowedDataCategories)
-                    || !SameStringSet(prev.DeniedDataCategories, entry.DeniedDataCategories))
-                && entry.PeerGeneration <= prev.PeerGeneration)
+            if (previous.OutboundPeers.TryGetValue(peerId, out var prev))
             {
-                peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration + 1 };
+                if ((prev.Enabled != entry.Enabled
+                        || !prev.AllowedApps.Equals(entry.AllowedApps)
+                        || !prev.AllowedDataCategories.Equals(entry.AllowedDataCategories)
+                        || !SameStringSet(prev.DeniedDataCategories, entry.DeniedDataCategories))
+                    && entry.PeerGeneration <= prev.PeerGeneration)
+                {
+                    peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration + 1 };
+                }
+                else if (entry.PeerGeneration < prev.PeerGeneration)
+                {
+                    peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration };
+                }
+                else
+                {
+                    peers[peerId] = entry;
+                }
             }
             else
             {
@@ -833,7 +893,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             }
         }
 
-        var nextVersion = Math.Max(previous.PolicyVersion + 1, requested.PolicyVersion);
+        var nextVersion = previous.PolicyVersion + 1;
         return requested with
         {
             PolicyVersion = nextVersion,

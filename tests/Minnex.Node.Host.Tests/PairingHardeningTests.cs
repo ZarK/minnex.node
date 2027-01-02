@@ -407,13 +407,18 @@ public class PairingHardeningTests
         var gateway = host.App.Services.GetRequiredService<NetworkGatewayService>();
 
         var policyOn = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1", sharedApps: ["photos"]);
+        Tjalve.Minnex.Storage.Security.SecurityPolicy appliedOn;
         using (var on = await host.Client.PutAsJsonAsync("/v1/network/policy", policyOn.ToJson(), NodeJson.Options))
+        {
             Assert.Equal(HttpStatusCode.OK, on.StatusCode);
+            appliedOn = Tjalve.Minnex.Storage.Security.SecurityPolicy.FromJson(await on.Content.ReadFromJsonAsync<JsonObject>());
+        }
         using (var pair = await host.Client.PostAsync("/v1/network/pair", new StringContent("{}", Encoding.UTF8, "application/json")))
             Assert.Equal(HttpStatusCode.OK, pair.StatusCode);
         Assert.True(gateway.Pairing.GetStatus().Active);
 
-        using (var off = await host.Client.PutAsJsonAsync("/v1/network/policy", TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1").ToJson(), NodeJson.Options))
+        var policyOff = TestStageOutputs.PolicyWith(bindAddress: "127.0.0.1") with { PolicyVersion = appliedOn.PolicyVersion };
+        using (var off = await host.Client.PutAsJsonAsync("/v1/network/policy", policyOff.ToJson(), NodeJson.Options))
             Assert.Equal(HttpStatusCode.OK, off.StatusCode);
         Assert.False(gateway.IsListening);
         Assert.False(gateway.KeepsResident);

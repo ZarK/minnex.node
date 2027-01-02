@@ -68,6 +68,49 @@ public sealed record BoundEndpointInfo
     public required string InterfaceKind { get; init; }
 }
 
+/// <summary>Optional scoped transport fields for <c>PATCH /v1/network/policy</c>.</summary>
+public sealed record SecurityTransportPatch(
+    bool? TailscaleEnabled = null,
+    bool? TailscaleOnly = null,
+    string? BindAddress = null,
+    bool ClearBindAddress = false,
+    int? Port = null,
+    bool ClearPort = false,
+    string? TlsCertPath = null,
+    string? TlsKeyPath = null,
+    bool ClearTls = false)
+{
+    /// <summary>Serializes the explicitly specified transport patch fields to JSON.</summary>
+    public JsonObject ToJson()
+    {
+        if (ClearBindAddress && BindAddress is not null)
+            throw new ArgumentException("Cannot specify both BindAddress and ClearBindAddress.");
+        if (ClearPort && Port is not null)
+            throw new ArgumentException("Cannot specify both Port and ClearPort.");
+        if (ClearTls && (TlsCertPath is not null || TlsKeyPath is not null))
+            throw new ArgumentException("Cannot specify both TlsCertPath/TlsKeyPath and ClearTls.");
+
+        var obj = new JsonObject();
+        if (TailscaleEnabled is { } tsEnabled) obj["tailscaleEnabled"] = tsEnabled;
+        if (TailscaleOnly is { } tsOnly) obj["tailscaleOnly"] = tsOnly;
+        if (ClearBindAddress) obj["bindAddress"] = null;
+        else if (BindAddress is not null) obj["bindAddress"] = BindAddress;
+        if (ClearPort) obj["port"] = null;
+        else if (Port is { } port) obj["port"] = port;
+        if (ClearTls)
+        {
+            obj["tlsCertPath"] = null;
+            obj["tlsKeyPath"] = null;
+        }
+        else
+        {
+            if (TlsCertPath is not null) obj["tlsCertPath"] = TlsCertPath;
+            if (TlsKeyPath is not null) obj["tlsKeyPath"] = TlsKeyPath;
+        }
+        return obj;
+    }
+}
+
 public sealed partial class NodeApi
 {
     /// <summary>Reads the host's canonical zero-trust policy (<c>GET /v1/network/policy</c>).</summary>
@@ -83,6 +126,70 @@ public sealed partial class NodeApi
         ArgumentNullException.ThrowIfNull(policy);
         var json = await SendJsonAsync<JsonObject>(HttpMethod.Put, "/v1/network/policy", null, null, Json(policy.ToJson()), 200, ct).ConfigureAwait(false);
         return SecurityPolicy.FromJson(json);
+    }
+
+    /// <summary>Atomically merges a scoped partial patch onto the host's zero-trust policy (<c>PATCH /v1/network/policy</c>).</summary>
+    public async Task<SecurityPolicy> PatchPolicyAsync(JsonObject patch, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+        var json = await SendJsonAsync<JsonObject>(HttpMethod.Patch, "/v1/network/policy", null, null, Json(patch), 200, ct).ConfigureAwait(false);
+        return SecurityPolicy.FromJson(json);
+    }
+
+    /// <summary>Atomically merges a scoped partial patch onto the host's zero-trust policy (<c>PATCH /v1/network/policy</c>).</summary>
+    public Task<SecurityPolicy> PatchNetworkPolicyAsync(JsonObject patch, CancellationToken ct = default) =>
+        PatchPolicyAsync(patch, ct);
+
+    /// <summary>
+    /// Atomically updates or removes a single <c>capabilities.shareApps[shareKey]</c> entry (and optional transport
+    /// or computerName fields) via <c>PATCH /v1/network/policy</c> without touching any other app shares or capabilities.
+    /// Pass <c>entry: null</c> to remove <paramref name="shareKey"/> from <c>capabilities.shareApps</c>.
+    /// </summary>
+    public Task<SecurityPolicy> PatchAppShareAsync(
+        string shareKey,
+        ShareAppEntry? entry,
+        SecurityTransportPatch? transport = null,
+        string? computerName = null,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(shareKey);
+
+        JsonNode? entryNode = null;
+        if (entry is not null)
+        {
+            var entryObj = new JsonObject
+            {
+                ["enabled"] = entry.Enabled,
+                ["app"] = entry.App,
+                ["libraryId"] = entry.LibraryId,
+                ["allowEdits"] = entry.AllowEdits,
+                ["shareGeneration"] = entry.ShareGeneration,
+            };
+            entryNode = entryObj;
+        }
+
+        var patch = new JsonObject
+        {
+            ["capabilities"] = new JsonObject
+            {
+                ["shareApps"] = new JsonObject
+                {
+                    [shareKey] = entryNode,
+                },
+            },
+        };
+
+        if (transport is not null)
+        {
+            var transportJson = transport.ToJson();
+            if (transportJson.Count > 0)
+                patch["transport"] = transportJson;
+        }
+
+        if (computerName is not null)
+            patch["computerName"] = computerName;
+
+        return PatchPolicyAsync(patch, ct);
     }
 
     /// <summary>Opens a scoped pairing invite via <c>POST /v1/network/pair</c>.</summary>

@@ -585,30 +585,32 @@ public static class PoolEndpoints
             SystemMemoryBytes: systemMemoryBytes);
 
         var view = pool.UpsertPeer(config);
-        // Enable outbound sendCompute (0 inbound ports!) and record conservative default peer privacy policy.
+        // Enable outbound sendCompute (0 inbound ports!) and record conservative default peer privacy policy atomically.
         if (gateway is not null)
         {
-            var cur = gateway.CurrentPolicy;
-            var peers = new Dictionary<string, Tjalve.Minnex.Storage.Security.OutboundPeerPolicy>(cur.OutboundPeers, StringComparer.Ordinal)
+            var nextPeerGen = gateway.CurrentPolicy.OutboundPeers.TryGetValue(config.Id, out var prevP)
+                ? prevP.PeerGeneration + 1
+                : 1;
+            var peerPatch = new JsonObject
             {
-                [config.Id] = new Tjalve.Minnex.Storage.Security.OutboundPeerPolicy(
-                    PeerId: config.Id,
-                    Label: config.Name,
-                    Enabled: true,
-                    AllowedApps: Tjalve.Minnex.Storage.Security.ScopeAllowList.Of(["photos"]),
-                    AllowedDataCategories: Tjalve.Minnex.Storage.Security.ScopeAllowList.Of([Tjalve.Minnex.Storage.Security.DataCategories.MediaVision]),
-                    DeniedDataCategories: null,
-                    PeerGeneration: cur.OutboundPeers.TryGetValue(config.Id, out var prevP) ? prevP.PeerGeneration + 1 : 1),
-            };
-            var next = cur with
-            {
-                Capabilities = cur.Capabilities with
+                ["capabilities"] = new JsonObject
                 {
-                    SendCompute = cur.Capabilities.SendCompute with { Enabled = true },
+                    ["sendCompute"] = new JsonObject { ["enabled"] = true },
                 },
-                OutboundPeers = peers,
+                ["outboundPeers"] = new JsonObject
+                {
+                    [config.Id] = new JsonObject
+                    {
+                        ["peerId"] = config.Id,
+                        ["label"] = config.Name,
+                        ["enabled"] = true,
+                        ["allowedApps"] = new JsonArray("photos"),
+                        ["allowedDataCategories"] = new JsonArray(Tjalve.Minnex.Storage.Security.DataCategories.MediaVision),
+                        ["peerGeneration"] = nextPeerGen,
+                    },
+                },
             };
-            await gateway.UpdatePolicyAsync(next, ct: ct);
+            await gateway.PatchPolicyAsync(peerPatch, ct: ct);
         }
         return view;
     }
