@@ -65,7 +65,7 @@
   <!-- Node decodes the pictures of image calls with libvips, as Minnex Photos does: NetVips (MIT) and NetVips.Native (libvips, LGPL-3.0-or-later, a separate native library beside minnex-node). The runtime decodes no files. -->
   <ItemGroup>
     <PackageReference Include="NetVips" Version="3.2.0" />
-    <PackageReference Include="NetVips.Native" Version="8.18.3" />
+    <PackageReference Include="NetVips.Native" Version="8.18.8" />
   </ItemGroup>
 
 </Project>
