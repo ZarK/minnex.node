@@ -914,6 +914,278 @@ public sealed class ZeroTrustHardeningTests
         Assert.Equal("model_mismatch", mismatchEx.Code);
     }
 
+    // ----------------------------------------------------------------------------------------------------
+    // 8. QUBE regression tests: #2 live %25, #3 TOCTOU stream disable, #4 fail-closed restriction on save
+    //    error, #5 Scope 2 rapid toggle/pause anti-resurrection, #6 .ts.net leak, #7 outbound privacy cancel
+    // ----------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Qube_findings_2_3_4_6_live_percent25_toctou_stream_failclosed_restriction_and_no_tsnet_leak()
+    {
+        await using var scratch = new ScratchHost();
+
+        var appToken = "photos-tok-" + Guid.NewGuid().ToString("N");
+        var appTokenFile = Path.Combine(scratch.Paths.State, "photos.token");
+        await File.WriteAllTextAsync(appTokenFile, appToken);
+
+        var upBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        upBuilder.Configuration.Sources.Clear();
+        upBuilder.Logging.ClearProviders();
+        upBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var upstream = upBuilder.Build();
+        upstream.MapGet("/api/notes/{name}", (string name) => Results.Json(new { ok = true, name }));
+        upstream.MapGet("/events", async (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
+            await ctx.Response.WriteAsync("data: tick\n\n", ctx.RequestAborted);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            await Task.Delay(TimeSpan.FromSeconds(10), ctx.RequestAborted);
+        });
+        await upstream.StartAsync();
+
+        await File.WriteAllTextAsync(Path.Combine(scratch.Paths.Apps, "photos.json"), new JsonObject
+        {
+            ["format"] = "minnex.app/1",
+            ["app"] = "photos",
+            ["name"] = "Minnex Photos",
+            ["kind"] = "app",
+            ["version"] = "1.0.0",
+            ["executable"] = Path.Combine(scratch.Paths.State, "minnex-photos"),
+            ["running"] = new JsonObject
+            {
+                ["pid"] = Environment.ProcessId,
+                ["startedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                ["url"] = NodeTransports.ListenAddress(upstream),
+                ["tokenFile"] = appTokenFile,
+            },
+        }.ToJsonString());
+
+        var failSaves = false;
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+            bindAddress: "127.0.0.1",
+            tailscaleEnabled: true,
+            tailscaleOnly: false,
+            sharedApps: ["photos", "study"]);
+        settings.Save(scratch.Paths.Data);
+
+        await using var gateway = new NetworkGatewayService(
+            scratch.Paths,
+            settings,
+            mdnsPacketSink: _ => { },
+            tailscale: new FakeTailscaleCertProvider("workstation.tailnet.ts.net"),
+            saveSettings: (s, dir) =>
+            {
+                if (failSaves) throw new IOException("Simulated disk full.");
+                s.Save(dir);
+            });
+        await gateway.StartIfEnabledAsync();
+
+        try
+        {
+            var gwBase = $"https://127.0.0.1:{gateway.ListeningPort!.Value}";
+            var (_, viewerToken) = gateway.StateStore.AddDevice("Phone", DeviceKinds.MobileBrowser, [ApprovedGrantTemplate.AppView("photos")]);
+            using var gwClient = CreateGatewayHttpsClient();
+
+            // Finding #6: Explicit 127.0.0.1 bind with tailscaleEnabled=true MUST NOT leak unreachable .ts.net address!
+            var pairOpts = gateway.BuildPairingAddressOptions("photos", "inv_0123456789abcdef", "ABCD-EFGH");
+            Assert.NotEmpty(pairOpts);
+            Assert.All(pairOpts, opt =>
+            {
+                Assert.Equal("127.0.0.1", opt.Address);
+                Assert.DoesNotContain(".ts.net", opt.PairUrl, StringComparison.OrdinalIgnoreCase);
+            });
+
+            // Finding #2 (live Kestrel): Benign %25 filename succeeds end-to-end through GatewayServer!
+            using (var pctReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/api/notes/100%25-complete.md"))
+            {
+                pctReq.Headers.Add("Cookie", $"minnex_photos_gw={viewerToken}");
+                using var pctResp = await gwClient.SendAsync(pctReq);
+                Assert.Equal(HttpStatusCode.OK, pctResp.StatusCode);
+            }
+
+            // Finding #3: Policy MUST be published BEFORE share token cancellation fires (zero TOCTOU window)!
+            var shareToken = gateway.CancellationHub.ShareToken("photos");
+            bool? policyEnabledWhenCancelFired = null;
+            using var cancelReg = shareToken.Token.Register(() =>
+            {
+                policyEnabledWhenCancelFired = gateway.CurrentPolicy.Capabilities.ShareApps["photos"].Enabled;
+            });
+
+            // Finding #4: Disabling photos while study stays on AND saveSettings throws IOException MUST stay fail-closed!
+            failSaves = true;
+            var cur = gateway.CurrentPolicy;
+            var disablePhotos = cur with
+            {
+                Capabilities = cur.Capabilities with
+                {
+                    ShareApps = new Dictionary<string, ShareAppEntry>(cur.Capabilities.ShareApps, StringComparer.Ordinal)
+                    {
+                        ["photos"] = cur.Capabilities.ShareApps["photos"] with { Enabled = false },
+                    },
+                },
+            };
+            await Assert.ThrowsAsync<IOException>(() => gateway.UpdatePolicyAsync(disablePhotos));
+
+            // Finding #3 verified: when cancellation fired, CurrentPolicy already had photos.Enabled == false!
+            Assert.Equal(false, policyEnabledWhenCancelFired);
+
+            // Finding #4 verified: photos MUST remain disabled in live memory (never reverted on save failure)!
+            Assert.False(gateway.CurrentPolicy.Capabilities.ShareApps["photos"].Enabled);
+            using (var blockedReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/api/notes/100%25-complete.md"))
+            {
+                blockedReq.Headers.Add("Cookie", $"minnex_photos_gw={viewerToken}");
+                using var blockedResp = await gwClient.SendAsync(blockedReq);
+                Assert.Equal(HttpStatusCode.Forbidden, blockedResp.StatusCode);
+                Assert.Equal("app_sharing_disabled", (string?)(await blockedResp.Content.ReadFromJsonAsync<JsonObject>())?["error"]?["code"]);
+            }
+        }
+        finally
+        {
+            await upstream.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Qube_finding5_and_7_scope2_rapid_toggle_anti_resurrection_and_outbound_privacy_tightening_cancellation()
+    {
+        await using var scratch = new ScratchHost();
+        var engine = new BlockingValidEngine();
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(sendCompute: true);
+        settings.SecurityPolicy = settings.SecurityPolicy with
+        {
+            OutboundPeers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal)
+            {
+                ["peer_deny"] = new(
+                    "peer_deny", "Gaming Desktop", Enabled: true,
+                    ScopeAllowList.Of(["photos"]),
+                    ScopeAllowList.Of([DataCategories.MediaVision]),
+                    DeniedDataCategories: null, PeerGeneration: 1),
+            },
+        };
+        settings.Save(scratch.Paths.Data);
+
+        var peerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerCanceledTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerClient = new GuardedScriptedPeerClient(async (peer, req, _, ct) =>
+        {
+            peerStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                peerCanceledTcs.TrySetResult(false);
+                return SimpleValidEngine.MakeValidResponse(req, peer.Id);
+            }
+            catch (OperationCanceledException)
+            {
+                peerCanceledTcs.TrySetResult(true);
+                throw;
+            }
+        });
+
+        await using var gateway = new NetworkGatewayService(scratch.Paths, settings, mdnsPacketSink: _ => { }, tailscale: NoTailscaleProvider.Instance);
+        var pause = new PauseControl();
+        using var pool = new ComputePoolManager(
+            scratch.Paths.State,
+            engine,
+            gateway,
+            pause,
+            () => [],
+            peerClient: peerClient);
+
+        // Finding #5A: Rapid SetLocalWorkerEnabled(false) -> SetLocalWorkerEnabled(true) while Job 2 waits on
+        // _localExecutionGate MUST prevent Job 2 from starting inference (generation anti-resurrection)!
+        var (j1Entered, releaseJ1) = engine.ArmBlock("s2-j1");
+        var t1 = pool.AnalyzeLocalAsync(new LibraryAnalyzeRequest([new LibraryAnalyzeItem("s2-j1", TinyImageBytes)], ["visual"]), false, CancellationToken.None);
+        await j1Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var t2 = pool.AnalyzeLocalAsync(new LibraryAnalyzeRequest([new LibraryAnalyzeItem("s2-j2", TinyImageBytes)], ["visual"]), false, CancellationToken.None);
+        await Task.Delay(80);
+        pool.SetLocalWorkerEnabled(false);
+        pool.SetLocalWorkerEnabled(true);
+        releaseJ1.SetResult();
+        await t1;
+
+        var ex2 = await Assert.ThrowsAsync<NodeFailure>(() => t2);
+        Assert.Equal(503, ex2.Status);
+        Assert.Equal("local_worker_disabled", ex2.Code);
+        Assert.Equal(0, engine.StartsFor("s2-j2"));
+
+        // Finding #5B: Rapid PauseIndefinitely() -> Resume() while Job 4 waits on _localExecutionGate MUST prevent resurrection!
+        var (j3Entered, releaseJ3) = engine.ArmBlock("s2-j3");
+        var t3 = pool.AnalyzeLocalAsync(new LibraryAnalyzeRequest([new LibraryAnalyzeItem("s2-j3", TinyImageBytes)], ["visual"]), false, CancellationToken.None);
+        await j3Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var t4 = pool.AnalyzeLocalAsync(new LibraryAnalyzeRequest([new LibraryAnalyzeItem("s2-j4", TinyImageBytes)], ["visual"]), false, CancellationToken.None);
+        await Task.Delay(80);
+        pool.Pause.PauseIndefinitely();
+        pool.Pause.Resume();
+        releaseJ3.SetResult();
+        await t3;
+
+        var ex4 = await Assert.ThrowsAsync<NodeFailure>(() => t4);
+        Assert.Equal(503, ex4.Status);
+        Assert.Equal("node_paused", ex4.Code);
+        Assert.Equal(0, engine.StartsFor("s2-j4"));
+
+        // Finding #7A: Tightening outboundPeers["peer_deny"].deniedDataCategories cancels in-flight peer transfer promptly!
+        pool.SetLocalWorkerEnabled(false);
+        pool.UpsertPeer(new PoolPeerConfig("peer_deny", "Gaming Desktop", "https://127.0.0.1:28999", "tok", InitialMsPerItem: 5));
+        var outboundRun = pool.AnalyzePoolAsync(new LibraryAnalyzeRequest(
+            [new LibraryAnalyzeItem("out-1", TinyImageBytes)], ["visual"], SourceApp: "photos", DataCategory: DataCategories.MediaVision));
+        await peerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var tightened = gateway.CurrentPolicy with
+        {
+            OutboundPeers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal)
+            {
+                ["peer_deny"] = gateway.CurrentPolicy.OutboundPeers["peer_deny"] with
+                {
+                    DeniedDataCategories = [DataCategories.MediaVision],
+                    // Deliberately keep peerGeneration == 1 to verify NormalizePolicyGenerations auto-bumps it!
+                },
+            },
+        };
+        var updatedPolicy = await gateway.UpdatePolicyAsync(tightened);
+        Assert.True(updatedPolicy.OutboundPeers["peer_deny"].PeerGeneration >= 2);
+        Assert.True(await peerCanceledTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(500)));
+        await Assert.ThrowsAsync<NodeFailure>(() => outboundRun);
+
+        // Finding #7B: Adding media_vision to sendCompute.localOnlyCategories also cancels all in-flight outbound peers!
+        var peerTokBefore = gateway.CancellationHub.OutboundPeerToken("peer_deny");
+        await gateway.UpdatePolicyAsync(gateway.CurrentPolicy with
+        {
+            Capabilities = gateway.CurrentPolicy.Capabilities with
+            {
+                SendCompute = new SendComputeCapability(true, [DataCategories.HealthMedical, DataCategories.MediaVision]),
+            },
+        });
+        Assert.True(peerTokBefore.Token.IsCancellationRequested);
+    }
+
+    sealed class FakeTailscaleCertProvider(string dnsName) : ITailscaleCertProvider
+    {
+        public (string DnsName, string CertPemPath, string KeyPemPath)? TryAcquireCertificate(string tlsDir)
+        {
+            Directory.CreateDirectory(tlsDir);
+            var certPath = Path.Combine(tlsDir, "fake-ts-cert.pem");
+            var keyPath = Path.Combine(tlsDir, "fake-ts-key.pem");
+            if (!File.Exists(certPath))
+            {
+                using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                var req = new System.Security.Cryptography.X509Certificates.CertificateRequest($"CN={dnsName}", ecdsa, HashAlgorithmName.SHA256);
+                var san = new System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder();
+                san.AddDnsName(dnsName);
+                req.CertificateExtensions.Add(san.Build());
+                using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(30));
+                File.WriteAllText(certPath, cert.ExportCertificatePem() + "\n");
+                File.WriteAllText(keyPath, ecdsa.ExportPkcs8PrivateKeyPem() + "\n");
+            }
+            return (dnsName, certPath, keyPath);
+        }
+    }
+
     static async Task AssertPortClosedAsync(int port)
     {
         using var tcp = new TcpClient();

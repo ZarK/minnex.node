@@ -554,12 +554,12 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             }
         }
 
-        // Step 2: Synchronously close matching invites and cancel active streams/jobs for any disabled/narrowed capabilities.
-        ApplyCapabilityRevocationSideEffects(previousPolicy, nextPolicy, shouldRun);
-
-        // Step 3: If derived listener should be OFF, stop synchronously and commit once!
+        // Step 2: If derived listener should be OFF, publish restricted policy BEFORE canceling tokens/streams
+        // so zero concurrent requests can read previousPolicy and bind to post-rotation tokens (Finding #3 / #4)!
         if (!shouldRun)
         {
+            lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+            ApplyCapabilityRevocationSideEffects(previousPolicy, nextPolicy, nextShouldRun: false);
             Pairing.CloseWindow();
             _cancellationHub.CancelAllInboundGateway();
             await StopGatewayLockedAsync();
@@ -567,20 +567,19 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             {
                 if (computerName is not null)
                     StateStore.CommitGatewayState(computerName: computerName);
-                lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
                 _saveSettings(_settings, _paths.Data);
                 _lastError = null;
                 return nextPolicy;
             }
             catch
             {
-                // Even if save fails on a restriction to OFF, keep the listener stopped (never restart broader listener).
+                // Even if save fails on a restriction to OFF, keep nextPolicy active and listener stopped!
                 _lastError = "settings_save_failed";
                 throw;
             }
         }
 
-        // Step 4: Listener should be ON. Check if a bind/rebind is required.
+        // Step 3: Listener should be ON. Check if a bind/rebind is required.
         var targetBindIp = IPAddress.Parse(bindRes!.BoundAddress!);
         var targetPort = nextPolicy.Transport.Port ?? StateStore.GatewayPort;
         var needsRestart = _gatewayApp is null
@@ -593,11 +592,14 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
         if (!needsRestart)
         {
+            // Publish nextPolicy BEFORE rotating/canceling tokens so no concurrent stream can see previousPolicy
+            // and bind to the new uncanceled generation token (QUBE Finding #3)!
+            lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+            ApplyCapabilityRevocationSideEffects(previousPolicy, nextPolicy, nextShouldRun: true);
             try
             {
                 if (computerName is not null)
                     StateStore.CommitGatewayState(computerName: computerName);
-                lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
                 _saveSettings(_settings, _paths.Data);
                 _lastError = null;
                 UpdateTailscaleMonitorLocked(nextPolicy);
@@ -605,10 +607,24 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             }
             catch
             {
-                lock (_settings.Gate) _settings.SecurityPolicy = previousPolicy;
+                // Finding 11 / QUBE Finding #4 fail-closed restriction safety: NEVER revert to broader previousPolicy
+                // when saveSettings fails during a restriction (e.g. disabling a share or tightening privacy)!
+                if (isRestriction)
+                {
+                    _lastError = "settings_save_failed";
+                }
+                else
+                {
+                    lock (_settings.Gate) _settings.SecurityPolicy = previousPolicy;
+                }
                 throw;
             }
         }
+
+        // Restart / rebind path: publish restricted policy first so no request slips in during teardown.
+        if (isRestriction)
+            lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
+        ApplyCapabilityRevocationSideEffects(previousPolicy, nextPolicy, nextShouldRun: true);
 
         var hadPreviousListener = _gatewayApp is not null;
         var previousBindIp = _listeningBindAddress is not null && IPAddress.TryParse(_listeningBindAddress, out var prevIp)
@@ -645,12 +661,17 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             if (started is not null)
                 await DisposeStartedListenerAsync(started);
 
-            _lastError = ex is GatewayPolicyException gpe ? gpe.Code : "rebind_failed";
+            _lastError = ex is GatewayPolicyException gpe
+                ? gpe.Code
+                : ex is IOException
+                    ? "settings_save_failed"
+                    : "rebind_failed";
 
             if (isRestriction)
             {
-                // Finding 11 restriction safety: NEVER restart the broader previous listener!
-                // Keep networking stopped (listening: false) with factual error.
+                // Finding 11 restriction safety: NEVER restart the broader previous listener or revert to previousPolicy!
+                // Keep restricted policy active and networking stopped (listening: false) with factual error.
+                lock (_settings.Gate) _settings.SecurityPolicy = nextPolicy;
                 throw;
             }
 
@@ -717,19 +738,45 @@ public sealed class NetworkGatewayService : IAsyncDisposable
                 inv.ApprovedGrants is not null && inv.ApprovedGrants.Any(g => g.Type == GrantTypes.AdminUpdate));
         }
 
-        // Cancel outbound peer transfers when sendCompute turns off or individual peer policies narrow/disable.
-        if (previous.Capabilities.SendCompute.Enabled && !next.Capabilities.SendCompute.Enabled)
+        // Cancel outbound peer transfers when sendCompute turns off, localOnlyCategories tightens,
+        // or any peer policy is removed, newly added as restricted/disabled, or tightened (QUBE Finding #7).
+        var localOnlyAdded = next.Capabilities.SendCompute.LocalOnlyCategories.Any(cat =>
+            !previous.Capabilities.SendCompute.LocalOnlyCategories.Contains(cat, StringComparer.Ordinal));
+        if ((previous.Capabilities.SendCompute.Enabled && !next.Capabilities.SendCompute.Enabled) || localOnlyAdded)
         {
             _cancellationHub.CancelAllOutboundPeers();
         }
         else
         {
-            foreach (var (peerId, prevPeer) in previous.OutboundPeers)
+            var allPeerIds = new HashSet<string>(previous.OutboundPeers.Keys, StringComparer.Ordinal);
+            foreach (var peerId in next.OutboundPeers.Keys)
+                allPeerIds.Add(peerId);
+
+            foreach (var peerId in allPeerIds)
             {
-                if (!next.OutboundPeers.TryGetValue(peerId, out var nextPeer)
-                    || !nextPeer.Enabled
-                    || !prevPeer.AllowedApps.Equals(nextPeer.AllowedApps)
+                var hadPrev = previous.OutboundPeers.TryGetValue(peerId, out var prevPeer);
+                var hasNext = next.OutboundPeers.TryGetValue(peerId, out var nextPeer);
+
+                if (!hasNext)
+                {
+                    // Peer policy removed -> cancel in-flight work.
+                    _cancellationHub.CancelAndRotateOutboundPeer(peerId);
+                }
+                else if (!hadPrev)
+                {
+                    // Peer policy newly introduced (could tighten over conservative default) -> cancel if disabled or carries restrictions.
+                    if (!nextPeer!.Enabled
+                        || (nextPeer.DeniedDataCategories is { Count: > 0 })
+                        || !nextPeer.AllowedApps.Allows("photos")
+                        || !nextPeer.AllowedDataCategories.Allows(DataCategories.MediaVision))
+                    {
+                        _cancellationHub.CancelAndRotateOutboundPeer(peerId);
+                    }
+                }
+                else if (!nextPeer!.Enabled
+                    || !prevPeer!.AllowedApps.Equals(nextPeer.AllowedApps)
                     || !prevPeer.AllowedDataCategories.Equals(nextPeer.AllowedDataCategories)
+                    || !SameStringSet(prevPeer.DeniedDataCategories, nextPeer.DeniedDataCategories)
                     || nextPeer.PeerGeneration != prevPeer.PeerGeneration)
                 {
                     _cancellationHub.CancelAndRotateOutboundPeer(peerId);
@@ -739,6 +786,16 @@ public sealed class NetworkGatewayService : IAsyncDisposable
 
         if (!nextShouldRun)
             Pairing.CloseWindow();
+    }
+
+    static bool SameStringSet(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    {
+        var countA = a?.Count ?? 0;
+        var countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        if (countA == 0) return true;
+        var setA = new HashSet<string>(a!, StringComparer.Ordinal);
+        return setA.SetEquals(b!);
     }
 
     static SecurityPolicy NormalizePolicyGenerations(SecurityPolicy previous, SecurityPolicy requested)
@@ -758,11 +815,30 @@ public sealed class NetworkGatewayService : IAsyncDisposable
             }
         }
 
+        var peers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal);
+        foreach (var (peerId, entry) in requested.OutboundPeers)
+        {
+            if (previous.OutboundPeers.TryGetValue(peerId, out var prev)
+                && (prev.Enabled != entry.Enabled
+                    || !prev.AllowedApps.Equals(entry.AllowedApps)
+                    || !prev.AllowedDataCategories.Equals(entry.AllowedDataCategories)
+                    || !SameStringSet(prev.DeniedDataCategories, entry.DeniedDataCategories))
+                && entry.PeerGeneration <= prev.PeerGeneration)
+            {
+                peers[peerId] = entry with { PeerGeneration = prev.PeerGeneration + 1 };
+            }
+            else
+            {
+                peers[peerId] = entry;
+            }
+        }
+
         var nextVersion = Math.Max(previous.PolicyVersion + 1, requested.PolicyVersion);
         return requested with
         {
             PolicyVersion = nextVersion,
             Capabilities = requested.Capabilities with { ShareApps = shares },
+            OutboundPeers = peers,
         };
     }
 
@@ -941,7 +1017,7 @@ public sealed class NetworkGatewayService : IAsyncDisposable
         var policy = CurrentPolicy;
         var isWildcardBind = _boundEndpoints.Any(e => string.Equals(e.InterfaceKind, "wildcard", StringComparison.Ordinal));
         var boundTailscale = _boundEndpoints.Any(e => string.Equals(e.InterfaceKind, "tailscale", StringComparison.Ordinal));
-        var includeTailscale = isWildcardBind || boundTailscale || policy.Transport.TailscaleEnabled || policy.Transport.TailscaleOnly;
+        var includeTailscale = boundTailscale || (isWildcardBind && (policy.Transport.TailscaleEnabled || policy.Transport.TailscaleOnly));
         var tailscaleDns = includeTailscale ? _tls?.TailscaleDnsName : null;
         var tailscaleHttpsTrusted = _tls?.TailscaleHttpsTrusted == true && !string.IsNullOrWhiteSpace(tailscaleDns);
         var localMdnsHost = isWildcardBind && !policy.Transport.TailscaleOnly ? _localMdnsHostName : null;

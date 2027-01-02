@@ -684,4 +684,206 @@ public class ZeroTrustPolicyConformanceTests
         Assert.False(ZeroTrustPolicy.IsValidPeerId("prototype"));
         Assert.False(ZeroTrustPolicy.IsValidShareKey("__proto__"));
     }
+
+    [Theory]
+    [InlineData("photos", "POST", "/api/app/runtime/shutdown")]
+    [InlineData("photos", "POST", "/api/app/library-folders")]
+    [InlineData("photos", "POST", "/api/app/apps/study/open")]
+    [InlineData("photos", "POST", "/api/app/about/updates/apply")]
+    [InlineData("photos", "GET", "/api/app/host/status")]
+    [InlineData("photos", "PUT", "/api/app/%25256eetwork/access")]
+    [InlineData("study", "POST", "/api/storage/clear-tile-cache")]
+    [InlineData("study", "POST", "/api/storage/delete-migration-backups")]
+    [InlineData("study", "PUT", "/api/storage/locations")]
+    [InlineData("study", "POST", "/api/app-updates/apply")]
+    [InlineData("study", "POST", "/api/apps/photos/open")]
+    public void Qube_finding1_all_photos_and_study_host_admin_routes_blocked_1to1_with_ts(string app, string method, string subPath)
+    {
+        var now = DateTimeOffset.Parse("2027-01-01T12:00:00Z", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        var policy = SecurityPolicy.CreateDefault() with
+        {
+            Capabilities = SecurityCapabilities.Default() with
+            {
+                ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    [app] = new(Enabled: true, App: app, LibraryId: null, AllowEdits: true, ShareGeneration: 1),
+                },
+            },
+        };
+        var device = new DeviceRecord(
+            Id: "dev_0123456789abcdef",
+            Label: "Tablet",
+            Kind: DeviceKinds.MobileBrowser,
+            TokenSha256: new string('a', 64),
+            Generation: 1,
+            MigrationState: MigrationStates.Explicit,
+            CreatedAt: now,
+            LastActiveAt: now,
+            Grants:
+            [
+                new DeviceGrant("grt_0000000000000001", GrantTypes.AppView, 1, now, Target: AppGrantTarget.ForApp(app)),
+                new DeviceGrant("grt_0000000000000002", GrantTypes.AppEdit, 1, now, Target: AppGrantTarget.ForApp(app)),
+            ]);
+
+        Assert.True(ZeroTrustPolicy.IsHostAdminPath(app, method, subPath));
+        var decision = ZeroTrustPolicy.AuthorizeInboundRequest(
+            new InboundAuthRequest(
+                AuthBoundary.Gateway, false, true, "https", false, false, "app-cookie", method, app, null, subPath),
+            policy, device, now);
+        Assert.False(decision.Allowed);
+        Assert.Equal(403, decision.Status);
+        Assert.Equal("device_scope_forbidden", decision.Code);
+    }
+
+    [Fact]
+    public void Qube_finding1_and_2_safe_method_parity_percent25_preservation_and_depth_limit()
+    {
+        var now = DateTimeOffset.Parse("2027-01-01T12:00:00Z", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        var policy = SecurityPolicy.CreateDefault() with
+        {
+            Capabilities = SecurityCapabilities.Default() with
+            {
+                ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: true, ShareGeneration: 1),
+                    ["study"] = new(Enabled: true, App: "study", LibraryId: null, AllowEdits: true, ShareGeneration: 1),
+                },
+            },
+        };
+        var device = new DeviceRecord(
+            Id: "dev_0123456789abcdef",
+            Label: "Tablet",
+            Kind: DeviceKinds.MobileBrowser,
+            TokenSha256: new string('a', 64),
+            Generation: 1,
+            MigrationState: MigrationStates.Explicit,
+            CreatedAt: now,
+            LastActiveAt: now,
+            Grants:
+            [
+                new DeviceGrant("grt_0000000000000001", GrantTypes.AppView, 1, now, Target: AppGrantTarget.ForApp("photos")),
+                new DeviceGrant("grt_0000000000000002", GrantTypes.AppView, 1, now, Target: AppGrantTarget.ForApp("study")),
+                new DeviceGrant("grt_0000000000000003", GrantTypes.AppEdit, 1, now, Target: AppGrantTarget.ForApp("photos")),
+            ]);
+
+        // Safe method parity with TS: Study GET /api/network/settings, Photos GET /api/app/apps & /api/app/library-folders
+        Assert.False(ZeroTrustPolicy.IsHostAdminPath("study", "GET", "/api/network/settings"));
+        Assert.True(ZeroTrustPolicy.AuthorizeInboundRequest(
+            new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "app-cookie", "GET", "study", null, "/api/network/settings"),
+            policy, device, now).Allowed);
+        Assert.False(ZeroTrustPolicy.IsHostAdminPath("photos", "GET", "/api/app/apps"));
+        Assert.False(ZeroTrustPolicy.IsHostAdminPath("photos", "GET", "/api/app/library-folders"));
+
+        // Benign encoded percent signs (%25) survive canonicalization (1:1 parity with TS #642)!
+        foreach (var validPath in new[] { "/api/notes/100%25-complete.md", "/api/notes/50%25%20off.md" })
+        {
+            Assert.True(ZeroTrustPolicy.TryNormalizeSubPath(validPath, out var canonical));
+            Assert.Contains("%", canonical, StringComparison.Ordinal);
+            Assert.False(ZeroTrustPolicy.IsHostAdminPath("study", "GET", validPath));
+            Assert.True(ZeroTrustPolicy.AuthorizeInboundRequest(
+                new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "app-cookie", "GET", "study", null, validPath),
+                policy, device, now).Allowed);
+        }
+
+        // Deeply nested (>3 passes), raw control chars in query/fragment, and double-encoded invalid UTF-8/NUL/backslash all fail closed!
+        foreach (var badPath in new[]
+        {
+            "/api/app/%252525256eetwork/access",
+            "/api/notes/ok?\0bad",
+            "/api/notes/ok#\r\nfoo",
+            "/api/app/network/access%",
+            "/api/%25c0%25af",
+            "/api/%2500",
+            "/api/%255c",
+        })
+        {
+            Assert.False(ZeroTrustPolicy.TryNormalizeSubPath(badPath, out _));
+            Assert.True(ZeroTrustPolicy.IsHostAdminPath("photos", "PUT", badPath));
+            var res = ZeroTrustPolicy.AuthorizeInboundRequest(
+                new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "app-cookie", "PUT", "photos", null, badPath),
+                policy, device, now);
+            Assert.False(res.Allowed);
+            Assert.Equal(400, res.Status);
+            Assert.Equal("invalid_input", res.Code);
+        }
+    }
+
+    [Fact]
+    public void Qube_finding8_9_10_secondary_ts_csharp_parity_invariants()
+    {
+        var now = DateTimeOffset.Parse("2027-01-01T12:00:00Z", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        var policy = SecurityPolicy.CreateDefault() with
+        {
+            Capabilities = SecurityCapabilities.Default() with
+            {
+                AcceptCompute = new AcceptComputeCapability(true, ScopeAllowList.Of(["photos"]), ScopeAllowList.Of([DataCategories.MediaVision])),
+                ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: true, ShareGeneration: 1),
+                },
+            },
+        };
+
+        // 8a: No-grant device sending POST /photos/api/albums returns 403 grant_missing (NOT edit_grant_required).
+        var noGrantDevice = new DeviceRecord(
+            Id: "dev_0123456789abcdef",
+            Label: "Viewer",
+            Kind: DeviceKinds.MobileBrowser,
+            TokenSha256: new string('a', 64),
+            Generation: 1,
+            MigrationState: MigrationStates.Explicit,
+            CreatedAt: now,
+            LastActiveAt: now,
+            Grants: []);
+        var postNoGrant = ZeroTrustPolicy.AuthorizeInboundRequest(
+            new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "app-cookie", "POST", "photos", null, "/api/albums"),
+            policy, noGrantDevice, now);
+        Assert.False(postNoGrant.Allowed);
+        Assert.Equal(403, postNoGrant.Status);
+        Assert.Equal("grant_missing", postNoGrant.Code);
+
+        // 8b: ComputeCookiesForDevice rejects unknown migrationState and generation < 1.
+        var appGrantedDevice = noGrantDevice with
+        {
+            Grants = [new DeviceGrant("grt_0000000000000001", GrantTypes.AppView, 1, now, Target: AppGrantTarget.ForApp("photos"))],
+        };
+        Assert.Empty(ZeroTrustPolicy.ComputeCookiesForDevice(appGrantedDevice with { MigrationState = "unknown-state" }, "photos", now));
+        Assert.Empty(ZeroTrustPolicy.ComputeCookiesForDevice(appGrantedDevice with { Generation = 0 }, "photos", now));
+        Assert.Single(ZeroTrustPolicy.ComputeCookiesForDevice(appGrantedDevice, "photos", now));
+
+        // 8c: ParseDeviceGrants & SerializeDeviceGrants reject duplicate device IDs.
+        var dupDoc = new DeviceGrantsDocument(ZeroTrustFormats.DeviceGrants, [appGrantedDevice, appGrantedDevice]);
+        Assert.Throws<ZeroTrustPolicyException>(() => dupDoc.ToJson());
+        var dupJson = new JsonObject
+        {
+            ["format"] = ZeroTrustFormats.DeviceGrants,
+            ["devices"] = new JsonArray { (JsonNode)appGrantedDevice.ToJson(true), (JsonNode)appGrantedDevice.ToJson(true) },
+        };
+        Assert.Throws<ZeroTrustPolicyException>(() => DeviceGrantsDocument.FromJson(dupJson));
+
+        // 9: Deterministic legacy grant ID matches TS SHA-256("minnex-legacy-migrate:{deviceId}:compute:submit") bit-for-bit!
+        var migrated = ZeroTrustPolicy.MigrateLegacyDeviceV1(new LegacyDeviceV1(
+            "dev_0123456789abcdef", "Gaming Desktop", DeviceKinds.Node, new string('a', 64), now, now));
+        var expectedDigest = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("minnex-legacy-migrate:dev_0123456789abcdef:compute:submit"));
+        var expectedGrantId = "grt_" + Convert.ToHexStringLower(expectedDigest.AsSpan(0, 8));
+        Assert.Equal(expectedGrantId, Assert.Single(migrated.Grants).GrantId);
+
+        // 10: /node/health & /node/v1/status allow GET/HEAD and deny POST/DELETE with 403 device_scope_forbidden!
+        Assert.True(ZeroTrustPolicy.AuthorizeInboundRequest(
+            new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "bearer", "GET", "node", null, "/health"),
+            policy, migrated, now).Allowed);
+        Assert.True(ZeroTrustPolicy.AuthorizeInboundRequest(
+            new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "bearer", "HEAD", "node", null, "/v1/status"),
+            policy, migrated, now).Allowed);
+        foreach (var badMethod in new[] { "POST", "PUT", "DELETE" })
+        {
+            var res = ZeroTrustPolicy.AuthorizeInboundRequest(
+                new InboundAuthRequest(AuthBoundary.Gateway, false, true, "https", false, false, "bearer", badMethod, "node", null, "/health"),
+                policy, migrated, now);
+            Assert.False(res.Allowed);
+            Assert.Equal(403, res.Status);
+            Assert.Equal("device_scope_forbidden", res.Code);
+        }
+    }
 }

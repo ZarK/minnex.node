@@ -820,30 +820,6 @@ public static partial class ZeroTrustPolicy
     static readonly HashSet<string> AdminGrantKeys = new(
         ["grantId", "type", "scope", "generation", "grantedAt", "grantedByInviteId", "expiresAt"], StringComparer.Ordinal);
 
-    static readonly string[] HostAdminPrefixes =
-    [
-        "/api/app/network",
-        "/api/app/setup",
-        "/api/app/pool",
-        "/api/app/controls",
-        "/api/app/updates",
-        "/api/app/admin",
-        "/api/app/host",
-        "/api/app/system",
-        "/api/app/settings/network",
-        "/api/app/settings/host",
-        "/api/network",
-        "/api/setup",
-        "/api/admin",
-        "/api/host",
-        "/api/system",
-        "/api/pool",
-        "/api/controls",
-        "/api/updates",
-        "/api/settings/network",
-        "/api/settings/host",
-    ];
-
     static readonly HashSet<string> ReservedObjectKeys = new(
         ["__proto__", "constructor", "prototype"], StringComparer.Ordinal);
 
@@ -1104,9 +1080,11 @@ public static partial class ZeroTrustPolicy
             return InboundAuthDecision.Allow(grantId: packGrant.GrantId, grantGeneration: packGrant.Generation);
         }
 
-        // Case C: Node Status / Health (/node/health, /node/v1/status)
-        if (string.Equals(subPath, "/health", StringComparison.Ordinal)
-            || string.Equals(subPath, "/v1/status", StringComparison.Ordinal))
+        // Case C: Node Status / Health (GET/HEAD /node/health, GET/HEAD /node/v1/status)
+        if ((string.Equals(ctx.Method, "GET", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ctx.Method, "HEAD", StringComparison.OrdinalIgnoreCase))
+            && (string.Equals(subPath, "/health", StringComparison.Ordinal)
+                || string.Equals(subPath, "/v1/status", StringComparison.Ordinal)))
         {
             if (!isBearer)
             {
@@ -1162,7 +1140,7 @@ public static partial class ZeroTrustPolicy
                     : $"Sharing is disabled for app '{ctx.App}'.");
         }
 
-        if (IsHostAdminPath(ctx.App, ctx.Method, ctx.SubPath))
+        if (IsHostAdminCanonicalPath(ctx.App, ctx.Method, ctx.SubPath ?? "/"))
         {
             return InboundAuthDecision.Deny(
                 403,
@@ -1174,6 +1152,18 @@ public static partial class ZeroTrustPolicy
         var editGrant = FindActiveGrant(device, now, g =>
             string.Equals(g.Type, GrantTypes.AppEdit, StringComparison.Ordinal)
             && GrantMatchesAppTarget(g.Target, ctx.App, ctx.LibraryId));
+        var viewGrant = FindActiveGrant(device, now, g =>
+            string.Equals(g.Type, GrantTypes.AppView, StringComparison.Ordinal)
+            && GrantMatchesAppTarget(g.Target, ctx.App, ctx.LibraryId))
+            ?? editGrant;
+
+        if (viewGrant is null && editGrant is null)
+        {
+            return InboundAuthDecision.Deny(
+                403,
+                "grant_missing",
+                $"This device is not authorized to open '{shareKey}'.");
+        }
 
         if (isMutation)
         {
@@ -1199,22 +1189,9 @@ public static partial class ZeroTrustPolicy
                 shareGeneration: shareEntry.ShareGeneration);
         }
 
-        var viewGrant = FindActiveGrant(device, now, g =>
-            string.Equals(g.Type, GrantTypes.AppView, StringComparison.Ordinal)
-            && GrantMatchesAppTarget(g.Target, ctx.App, ctx.LibraryId))
-            ?? editGrant;
-
-        if (viewGrant is null)
-        {
-            return InboundAuthDecision.Deny(
-                403,
-                "grant_missing",
-                $"This device is not authorized to open '{shareKey}'.");
-        }
-
         var effectiveMode = editGrant is not null && shareEntry.AllowEdits ? "edit" : "view";
         return InboundAuthDecision.Allow(
-            grantId: viewGrant.GrantId,
+            grantId: viewGrant!.GrantId,
             grantGeneration: viewGrant.Generation,
             grantMode: effectiveMode,
             shareKey: shareKey,
@@ -1442,6 +1419,12 @@ public static partial class ZeroTrustPolicy
         if (ShouldRunHttpsListener(previous) && !ShouldRunHttpsListener(next)) return true;
         if (previous.Capabilities.AcceptCompute.Enabled && !next.Capabilities.AcceptCompute.Enabled) return true;
         if (previous.Capabilities.AllowRemoteAdmin.Enabled && !next.Capabilities.AllowRemoteAdmin.Enabled) return true;
+        if (previous.Capabilities.SendCompute.Enabled && !next.Capabilities.SendCompute.Enabled) return true;
+        if (next.Capabilities.SendCompute.LocalOnlyCategories.Any(cat =>
+            !previous.Capabilities.SendCompute.LocalOnlyCategories.Contains(cat, StringComparer.Ordinal)))
+        {
+            return true;
+        }
 
         foreach (var (key, prevEntry) in previous.Capabilities.ShareApps)
         {
@@ -1450,6 +1433,20 @@ public static partial class ZeroTrustPolicy
                 return true;
             if (prevEntry.AllowEdits && !nextEntry.AllowEdits)
                 return true;
+        }
+
+        foreach (var (peerId, prevPeer) in previous.OutboundPeers)
+        {
+            if (!prevPeer.Enabled) continue;
+            if (!next.OutboundPeers.TryGetValue(peerId, out var nextPeer) || !nextPeer.Enabled)
+                return true;
+            if (nextPeer.DeniedDataCategories is { Count: > 0 }
+                && nextPeer.DeniedDataCategories.Any(c =>
+                    prevPeer.DeniedDataCategories is null
+                    || !prevPeer.DeniedDataCategories.Contains(c, StringComparer.Ordinal)))
+            {
+                return true;
+            }
         }
 
         if (!previous.Transport.TailscaleOnly && next.Transport.TailscaleOnly) return true;
@@ -1474,8 +1471,14 @@ public static partial class ZeroTrustPolicy
         if (!IsValidAppId(landingApp) || string.Equals(landingApp, "node", StringComparison.Ordinal))
             return [];
 
-        if (string.Equals(device.MigrationState, MigrationStates.LegacyPendingConfirmation, StringComparison.Ordinal))
+        if (device.Generation < 1)
             return [];
+
+        if (!string.Equals(device.MigrationState, MigrationStates.Explicit, StringComparison.Ordinal)
+            && !string.Equals(device.MigrationState, MigrationStates.LegacyMigrated, StringComparison.Ordinal))
+        {
+            return [];
+        }
 
         var hasSuiteGrant = false;
         var hasMatchingAppGrant = false;
@@ -1555,39 +1558,69 @@ public static partial class ZeroTrustPolicy
     }
 
     /// <summary>
-    /// Strictly canonicalizes a request sub-path: strips <c>#fragment</c> and <c>?query</c>, rejects raw or decoded
-    /// NUL/control characters, backslashes, or malformed percent-escapes, decodes <c>%XX</c> iteratively,
-    /// collapses repeated slashes, resolves <c>.</c> and <c>..</c> segments clamped at <c>/</c>, and strips trailing slashes.
+    /// Strictly canonicalizes a request sub-path with exact 1:1 parity to <c>@tjalve/minnex-desktop</c>:
+    /// rejects raw NUL/control characters before stripping <c>#fragment</c>/<c>?query</c>, rejects backslashes,
+    /// validates wire percent-encoding strictly on Pass 0, decodes contiguous <c>%XX</c> runs on Passes 1–2
+    /// (preserving benign literal <c>%</c> from <c>%25</c> while failing closed on invalid UTF-8, decoded control/backslash,
+    /// or residual <c>%XX</c> after 3 passes), collapses slashes, resolves <c>.</c>/<c>..</c> clamped at <c>/</c>,
+    /// and strips trailing slashes.
     /// </summary>
     public static bool TryNormalizeSubPath(string? rawSubPath, out string normalized)
     {
         normalized = "/";
-        if (string.IsNullOrEmpty(rawSubPath))
+        if (rawSubPath is null)
             return true;
 
-        var s = rawSubPath;
-        var hash = s.IndexOf('#');
-        if (hash >= 0) s = s[..hash];
-        var query = s.IndexOf('?');
-        if (query >= 0) s = s[..query];
-
-        if (ContainsDisallowedPathChars(s))
+        // Reject raw NUL or ASCII control characters anywhere in the input BEFORE stripping #fragment / ?query.
+        if (ContainsControlChar(rawSubPath))
             return false;
 
-        // Decode %XX iteratively (up to 2 passes or until stable) so double-encoding cannot smuggle slashes or admin segments.
-        for (var pass = 0; pass < 2; pass++)
+        var trimmed = rawSubPath.Trim();
+        var hash = trimmed.IndexOf('#');
+        if (hash >= 0) trimmed = trimmed[..hash];
+        var query = trimmed.IndexOf('?');
+        var rawPath = query >= 0 ? trimmed[..query] : trimmed;
+
+        if (ContainsControlOrBackslash(rawPath))
+            return false;
+        if (rawPath.Length == 0)
+            return true;
+
+        // Pass 0: validate wire percent-encoding strictly before decoding once.
+        if (HasMalformedPercent(rawPath))
+            return false;
+
+        var decoded = rawPath;
+        if (HasPercentEscape(decoded))
         {
-            if (!TryPercentDecode(s, out var decoded))
+            if (!TryDecodeAllPercentStrict(decoded, out decoded))
                 return false;
-            if (ContainsDisallowedPathChars(decoded))
+            if (ContainsControlOrBackslash(decoded))
                 return false;
-            if (string.Equals(decoded, s, StringComparison.Ordinal))
-                break;
-            s = decoded;
         }
 
+        // Passes 1..2: decode only contiguous %[0-9a-fA-F]{2} runs as strict UTF-8 so benign decoded
+        // literal "%" characters (e.g. "100%25-complete.md" -> "100%-complete.md") remain valid while
+        // multi-encoded bypasses (%2561, %2500, %255c, %25c0%25af) are caught and fail closed.
+        const int maxDecodePasses = 3;
+        for (var pass = 1; pass < maxDecodePasses; pass++)
+        {
+            if (!HasPercentEscape(decoded))
+                break;
+            if (!TryDecodePercentRunsStrict(decoded, out var next))
+                return false;
+            if (ContainsControlOrBackslash(next))
+                return false;
+            if (string.Equals(next, decoded, StringComparison.Ordinal))
+                break;
+            decoded = next;
+        }
+
+        if (HasPercentEscape(decoded) || ContainsControlOrBackslash(decoded))
+            return false;
+
         var segments = new List<string>();
-        foreach (var rawSeg in s.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var rawSeg in decoded.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
             if (rawSeg == ".")
                 continue;
@@ -1604,7 +1637,17 @@ public static partial class ZeroTrustPolicy
         return true;
     }
 
-    static bool ContainsDisallowedPathChars(string value)
+    static bool ContainsControlChar(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (ch <= 0x1F || ch == 0x7F)
+                return true;
+        }
+        return false;
+    }
+
+    static bool ContainsControlOrBackslash(string value)
     {
         foreach (var ch in value)
         {
@@ -1614,50 +1657,102 @@ public static partial class ZeroTrustPolicy
         return false;
     }
 
-    static bool TryPercentDecode(string input, out string decoded)
+    static bool HasMalformedPercent(string input)
+    {
+        for (var i = 0; i < input.Length; i++)
+        {
+            if (input[i] == '%')
+            {
+                if (i + 2 >= input.Length || HexDigit(input[i + 1]) < 0 || HexDigit(input[i + 2]) < 0)
+                    return true;
+                i += 2;
+            }
+        }
+        return false;
+    }
+
+    static bool HasPercentEscape(string input)
+    {
+        for (var i = 0; i + 2 < input.Length; i++)
+        {
+            if (input[i] == '%' && HexDigit(input[i + 1]) >= 0 && HexDigit(input[i + 2]) >= 0)
+                return true;
+        }
+        return false;
+    }
+
+    static bool TryDecodeAllPercentStrict(string input, out string decoded)
     {
         decoded = input;
         if (!input.Contains('%', StringComparison.Ordinal))
             return true;
 
-        var bytes = new List<byte>(input.Length);
-        var utf8Buf = new byte[4];
-        for (var i = 0; i < input.Length; i++)
+        var utf8Strict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var sb = new StringBuilder(input.Length);
+        var runBytes = new List<byte>();
+
+        for (var i = 0; i < input.Length;)
         {
-            var ch = input[i];
-            if (ch == '%')
+            if (input[i] == '%')
             {
-                if (i + 2 >= input.Length)
+                runBytes.Clear();
+                while (i + 2 < input.Length && input[i] == '%')
+                {
+                    var hi = HexDigit(input[i + 1]);
+                    var lo = HexDigit(input[i + 2]);
+                    if (hi < 0 || lo < 0)
+                        return false;
+                    runBytes.Add((byte)((hi << 4) | lo));
+                    i += 3;
+                }
+                if (i < input.Length && input[i] == '%')
                     return false;
-                var hi = HexDigit(input[i + 1]);
-                var lo = HexDigit(input[i + 2]);
-                if (hi < 0 || lo < 0)
-                    return false;
-                bytes.Add((byte)((hi << 4) | lo));
-                i += 2;
-            }
-            else if (ch < 0x80)
-            {
-                bytes.Add((byte)ch);
+                try { sb.Append(utf8Strict.GetString(runBytes.ToArray())); }
+                catch (DecoderFallbackException) { return false; }
             }
             else
             {
-                var written = Encoding.UTF8.GetBytes(input.AsSpan(i, 1), utf8Buf);
-                for (var j = 0; j < written; j++)
-                    bytes.Add(utf8Buf[j]);
+                sb.Append(input[i++]);
             }
         }
 
-        try
+        decoded = sb.ToString();
+        return true;
+    }
+
+    static bool TryDecodePercentRunsStrict(string input, out string decoded)
+    {
+        var utf8Strict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var sb = new StringBuilder(input.Length);
+        var runBytes = new List<byte>();
+
+        for (var i = 0; i < input.Length;)
         {
-            decoded = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
-                .GetString(bytes.ToArray());
-            return true;
+            if (input[i] == '%' && i + 2 < input.Length && HexDigit(input[i + 1]) >= 0 && HexDigit(input[i + 2]) >= 0)
+            {
+                runBytes.Clear();
+                while (i + 2 < input.Length && input[i] == '%' && HexDigit(input[i + 1]) >= 0 && HexDigit(input[i + 2]) >= 0)
+                {
+                    var hi = HexDigit(input[i + 1]);
+                    var lo = HexDigit(input[i + 2]);
+                    runBytes.Add((byte)((hi << 4) | lo));
+                    i += 3;
+                }
+                try { sb.Append(utf8Strict.GetString(runBytes.ToArray())); }
+                catch (DecoderFallbackException)
+                {
+                    decoded = input;
+                    return false;
+                }
+            }
+            else
+            {
+                sb.Append(input[i++]);
+            }
         }
-        catch (DecoderFallbackException)
-        {
-            return false;
-        }
+
+        decoded = sb.ToString();
+        return true;
     }
 
     static int HexDigit(char ch) => ch switch
@@ -1668,26 +1763,81 @@ public static partial class ZeroTrustPolicy
         _ => -1,
     };
 
-    /// <summary>Returns true when <paramref name="subPath"/> is a host-only administrative path forbidden to remote viewers.</summary>
+    static bool PathStartsWithSegment(string lowerPath, string lowerSegment) =>
+        string.Equals(lowerPath, lowerSegment, StringComparison.Ordinal)
+        || lowerPath.StartsWith(lowerSegment + "/", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Returns true when <c>(app, method, subPath)</c> is a host-only administrative route forbidden to remote viewers
+    /// even with an <c>app:edit</c> grant (1:1 parity with <c>@tjalve/minnex-desktop</c>).
+    /// Fails closed (<c>true</c>) on malformed percent-encoding, control chars, or backslashes.
+    /// </summary>
     public static bool IsHostAdminPath(string app, string method, string? subPath)
     {
-        if (string.IsNullOrEmpty(subPath)) return false;
         if (!TryNormalizeSubPath(subPath, out var normalized))
-            return true; // Fail closed on malformed encoding or control characters.
+            return true;
+        return IsHostAdminCanonicalPath(app, method, normalized);
+    }
 
+    static bool IsHostAdminCanonicalPath(string app, string method, string normalized)
+    {
         var lower = normalized.ToLowerInvariant();
-        foreach (var prefix in HostAdminPrefixes)
+        var safe = IsSafeHttpMethod(method);
+
+        if (string.Equals(app, "photos", StringComparison.Ordinal))
         {
-            if (string.Equals(lower, prefix, StringComparison.Ordinal)
-                || lower.StartsWith(prefix + "/", StringComparison.Ordinal))
-            {
-                return true;
-            }
+            return lower == "/api/app/runtime/shutdown"
+                || PathStartsWithSegment(lower, "/api/app/host")
+                || (PathStartsWithSegment(lower, "/api/app/apps") && (!safe || lower != "/api/app/apps"))
+                || (PathStartsWithSegment(lower, "/api/app/library-folders") && (!safe || lower != "/api/app/library-folders"))
+                || lower == "/api/app/setup/locations"
+                || PathStartsWithSegment(lower, "/api/app/setup/backends")
+                || PathStartsWithSegment(lower, "/api/app/setup/functions")
+                || PathStartsWithSegment(lower, "/api/app/setup/routes")
+                || lower == "/api/app/network/access"
+                || lower == "/api/app/network/computer-name"
+                || lower == "/api/app/network/pair"
+                || PathStartsWithSegment(lower, "/api/app/network/devices")
+                || PathStartsWithSegment(lower, "/api/app/network/nodes")
+                || PathStartsWithSegment(lower, "/api/app/network/compute")
+                || PathStartsWithSegment(lower, "/api/app/about/updates");
         }
 
-        // Cross-app desktop launcher routes (e.g. POST /api/apps/<id>/open) are strictly host-only.
-        if (lower.StartsWith("/api/apps/", StringComparison.Ordinal)
-            && lower.EndsWith("/open", StringComparison.Ordinal))
+        if (string.Equals(app, "study", StringComparison.Ordinal))
+        {
+            if (safe) return false;
+            return lower == "/api/network/settings"
+                || lower == "/api/network/computer-name"
+                || lower == "/api/network/pair"
+                || PathStartsWithSegment(lower, "/api/network/devices")
+                || lower == "/api/storage/clear-tile-cache"
+                || lower == "/api/storage/delete-migration-backups"
+                || lower == "/api/storage/locations"
+                || PathStartsWithSegment(lower, "/api/app-updates")
+                || StudyAppOpenRegex().IsMatch(normalized);
+        }
+
+        // Generic host-admin guard for all future Minnex apps.
+        if (lower == "/api/app/runtime/shutdown"
+            || PathStartsWithSegment(lower, "/api/app/host")
+            || lower == "/api/app/network/access"
+            || lower == "/api/app/network/computer-name"
+            || lower == "/api/app/network/pair"
+            || PathStartsWithSegment(lower, "/api/app/network/devices")
+            || PathStartsWithSegment(lower, "/api/app/network/nodes")
+            || PathStartsWithSegment(lower, "/api/app/network/compute")
+            || PathStartsWithSegment(lower, "/api/app/about/updates"))
+        {
+            return true;
+        }
+
+        if (!safe
+            && (lower == "/api/network/settings"
+                || lower == "/api/network/computer-name"
+                || lower == "/api/network/pair"
+                || PathStartsWithSegment(lower, "/api/network/devices")
+                || lower == "/api/storage/locations"
+                || PathStartsWithSegment(lower, "/api/app-updates")))
         {
             return true;
         }
@@ -2063,9 +2213,12 @@ public static partial class ZeroTrustPolicy
         if (!string.Equals(document.Format, ZeroTrustFormats.DeviceGrants, StringComparison.Ordinal))
             throw new ZeroTrustPolicyException($"format must be \"{ZeroTrustFormats.DeviceGrants}\".", "format");
         var arr = new JsonArray();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var device in document.Devices)
         {
             ValidateDeviceRecord(device, requirePersistenceFields: true);
+            if (!seenIds.Add(device.Id))
+                throw new ZeroTrustPolicyException($"Duplicate device id '{device.Id}' in device-grants.", "devices");
             arr.Add((JsonNode)device.ToJson(includeTokenSha256: true));
         }
         return new JsonObject
@@ -2087,11 +2240,15 @@ public static partial class ZeroTrustPolicy
         if (obj["devices"] is not JsonArray arr)
             throw new ZeroTrustPolicyException("devices must be an array.", "devices");
         var devices = new List<DeviceRecord>(arr.Count);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < arr.Count; i++)
         {
             if (arr[i] is not JsonObject devObj)
                 throw new ZeroTrustPolicyException($"devices[{i}] must be an object.", $"devices[{i}]");
-            devices.Add(ParseDeviceRecord(devObj, requirePersistenceFields: true, $"devices[{i}]"));
+            var parsed = ParseDeviceRecord(devObj, requirePersistenceFields: true, $"devices[{i}]");
+            if (!seenIds.Add(parsed.Id))
+                throw new ZeroTrustPolicyException($"Duplicate device id '{parsed.Id}' at devices[{i}].", $"devices[{i}].id");
+            devices.Add(parsed);
         }
         return new DeviceGrantsDocument(format, devices);
     }
@@ -2326,11 +2483,14 @@ public static partial class ZeroTrustPolicy
         return false;
     }
 
-    static string DeterministicLegacyGrantId(string deviceId)
+    static string DeterministicLegacyGrantId(string deviceId, string grantType = GrantTypes.ComputeSubmit)
     {
-        var digest = SHA256.HashData(Encoding.UTF8.GetBytes($"minnex.legacy-migrate.v1:{deviceId}"));
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes($"minnex-legacy-migrate:{deviceId}:{grantType}"));
         return "grt_" + Convert.ToHexStringLower(digest.AsSpan(0, 8));
     }
+
+    [GeneratedRegex("^/api/apps/[^/]+/open$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex StudyAppOpenRegex();
 
     static void ValidateAllowList(ScopeAllowList list, string field, Func<string, bool> validator, string message)
     {

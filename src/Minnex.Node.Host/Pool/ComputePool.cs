@@ -51,9 +51,16 @@ public sealed class PauseControl(TimeProvider? time = null)
 
     bool _paused;
     DateTime? _pausedUntil;
+    long _pauseGeneration = 1;
     Action<bool, DateTime?>? _persist;
 
     public event Action? Changed;
+
+    /// <summary>Monotonic counter incremented whenever pause is activated, preventing queued work resurrection across rapid pause/resume.</summary>
+    public long PauseGeneration
+    {
+        get { lock (_gate) return _pauseGeneration; }
+    }
 
     internal void AttachPersistence(Action<bool, DateTime?> persist, bool initialPaused, DateTime? initialPausedUntil)
     {
@@ -99,6 +106,7 @@ public sealed class PauseControl(TimeProvider? time = null)
             var now = _time.GetUtcNow().UtcDateTime;
             _paused = true;
             _pausedUntil = now + duration;
+            _pauseGeneration++;
             try { _persist?.Invoke(_paused, _pausedUntil); }
             catch
             {
@@ -122,6 +130,7 @@ public sealed class PauseControl(TimeProvider? time = null)
             var now = _time.GetUtcNow().UtcDateTime;
             _paused = true;
             _pausedUntil = null;
+            _pauseGeneration++;
             try { _persist?.Invoke(_paused, _pausedUntil); }
             catch
             {
@@ -655,7 +664,6 @@ public sealed class ComputePoolManager : IDisposable
         {
             lock (_gate)
             {
-                if (_pause.IsPaused) _localWorkerGeneration++;
                 if (!_disposed) SchedulePendingLocked();
             }
         };
@@ -716,8 +724,18 @@ public sealed class ComputePoolManager : IDisposable
 
         using var workHandle = _workTracker.Track(WorkKind.ComputeJob, out _);
 
+        // Capture Scope 2 local worker & pause generations BEFORE waiting on _localExecutionGate so rapid
+        // disable/re-enable or pause/resume cannot resurrect queued waiters (Finding 5, QUBE Finding #5).
+        long capturedLocalGen;
+        long capturedPauseGen;
+        lock (_gate)
+        {
+            capturedLocalGen = _localWorkerGeneration;
+            capturedPauseGen = _pause.PauseGeneration;
+        }
+
         // Pre-wait authorization and Scope 2 checks.
-        VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth);
+        VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth, capturedLocalGen, capturedPauseGen);
 
         CancellationTokenSource? linkedCts = null;
         var effectiveCt = ct;
@@ -756,7 +774,7 @@ public sealed class ComputePoolManager : IDisposable
             catch (OperationCanceledException) when (isRemoteRequest && !ct.IsCancellationRequested)
             {
                 // Translate security cancellation during semaphore wait into the exact live denial code.
-                VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth);
+                VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth, capturedLocalGen, capturedPauseGen);
                 throw new NodeFailure(403, "capability_disabled", "Inbound compute request was canceled by host security policy.");
             }
 
@@ -767,13 +785,13 @@ public sealed class ComputePoolManager : IDisposable
                 {
                     if (isRemoteRequest && !ct.IsCancellationRequested)
                     {
-                        VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth);
+                        VerifyLocalExecutionAllowed(isRemoteRequest: true, inboundAuth, capturedLocalGen, capturedPauseGen);
                         throw new NodeFailure(403, "capability_disabled", "Inbound compute request was canceled by host security policy.");
                     }
                     ct.ThrowIfCancellationRequested();
                 }
 
-                VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth);
+                VerifyLocalExecutionAllowed(isRemoteRequest, inboundAuth, capturedLocalGen, capturedPauseGen);
 
                 var started = _time.GetTimestamp();
                 PoolNodeState local;
@@ -819,7 +837,11 @@ public sealed class ComputePoolManager : IDisposable
         }
     }
 
-    void VerifyLocalExecutionAllowed(bool isRemoteRequest, InboundComputeAuthContext? inboundAuth)
+    void VerifyLocalExecutionAllowed(
+        bool isRemoteRequest,
+        InboundComputeAuthContext? inboundAuth,
+        long? capturedLocalGen = null,
+        long? capturedPauseGen = null)
     {
         if (isRemoteRequest)
         {
@@ -871,10 +893,17 @@ public sealed class ComputePoolManager : IDisposable
             }
         }
 
-        if (!LocalWorkerEnabled)
-            throw new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled on this computer.");
-        if (_pause.IsPaused)
-            throw new NodeFailure(503, "node_paused", "AI jobs are currently paused here.");
+        long liveLocalGen;
+        bool liveLocalEnabled;
+        lock (_gate)
+        {
+            liveLocalGen = _localWorkerGeneration;
+            liveLocalEnabled = _localWorkerEnabled;
+        }
+        if (!liveLocalEnabled || (capturedLocalGen is { } expectedLocalGen && expectedLocalGen != liveLocalGen))
+            throw new NodeFailure(503, "local_worker_disabled", "Local AI worker is disabled or changed while waiting.");
+        if (_pause.IsPaused || (capturedPauseGen is { } expectedPauseGen && expectedPauseGen != _pause.PauseGeneration))
+            throw new NodeFailure(503, "node_paused", "AI jobs are paused or were paused while waiting.");
     }
 
     /// <summary>
@@ -1334,9 +1363,10 @@ public sealed class ComputePoolManager : IDisposable
 
         var capturedNodeGen = node.Generation;
         var capturedLocalGen = _localWorkerGeneration;
+        var capturedPauseGen = _pause.PauseGeneration;
         var peerSecToken = node.IsLocal ? default : _cancellationHub.OutboundPeerToken(node.Id);
 
-        _ = Task.Run(() => ExecuteChunkAsync(node, chunk, capturedNodeGen, capturedLocalGen, peerSecToken));
+        _ = Task.Run(() => ExecuteChunkAsync(node, chunk, capturedNodeGen, capturedLocalGen, capturedPauseGen, peerSecToken));
     }
 
     async Task ExecuteChunkAsync(
@@ -1344,6 +1374,7 @@ public sealed class ComputePoolManager : IDisposable
         PendingChunk chunk,
         long capturedNodeGen,
         long capturedLocalGen,
+        long capturedPauseGen,
         ScopedSecurityToken peerSecToken)
     {
         using var chunkWork = _workTracker.Track(WorkKind.ComputeJob, out _);
@@ -1364,13 +1395,13 @@ public sealed class ComputePoolManager : IDisposable
                 await _localExecutionGate.WaitAsync(chunk.CancellationToken);
                 try
                 {
-                    // Mandatory post-wait re-check of Scope 2 local worker enabled, pause state, and generation!
+                    // Mandatory post-wait re-check of Scope 2 local worker enabled, pause state, and generations!
                     bool localStillAllowed;
                     bool localDisabled;
                     lock (_gate)
                     {
-                        localDisabled = !_localWorkerEnabled;
-                        localStillAllowed = _localWorkerEnabled && !_pause.IsPaused && _localWorkerGeneration == capturedLocalGen;
+                        localDisabled = !_localWorkerEnabled || _localWorkerGeneration != capturedLocalGen;
+                        localStillAllowed = !localDisabled && !_pause.IsPaused && _pause.PauseGeneration == capturedPauseGen;
                     }
                     if (!localStillAllowed)
                     {
