@@ -2669,6 +2669,416 @@ public class StandaloneUpdatesAndCircuitBreakerTests
         }
     }
 
+    [Fact]
+    public async Task Standalone_update_check_and_download_attach_bounded_headers_only_on_hop_zero_and_strip_across_redirects()
+    {
+        await using var scratch = new Scratch();
+        var rid = NodeUpdateEnvironment.DetectRid();
+        await File.WriteAllTextAsync(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.1");
+
+        var archiveBytes = BuildTarGz($"minnex-node-0.9.4-{rid}", new Dictionary<string, string>
+        {
+            ["version.txt"] = "0.9.4",
+            ["minnex-node"] = "#!/bin/sh\necho 0.9.4\n",
+        });
+        var archiveSha = Convert.ToHexStringLower(SHA256.HashData(archiveBytes));
+
+        var revocationsCustomHeaders = new List<Dictionary<string, string>>();
+        var timestampCustomHeaders = new List<Dictionary<string, string>>();
+        var feedHop0Headers = new List<Dictionary<string, string>>();
+        var feedRedirectHopHeaders = new List<Dictionary<string, string>>();
+        var downloadHop0Headers = new List<Dictionary<string, string>>();
+        var cdnRedirectHopHeaders = new List<Dictionary<string, string>>();
+
+        var redirectFeedSameOrigin = false;
+        string? downloadRedirectOverride = null;
+        string? feedJson = null;
+        string? revJson = null;
+        string? tsJson = null;
+
+        static Dictionary<string, string> ExtractMinnexHeaders(IHeaderDictionary headers)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in headers)
+            {
+                if (kv.Key.StartsWith("x-minnex-", StringComparison.OrdinalIgnoreCase))
+                    dict[kv.Key.ToLowerInvariant()] = kv.Value.ToString();
+            }
+            return dict;
+        }
+
+        // Separate mock CDN server on a distinct loopback port simulating GitHub Release CDN redirect target.
+        var cdnBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        cdnBuilder.Configuration.Sources.Clear();
+        cdnBuilder.Logging.ClearProviders();
+        cdnBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var cdnApp = cdnBuilder.Build();
+        cdnApp.MapGet("/cdn/releases/v0.9.4/archive.tar.gz", (HttpContext ctx) =>
+        {
+            lock (cdnRedirectHopHeaders)
+                cdnRedirectHopHeaders.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            return Results.Bytes(archiveBytes, "application/gzip");
+        });
+        await cdnApp.StartAsync();
+        var cdnBase = NodeTransports.ListenAddress(cdnApp).TrimEnd('/');
+
+        var edgeBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        edgeBuilder.Configuration.Sources.Clear();
+        edgeBuilder.Logging.ClearProviders();
+        edgeBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var edgeApp = edgeBuilder.Build();
+        edgeApp.MapGet("/updates/revocations.json", (HttpContext ctx) =>
+        {
+            lock (revocationsCustomHeaders)
+                revocationsCustomHeaders.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            return Results.Text(revJson!, "application/json");
+        });
+        edgeApp.MapGet("/updates/node/timestamp.json", (HttpContext ctx) =>
+        {
+            lock (timestampCustomHeaders)
+                timestampCustomHeaders.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            return Results.Text(tsJson!, "application/json");
+        });
+        edgeApp.MapGet("/updates/node/minnex-update.json", (HttpContext ctx) =>
+        {
+            lock (feedHop0Headers)
+                feedHop0Headers.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            if (redirectFeedSameOrigin)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status302Found;
+                ctx.Response.Headers.Location = "/updates/node/minnex-update-v1.json";
+                return Results.Empty;
+            }
+            return Results.Text(feedJson!, "application/json");
+        });
+        edgeApp.MapGet("/updates/node/minnex-update-v1.json", (HttpContext ctx) =>
+        {
+            lock (feedRedirectHopHeaders)
+                feedRedirectHopHeaders.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            return Results.Text(feedJson!, "application/json");
+        });
+        edgeApp.MapGet("/updates/node/download/0.9.4/archive.tar.gz", (HttpContext ctx) =>
+        {
+            lock (downloadHop0Headers)
+                downloadHop0Headers.Add(ExtractMinnexHeaders(ctx.Request.Headers));
+            ctx.Response.StatusCode = StatusCodes.Status302Found;
+            ctx.Response.Headers.Location = downloadRedirectOverride ?? $"{cdnBase}/cdn/releases/v0.9.4/archive.tar.gz";
+            return Results.Empty;
+        });
+        await edgeApp.StartAsync();
+
+        try
+        {
+            var edgeBase = NodeTransports.ListenAddress(edgeApp).TrimEnd('/');
+            var signed = SignFeedWithNode24(new
+            {
+                format = "minnex.update-feed/1",
+                app = "node",
+                feedSequence = 1,
+                publishedAt = "2027-02-01T12:00:00Z",
+                revocationsUrl = $"{edgeBase}/updates/revocations.json",
+                channels = new
+                {
+                    latest = new
+                    {
+                        version = "0.9.4",
+                        artifacts = new Dictionary<string, object>
+                        {
+                            [$"{rid}:standalone-tarball"] = new
+                            {
+                                filename = "archive.tar.gz",
+                                url = $"{edgeBase}/updates/node/download/0.9.4/archive.tar.gz",
+                                sizeBytes = archiveBytes.Length,
+                                sha256 = archiveSha,
+                            },
+                        },
+                    },
+                },
+                releases = new object[]
+                {
+                    new
+                    {
+                        format = "minnex.release-manifest/1",
+                        app = "node",
+                        version = "0.9.4",
+                        channel = "latest",
+                        releasedAt = "2027-02-01T12:00:00Z",
+                        category = "recommended",
+                        platforms = new[] { "all" },
+                        summary = "Standalone bounded header verification.",
+                        wireProtocolVersion = 1,
+                    },
+                },
+            });
+            feedJson = signed.FeedJson;
+            revJson = signed.RevocationsJson;
+            tsJson = signed.TimestampJson;
+
+            var settings = NodeSettings.Load(scratch.Paths.Data) with
+            {
+                Updates = new NodeUpdateSettings(Enabled: true, Channel: "latest", OfflineOnly: false),
+            };
+            var clock = new ManualTime(DefaultTestNow);
+
+            NodeUpdateService CreateUpdater(IUpdateRestartVerifier? verifier = null)
+            {
+                var tracker = new IdleTracker(clock);
+                var drain = new NodeDrain(clock, tracker, () => { });
+                return new NodeUpdateService(
+                    scratch.Paths,
+                    settings,
+                    drain,
+                    tracker,
+                    new NodeUpdateEnvironment(
+                        InstalledVersion: "0.9.1",
+                        TargetRid: rid,
+                        InstallKind: "standalone-tarball",
+                        IsStandalone: true,
+                        InstallDirectory: scratch.InstallDir,
+                        FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                        TrustAnchors: [signed.RootAnchor],
+                        AllowLoopbackHttpFeed: true),
+                    time: clock,
+                    restartVerifier: verifier);
+            }
+
+            // 1. First check (redirectFeedSameOrigin == true):
+            //    - hop 0 on minnex-update.json receives x-minnex-version, x-minnex-target (<rid>:standalone), x-minnex-initial: "1"
+            //    - hop 1 same-origin redirect receives ZERO x-minnex-* headers
+            //    - revocations.json and timestamp.json receive ZERO x-minnex-* headers
+            //    - node-updates.json persists initialCheckSent: true
+            redirectFeedSameOrigin = true;
+            using (var updater1 = CreateUpdater())
+            {
+                var check1 = await updater1.CheckForUpdatesAsync();
+                Assert.True(check1.Ok, check1.ErrorMessage);
+            }
+
+            Assert.All(revocationsCustomHeaders, Assert.Empty);
+            Assert.All(timestampCustomHeaders, Assert.Empty);
+            var firstFeedHeaders = Assert.Single(feedHop0Headers);
+            Assert.Equal("0.9.1", firstFeedHeaders["x-minnex-version"]);
+            Assert.Equal($"{rid}:standalone", firstFeedHeaders["x-minnex-target"]);
+            Assert.Equal("1", firstFeedHeaders["x-minnex-initial"]);
+            Assert.Empty(Assert.Single(feedRedirectHopHeaders));
+
+            var persistedState = JsonNode.Parse(
+                await File.ReadAllTextAsync(Path.Combine(scratch.Paths.State, NodeUpdateService.StateFileName)))!.AsObject();
+            Assert.True(persistedState["initialCheckSent"]!.GetValue<bool>());
+
+            // 2. New NodeUpdateService instance hydrated from disk sends x-minnex-initial: "0" on second check.
+            redirectFeedSameOrigin = false;
+            using (var updater2 = CreateUpdater(new StubRestartVerifier(healthy: true)))
+            {
+                var check2 = await updater2.CheckForUpdatesAsync();
+                Assert.True(check2.Ok, check2.ErrorMessage);
+                Assert.Equal(2, feedHop0Headers.Count);
+                Assert.Equal("0", feedHop0Headers[1]["x-minnex-initial"]);
+                Assert.Equal("0.9.1", feedHop0Headers[1]["x-minnex-version"]);
+                Assert.Equal($"{rid}:standalone", feedHop0Headers[1]["x-minnex-target"]);
+
+                // 3. Untrusted cross-host redirect on artifact download is still rejected with redirect_cross_host!
+                downloadRedirectOverride = "https://evil.example/payload.tar.gz";
+                var rejectedDownload = await updater2.ApplyRemoteUpdateAsync("0.9.4");
+                Assert.Equal(502, rejectedDownload.HttpStatus);
+                Assert.Equal("redirect_cross_host", rejectedDownload.Code);
+
+                // 4. Redirected artifact download attaches x-minnex-from-version and x-minnex-target ONLY on hop 0
+                //    to the update edge and strips ALL x-minnex-* headers on hop 1 to the CDN endpoint!
+                downloadRedirectOverride = null;
+                downloadHop0Headers.Clear();
+                cdnRedirectHopHeaders.Clear();
+
+                var applied = await updater2.ApplyRemoteUpdateAsync("0.9.4");
+                Assert.Equal(202, applied.HttpStatus);
+
+                var dlHop0 = Assert.Single(downloadHop0Headers);
+                Assert.Equal("0.9.1", dlHop0["x-minnex-from-version"]);
+                Assert.Equal($"{rid}:standalone", dlHop0["x-minnex-target"]);
+                Assert.False(dlHop0.ContainsKey("x-minnex-initial"));
+                Assert.False(dlHop0.ContainsKey("x-minnex-version"));
+
+                var cdnHop1 = Assert.Single(cdnRedirectHopHeaders);
+                Assert.Empty(cdnHop1);
+            }
+
+            // 5. Legacy node-updates.json without initialCheckSent property but with lastFeedSequence > 0
+            //    treats the installation as already initialized and sends x-minnex-initial: "0".
+            await using (var legacyScratch = new Scratch())
+            {
+                Directory.CreateDirectory(legacyScratch.Paths.State);
+                await File.WriteAllTextAsync(
+                    Path.Combine(legacyScratch.Paths.State, NodeUpdateService.StateFileName),
+                    new JsonObject
+                    {
+                        ["format"] = NodeUpdateService.StateFormatId,
+                        ["lastFeedSequence"] = 1,
+                        ["lastRevocationSequence"] = 1,
+                        ["lastTimestampSequence"] = 1,
+                        ["cachedRevokedKeyIds"] = new JsonArray(),
+                        ["rolledBackVersions"] = new JsonObject(),
+                    }.ToJsonString());
+
+                feedHop0Headers.Clear();
+                var tracker = new IdleTracker(clock);
+                var drain = new NodeDrain(clock, tracker, () => { });
+                using var legacyUpdater = new NodeUpdateService(
+                    legacyScratch.Paths,
+                    settings,
+                    drain,
+                    tracker,
+                    new NodeUpdateEnvironment(
+                        InstalledVersion: "0.9.1",
+                        TargetRid: rid,
+                        InstallKind: "standalone-tarball",
+                        IsStandalone: true,
+                        InstallDirectory: legacyScratch.InstallDir,
+                        FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                        TrustAnchors: [signed.RootAnchor],
+                        AllowLoopbackHttpFeed: true),
+                    time: clock);
+
+                var legacyCheck = await legacyUpdater.CheckForUpdatesAsync();
+                Assert.True(legacyCheck.Ok, legacyCheck.ErrorMessage);
+                Assert.Equal("0", Assert.Single(feedHop0Headers)["x-minnex-initial"]);
+            }
+
+            // 6. Production HTTPS multi-hop chain (minnex.app -> github.com -> objects.githubusercontent.com)
+            //    with AllowLoopbackHttpFeed: false attaches x-minnex-from-version + x-minnex-target ONLY to
+            //    minnex.app (hop 0) and strips custom headers across both GitHub CDN hops!
+            await using (var prodScratch = new Scratch())
+            {
+                await File.WriteAllTextAsync(Path.Combine(prodScratch.InstallDir, "version.txt"), "0.9.1");
+                var prodSigned = SignFeedWithNode24(new
+                {
+                    format = "minnex.update-feed/1",
+                    app = "node",
+                    feedSequence = 1,
+                    publishedAt = "2027-02-01T12:00:00Z",
+                    revocationsUrl = UpdateTrustAnchors.DefaultRevocationsUrl,
+                    channels = new
+                    {
+                        latest = new
+                        {
+                            version = "0.9.4",
+                            artifacts = new Dictionary<string, object>
+                            {
+                                [$"{rid}:standalone-tarball"] = new
+                                {
+                                    filename = "archive.tar.gz",
+                                    url = "https://minnex.app/updates/node/download/0.9.4/archive.tar.gz",
+                                    sizeBytes = archiveBytes.Length,
+                                    sha256 = archiveSha,
+                                },
+                            },
+                        },
+                    },
+                    releases = new object[]
+                    {
+                        new
+                        {
+                            format = "minnex.release-manifest/1",
+                            app = "node",
+                            version = "0.9.4",
+                            channel = "latest",
+                            releasedAt = "2027-02-01T12:00:00Z",
+                            category = "recommended",
+                            platforms = new[] { "all" },
+                            summary = "Production HTTPS multi-hop redirect verification.",
+                            wireProtocolVersion = 1,
+                        },
+                    },
+                });
+
+                var recordedHops = new List<(string Uri, Dictionary<string, string> Headers)>();
+                using var handler = new ScriptedHttpsUpdateHandler((req) =>
+                {
+                    var url = req.RequestUri!.AbsoluteUri;
+                    var hdrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var h in req.Headers)
+                    {
+                        if (h.Key.StartsWith("x-minnex-", StringComparison.OrdinalIgnoreCase))
+                            hdrs[h.Key.ToLowerInvariant()] = string.Join(",", h.Value);
+                    }
+                    recordedHops.Add((url, hdrs));
+
+                    return url switch
+                    {
+                        UpdateTrustAnchors.DefaultRevocationsUrl => new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(prodSigned.RevocationsJson, Encoding.UTF8, "application/json"),
+                        },
+                        UpdateTrustAnchors.DefaultNodeTimestampUrl => new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(prodSigned.TimestampJson, Encoding.UTF8, "application/json"),
+                        },
+                        UpdateTrustAnchors.DefaultNodeFeedUrl => new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(prodSigned.FeedJson, Encoding.UTF8, "application/json"),
+                        },
+                        "https://minnex.app/updates/node/download/0.9.4/archive.tar.gz" => new HttpResponseMessage(HttpStatusCode.Found)
+                        {
+                            Headers = { Location = new Uri("https://github.com/ZarK/minnex.node/releases/download/v0.9.4/archive.tar.gz") },
+                        },
+                        "https://github.com/ZarK/minnex.node/releases/download/v0.9.4/archive.tar.gz" => new HttpResponseMessage(HttpStatusCode.Found)
+                        {
+                            Headers = { Location = new Uri("https://objects.githubusercontent.com/github-production-release-asset/archive.tar.gz") },
+                        },
+                        "https://objects.githubusercontent.com/github-production-release-asset/archive.tar.gz" => new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(archiveBytes),
+                        },
+                        _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+                    };
+                });
+                using var httpClient = new HttpClient(handler);
+                var tracker = new IdleTracker(clock);
+                var drain = new NodeDrain(clock, tracker, () => { });
+                using var prodUpdater = new NodeUpdateService(
+                    prodScratch.Paths,
+                    settings,
+                    drain,
+                    tracker,
+                    new NodeUpdateEnvironment(
+                        InstalledVersion: "0.9.1",
+                        TargetRid: rid,
+                        InstallKind: "standalone-tarball",
+                        IsStandalone: true,
+                        InstallDirectory: prodScratch.InstallDir,
+                        FeedUrl: UpdateTrustAnchors.DefaultNodeFeedUrl,
+                        TrustAnchors: [prodSigned.RootAnchor],
+                        AllowLoopbackHttpFeed: false),
+                    time: clock,
+                    httpClient: httpClient,
+                    restartVerifier: new StubRestartVerifier(healthy: true));
+
+                var prodApply = await prodUpdater.ApplyRemoteUpdateAsync("0.9.4");
+                Assert.Equal(202, prodApply.HttpStatus);
+
+                var hopMinnexDl = Assert.Single(recordedHops, h => h.Uri == "https://minnex.app/updates/node/download/0.9.4/archive.tar.gz");
+                Assert.Equal("0.9.1", hopMinnexDl.Headers["x-minnex-from-version"]);
+                Assert.Equal($"{rid}:standalone", hopMinnexDl.Headers["x-minnex-target"]);
+
+                var hopGithub = Assert.Single(recordedHops, h => h.Uri.StartsWith("https://github.com/", StringComparison.Ordinal));
+                Assert.Empty(hopGithub.Headers);
+
+                var hopObjectsCdn = Assert.Single(recordedHops, h => h.Uri.StartsWith("https://objects.githubusercontent.com/", StringComparison.Ordinal));
+                Assert.Empty(hopObjectsCdn.Headers);
+            }
+        }
+        finally
+        {
+            await edgeApp.StopAsync();
+            await cdnApp.StopAsync();
+        }
+    }
+
+    sealed class ScriptedHttpsUpdateHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
+    }
+
     sealed class BlockingLocalEngine(TaskCompletionSource entered, TaskCompletionSource release) : Pool.ILibraryAnalysisEngine
     {
         public IReadOnlyList<Broker.ModelUsed> ModelsForStages(IReadOnlyList<string> stages) =>
