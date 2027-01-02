@@ -767,9 +767,13 @@ public class StandaloneUpdatesAndCircuitBreakerTests
 
         var settings = NodeSettings.Load(scratch.Paths.Data) with
         {
-            Network = new NetworkSettings(Enabled: true, BindAddress: "127.0.0.1", RemoteCompute: true, RequireHttps: true),
             Updates = new NodeUpdateSettings(Enabled: true, Channel: "latest", OfflineOnly: false),
         };
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+            bindAddress: "127.0.0.1",
+            acceptCompute: true,
+            allowRemoteAdmin: true,
+            sharedApps: ["photos"]);
         settings.Save(scratch.Paths.Data);
 
         var restartVerifier = new StubRestartVerifier(healthy: true);
@@ -831,9 +835,23 @@ public class StandaloneUpdatesAndCircuitBreakerTests
         var localHealth = await nodeApi.GetHealthAsync();
         Assert.Equal("ok", localHealth.Status);
 
-        // Provision one paired desktop device and one paired browser device.
-        var (_, desktopToken) = gateway.StateStore.AddDevice("MacBook Pro", "desktop");
-        var (_, browserToken) = gateway.StateStore.AddDevice("Safari ReadOnly", "browser");
+        // Provision paired devices with explicit scoped grants (admin+compute desktop, compute-only desktop, viewer browser).
+        var (_, desktopToken) = gateway.StateStore.AddDevice(
+            "Laptop",
+            "desktop",
+            approvedGrants:
+            [
+                TestStageOutputs.PhotosComputeGrant(),
+                Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AdminUpdate(),
+            ]);
+        var (_, computeOnlyToken) = gateway.StateStore.AddDevice(
+            "Gaming Desktop",
+            "node",
+            approvedGrants: [TestStageOutputs.PhotosComputeGrant()]);
+        var (_, browserToken) = gateway.StateStore.AddDevice(
+            "Phone Browser",
+            "browser",
+            approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AppView("photos")]);
 
         using var gwClient = CreateGatewayHttpsClient();
 
@@ -881,7 +899,7 @@ public class StandaloneUpdatesAndCircuitBreakerTests
             Assert.True((bool?)statusObj?["updateStatus"]?["pausePeerListenerUntilUpdated"]);
         }
 
-        // 4. POST /node/v1/admin/update rejects browser device token with 403 device_scope_forbidden!
+        // 4. POST /node/v1/admin/update rejects browser viewer token (403 device_scope_forbidden) AND compute-only token (403 grant_missing)!
         using (var browserReq = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{gwPort}/node/v1/admin/update"))
         {
             browserReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", browserToken);
@@ -891,6 +909,41 @@ public class StandaloneUpdatesAndCircuitBreakerTests
             var body = await browserResp.Content.ReadFromJsonAsync<JsonObject>();
             Assert.Equal("device_scope_forbidden", (string?)body?["error"]?["code"]);
         }
+
+        using (var computeOnlyReq = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{gwPort}/node/v1/admin/update"))
+        {
+            computeOnlyReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", computeOnlyToken);
+            computeOnlyReq.Content = JsonContent.Create(new { targetVersion = "0.9.4" });
+            var computeOnlyResp = await gwClient.SendAsync(computeOnlyReq);
+            Assert.Equal(HttpStatusCode.Forbidden, computeOnlyResp.StatusCode);
+            var body = await computeOnlyResp.Content.ReadFromJsonAsync<JsonObject>();
+            Assert.Equal("grant_missing", (string?)body?["error"]?["code"]);
+        }
+
+        // 4b. Disabling allowRemoteAdmin blocks even an admin:update-granted desktop token with 403 admin_remote_disabled!
+        await gateway.UpdatePolicyAsync(gateway.CurrentPolicy with
+        {
+            Capabilities = gateway.CurrentPolicy.Capabilities with
+            {
+                AllowRemoteAdmin = new Tjalve.Minnex.Storage.Security.AllowRemoteAdminCapability(false),
+            },
+        });
+        using (var disabledAdminReq = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{gwPort}/node/v1/admin/update"))
+        {
+            disabledAdminReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", desktopToken);
+            disabledAdminReq.Content = JsonContent.Create(new { targetVersion = "0.9.4" });
+            var disabledAdminResp = await gwClient.SendAsync(disabledAdminReq);
+            Assert.Equal(HttpStatusCode.Forbidden, disabledAdminResp.StatusCode);
+            var body = await disabledAdminResp.Content.ReadFromJsonAsync<JsonObject>();
+            Assert.Equal("admin_remote_disabled", (string?)body?["error"]?["code"]);
+        }
+        await gateway.UpdatePolicyAsync(gateway.CurrentPolicy with
+        {
+            Capabilities = gateway.CurrentPolicy.Capabilities with
+            {
+                AllowRemoteAdmin = new Tjalve.Minnex.Storage.Security.AllowRemoteAdminCapability(true),
+            },
+        });
 
         // 5. POST /node/v1/admin/update rejects client-supplied URLs (zero client trust -> 400 invalid_input)!
         using (var evilUrlReq = new HttpRequestMessage(HttpMethod.Post, $"https://127.0.0.1:{gwPort}/node/v1/admin/update"))
@@ -2448,5 +2501,186 @@ public class StandaloneUpdatesAndCircuitBreakerTests
             referenceTime: DefaultTestNow,
             now: DefaultTestNow);
         Assert.True(feedCertRes.Ok, feedCertRes.Reason);
+    }
+
+    [Fact]
+    public async Task Remote_admin_update_aborts_with_503_drain_timeout_before_snapshot_or_swap_when_single_local_job_is_held()
+    {
+        await using var scratch = new Scratch();
+        const string rid = "linux-x64";
+        await File.WriteAllTextAsync(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.1");
+        await File.WriteAllTextAsync(Path.Combine(scratch.InstallDir, "minnex-node"), "old-binary-0.9.1");
+
+        var archiveBytes = BuildTarGz($"minnex-node-0.9.4-{rid}", new Dictionary<string, string>
+        {
+            ["version.txt"] = "0.9.4",
+            ["minnex-node"] = "new-binary-0.9.4",
+        });
+        var archiveSha = Convert.ToHexStringLower(SHA256.HashData(archiveBytes));
+
+        var edgeBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        edgeBuilder.Configuration.Sources.Clear();
+        edgeBuilder.Logging.ClearProviders();
+        edgeBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var edgeApp = edgeBuilder.Build();
+        string? feedJson = null, revJson = null, tsJson = null;
+        edgeApp.MapGet("/updates/node/minnex-update.json", () => Results.Text(feedJson!, "application/json"));
+        edgeApp.MapGet("/updates/revocations.json", () => Results.Text(revJson!, "application/json"));
+        edgeApp.MapGet("/updates/node/timestamp.json", () => Results.Text(tsJson!, "application/json"));
+        edgeApp.MapGet("/updates/node/download/0.9.4/archive.tar.gz", () => Results.Bytes(archiveBytes, "application/gzip"));
+        await edgeApp.StartAsync();
+
+        try
+        {
+            var edgeBase = NodeTransports.ListenAddress(edgeApp).TrimEnd('/');
+            var signed = SignFeedWithNode24(new
+            {
+                format = "minnex.update-feed/1",
+                app = "node",
+                feedSequence = 1,
+                publishedAt = "2027-02-01T12:00:00Z",
+                revocationsUrl = $"{edgeBase}/updates/revocations.json",
+                channels = new
+                {
+                    latest = new
+                    {
+                        version = "0.9.4",
+                        artifacts = new Dictionary<string, object>
+                        {
+                            [$"{rid}:standalone-tarball"] = new
+                            {
+                                filename = "archive.tar.gz",
+                                url = $"{edgeBase}/updates/node/download/0.9.4/archive.tar.gz",
+                                sizeBytes = archiveBytes.Length,
+                                sha256 = archiveSha,
+                            },
+                        },
+                    },
+                },
+                releases = new object[]
+                {
+                    new
+                    {
+                        format = "minnex.release-manifest/1",
+                        app = "node",
+                        version = "0.9.4",
+                        channel = "latest",
+                        releasedAt = "2027-02-01T12:00:00Z",
+                        category = "recommended",
+                        platforms = new[] { "all" },
+                        summary = "Drain timeout safety verification.",
+                        wireProtocolVersion = 1,
+                    },
+                },
+            });
+            feedJson = signed.FeedJson;
+            revJson = signed.RevocationsJson;
+            tsJson = signed.TimestampJson;
+
+            var settings = NodeSettings.Load(scratch.Paths.Data) with
+            {
+                Updates = new NodeUpdateSettings(Enabled: true, Channel: "latest", OfflineOnly: false),
+            };
+            settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+                bindAddress: "127.0.0.1",
+                acceptCompute: true,
+                allowRemoteAdmin: true);
+            settings.Save(scratch.Paths.Data);
+
+            var jobEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseJob = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockingEngine = new BlockingLocalEngine(jobEntered, releaseJob);
+
+            var updateEnv = new NodeUpdateEnvironment(
+                InstalledVersion: "0.9.1",
+                TargetRid: rid,
+                InstallKind: "standalone-tarball",
+                IsStandalone: true,
+                InstallDirectory: scratch.InstallDir,
+                FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                TrustAnchors: [signed.RootAnchor],
+                AllowLoopbackHttpFeed: true,
+                DrainWaitTimeout: TimeSpan.FromMilliseconds(350));
+
+            var transport = new LoopbackTokenTransport(scratch.Paths.State);
+            var clock = new ManualTime(DefaultTestNow);
+            await using var host = NodeHost.Build(
+                new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+                scratch.Paths,
+                transport,
+                settings,
+                time: clock,
+                mdnsPacketSink: _ => { },
+                tailscale: NoTailscale.Instance,
+                defaultComputerName: () => "Home Server",
+                libraryEngine: blockingEngine,
+                updateEnvironment: updateEnv,
+                updateRestartVerifier: new StubRestartVerifier(healthy: true));
+            await host.StartAsync();
+
+            try
+            {
+                var gateway = host.Services.GetRequiredService<NetworkGatewayService>();
+                var (_, adminToken) = gateway.StateStore.AddDevice(
+                    "Laptop",
+                    "desktop",
+                    approvedGrants: [Tjalve.Minnex.Storage.Security.ApprovedGrantTemplate.AdminUpdate()]);
+                var gwBase = $"https://127.0.0.1:{gateway.ListeningPort!.Value}";
+                using var localHttp = new HttpClient { BaseAddress = new Uri(transport.Started(host).Url!) };
+                localHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", transport.Token);
+                using var gwClient = CreateGatewayHttpsClient();
+
+                // Hold ONE single local /v1/library/analyze job in flight.
+                var payload = Pool.LibraryAnalyzeContract.ToJson(new Pool.LibraryAnalyzeRequest(
+                    [new Pool.LibraryAnalyzeItem("block-1", [0xFF, 0xD8, 0xFF, 0xE0])],
+                    ["visual"]));
+                var localJobTask = localHttp.PostAsJsonAsync("/v1/library/analyze", payload, NodeJson.Options);
+                await jobEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Trigger remote admin update -> MUST drain-timeout with 503 drain_timeout before snapshot/swap!
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{gwBase}/node/v1/admin/update")
+                {
+                    Content = JsonContent.Create(new { targetVersion = "0.9.4" }),
+                };
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", adminToken);
+                using var resp = await gwClient.SendAsync(req);
+                var respText = await resp.Content.ReadAsStringAsync();
+                Assert.True(resp.StatusCode == HttpStatusCode.ServiceUnavailable, $"Expected 503 drain_timeout, got {(int)resp.StatusCode}: {respText}");
+                var body = JsonNode.Parse(respText)!.AsObject();
+                Assert.Equal("drain_timeout", (string?)body?["error"]?["code"]);
+
+                // Install directory MUST remain completely untouched (zero swap!) and live host MUST recover to healthy!
+                Assert.Equal("0.9.1", await File.ReadAllTextAsync(Path.Combine(scratch.InstallDir, "version.txt")));
+                var health = await localHttp.GetFromJsonAsync<JsonObject>("/health");
+                Assert.Equal("ok", (string?)health?["status"]);
+
+                releaseJob.SetResult();
+                using var jobResp = await localJobTask;
+                Assert.Equal(HttpStatusCode.OK, jobResp.StatusCode);
+            }
+            finally
+            {
+                await host.StopAsync();
+            }
+        }
+        finally
+        {
+            await edgeApp.StopAsync();
+        }
+    }
+
+    sealed class BlockingLocalEngine(TaskCompletionSource entered, TaskCompletionSource release) : Pool.ILibraryAnalysisEngine
+    {
+        public IReadOnlyList<Broker.ModelUsed> ModelsForStages(IReadOnlyList<string> stages) =>
+            Pool.LibraryAnalyzeContract.CatalogModelsForStages(stages);
+
+        public async Task<Pool.LibraryAnalyzeResponse> AnalyzeAsync(Pool.LibraryAnalyzeRequest request, string nodeId, CancellationToken ct)
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            var results = request.Items.Select((item, idx) =>
+                new Pool.LibraryAnalyzeItemResult(item.Id, TestStageOutputs.BuildOutputsForStages(request.Stages, idx))).ToArray();
+            return new Pool.LibraryAnalyzeResponse(results, ModelsForStages(request.Stages), nodeId, "cpu");
+        }
     }
 }

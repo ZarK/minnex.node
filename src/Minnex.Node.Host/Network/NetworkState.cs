@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -7,12 +8,14 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Tjalve.Minnex.Storage.Security;
 
 namespace Minnex.Node.Host.Network;
 
 /// <summary>
-/// Persisted network gateway settings in <c>settings.json</c> (<c>network</c> section).
-/// Network sharing is off by default so single-device users open zero TCP listeners and trigger zero firewall prompts.
+/// Compatibility projection of <see cref="SecurityPolicy"/> for gateway transport/capability consumers.
+/// <see cref="Enabled"/> and <see cref="KeepsResident"/> are strictly derived from
+/// <see cref="ZeroTrustPolicy.ShouldRunHttpsListener"/>; plaintext HTTP is retired (<see cref="RequireHttps"/> is always true).
 /// </summary>
 public sealed record NetworkSettings(
     bool Enabled = false,
@@ -23,17 +26,90 @@ public sealed record NetworkSettings(
     string? TlsKeyPath = null,
     bool TailscaleEnabled = false,
     bool TailscaleOnly = false,
-    bool RequireHttps = false)
+    bool RequireHttps = true)
 {
     public const int MinUnprivilegedPort = 1024;
     public const int MaxPreferredPort = 49151;
     public const int MaxPort = 65535;
 
-    public bool KeepsResident => Enabled || RemoteCompute;
+    /// <summary>Derived residency invariant (Decision Z2).</summary>
+    public bool KeepsResident => Enabled;
 
-    public static NetworkSettings FromJson(JsonObject? obj, string sourcePath)
+    public static NetworkSettings FromPolicy(SecurityPolicy policy)
     {
-        if (obj is null) return new NetworkSettings();
+        ArgumentNullException.ThrowIfNull(policy);
+        return new NetworkSettings(
+            Enabled: ZeroTrustPolicy.ShouldRunHttpsListener(policy),
+            Port: policy.Transport.Port,
+            BindAddress: policy.Transport.BindAddress,
+            RemoteCompute: policy.Capabilities.AcceptCompute.Enabled,
+            TlsCertPath: policy.Transport.TlsCertPath,
+            TlsKeyPath: policy.Transport.TlsKeyPath,
+            TailscaleEnabled: policy.Transport.TailscaleEnabled,
+            TailscaleOnly: policy.Transport.TailscaleOnly,
+            RequireHttps: true);
+    }
+
+    public SecurityPolicy ApplyToPolicy(SecurityPolicy existing)
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        if (!RequireHttps)
+            throw new NodeSettingsException("Plaintext HTTP is retired; requireHttps must be true.");
+        if (Port is { } p) ValidatePort(p, "network.port");
+        if (BindAddress is not null && !IPAddress.TryParse(BindAddress, out _))
+            throw new NodeSettingsException($"network.bindAddress must be a valid IP address: {BindAddress}");
+        if ((TlsCertPath is null) != (TlsKeyPath is null))
+            throw new NodeSettingsException("network.tlsCertPath and network.tlsKeyPath must be set together.");
+
+        var nextAccept = existing.Capabilities.AcceptCompute;
+        if (RemoteCompute && Enabled)
+        {
+            var apps = nextAccept.AllowedApps.IsWildcard || nextAccept.AllowedApps.Values.Count > 0
+                ? nextAccept.AllowedApps
+                : ScopeAllowList.Of(["photos"]);
+            var cats = nextAccept.AllowedDataCategories.IsWildcard || nextAccept.AllowedDataCategories.Values.Count > 0
+                ? nextAccept.AllowedDataCategories
+                : ScopeAllowList.Of([DataCategories.MediaVision]);
+            nextAccept = new AcceptComputeCapability(true, apps, cats);
+        }
+        else if (!RemoteCompute || !Enabled)
+        {
+            nextAccept = nextAccept with { Enabled = false };
+        }
+
+        IReadOnlyDictionary<string, ShareAppEntry> nextShares = existing.Capabilities.ShareApps;
+        var nextAdmin = existing.Capabilities.AllowRemoteAdmin;
+        if (!Enabled)
+        {
+            var disabledShares = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal);
+            foreach (var (k, v) in existing.Capabilities.ShareApps)
+                disabledShares[k] = v.Enabled ? v with { Enabled = false, ShareGeneration = v.ShareGeneration + 1 } : v;
+            nextShares = disabledShares;
+            nextAdmin = new AllowRemoteAdminCapability(false);
+        }
+
+        return existing with
+        {
+            Capabilities = existing.Capabilities with
+            {
+                AcceptCompute = nextAccept,
+                ShareApps = nextShares,
+                AllowRemoteAdmin = nextAdmin,
+            },
+            Transport = new SecurityTransportPolicy(
+                RequireHttps: true,
+                TailscaleEnabled: TailscaleEnabled,
+                TailscaleOnly: TailscaleOnly,
+                BindAddress: BindAddress,
+                Port: Port,
+                TlsCertPath: TlsCertPath,
+                TlsKeyPath: TlsKeyPath),
+        };
+    }
+
+    /// <summary>Parses a legacy <c>settings.json</c> <c>network</c> object for deterministic v1 -> policy/1 migration.</summary>
+    public static LegacyNetworkSettingsV1 ParseLegacyV1(JsonObject obj, string sourcePath)
+    {
         var enabled = ReadBool(obj, "enabled", sourcePath);
         var remoteCompute = ReadBool(obj, "remoteCompute", sourcePath);
         var tailscaleEnabled = ReadBool(obj, "tailscaleEnabled", sourcePath);
@@ -47,6 +123,9 @@ public sealed record NetworkSettings(
             ValidatePort(p, $"{sourcePath}: \"network.port\"");
             port = p;
         }
+        int? httpGatewayPort = null;
+        if (obj["httpGatewayPort"] is { } httpNode && httpNode.GetValueKind() == JsonValueKind.Number && httpNode.AsValue().TryGetValue<int>(out var hp))
+            httpGatewayPort = hp;
         var bindAddress = ReadOptionalString(obj, "bindAddress", sourcePath);
         if (bindAddress is not null && !IPAddress.TryParse(bindAddress, out _))
             throw new NodeSettingsException($"{sourcePath}: \"network.bindAddress\" must be a valid IP address: {bindAddress}");
@@ -55,24 +134,17 @@ public sealed record NetworkSettings(
         if ((tlsCertPath is null) != (tlsKeyPath is null))
             throw new NodeSettingsException($"{sourcePath}: \"network.tlsCertPath\" and \"network.tlsKeyPath\" must be set together.");
 
-        return new NetworkSettings(enabled, port, bindAddress, remoteCompute, tlsCertPath, tlsKeyPath, tailscaleEnabled, tailscaleOnly, requireHttps);
-    }
-
-    public JsonObject ToJson()
-    {
-        var obj = new JsonObject
-        {
-            ["enabled"] = Enabled,
-            ["remoteCompute"] = RemoteCompute,
-        };
-        if (TailscaleEnabled) obj["tailscaleEnabled"] = true;
-        if (TailscaleOnly) obj["tailscaleOnly"] = true;
-        if (RequireHttps) obj["requireHttps"] = true;
-        if (Port is { } port) obj["port"] = port;
-        if (BindAddress is not null) obj["bindAddress"] = BindAddress;
-        if (TlsCertPath is not null) obj["tlsCertPath"] = TlsCertPath;
-        if (TlsKeyPath is not null) obj["tlsKeyPath"] = TlsKeyPath;
-        return obj;
+        return new LegacyNetworkSettingsV1(
+            Enabled: enabled,
+            RemoteCompute: remoteCompute,
+            RequireHttps: requireHttps,
+            HttpGatewayPort: httpGatewayPort,
+            TailscaleEnabled: tailscaleEnabled,
+            TailscaleOnly: tailscaleOnly,
+            BindAddress: bindAddress,
+            Port: port,
+            TlsCertPath: tlsCertPath,
+            TlsKeyPath: tlsKeyPath);
     }
 
     public static void ValidatePort(int port, string label = "port")
@@ -110,49 +182,64 @@ public sealed record NetworkSettings(
     }
 }
 
-/// <summary>One paired device recorded in <c>state/network-state.json</c>. Only the SHA-256 hash of its token is persisted.</summary>
-public sealed record PairedDeviceRecord(
-    string Id,
-    string Label,
-    string Kind,
-    string TokenSha256,
-    DateTime CreatedAt,
-    DateTime LastActiveAt);
-
-/// <summary>Public view of a paired device (never includes token material or hash).</summary>
+/// <summary>Public view of a paired device (exposes full effective grants, generation, and migrationState; never token material or hash).</summary>
 public sealed record PairedDeviceView(
     string Id,
     string Label,
     string Kind,
+    long Generation,
+    string MigrationState,
     DateTime CreatedAt,
-    DateTime LastActiveAt);
+    DateTime LastActiveAt,
+    IReadOnlyList<DeviceGrant> Grants)
+{
+    public static PairedDeviceView FromRecord(DeviceRecord record) => new(
+        record.Id,
+        record.Label,
+        record.Kind,
+        record.Generation,
+        record.MigrationState,
+        record.CreatedAt.UtcDateTime,
+        record.LastActiveAt.UtcDateTime,
+        record.Grants);
+}
 
-/// <summary>Machine-local network state in <c>state/network-state.json</c> (private 0600/user-ACL file).</summary>
+/// <summary>
+/// Machine-local network state in <c>state/network-state.json</c> (<c>minnex.node.network-state/2</c>,
+/// embedding <c>minnex.device-grants/1</c>, atomically persisted at mode <c>0600</c> inside a <c>0700</c> directory
+/// or Windows current-user ACL). Deterministically migrates legacy <c>network-state/1</c> with fail-closed grants.
+/// </summary>
 public sealed class NetworkStateStore
 {
     public const string FileName = "network-state.json";
-    public const string FormatId = "minnex.node.network-state/1";
+    public const string FormatId = "minnex.node.network-state/2";
+    public const string LegacyFormatId = "minnex.node.network-state/1";
     public const int MaxDeviceLabelLength = 64;
     public static readonly TimeSpan LastActiveFlushInterval = TimeSpan.FromSeconds(5);
 
     readonly string _filePath;
     readonly Func<string> _defaultComputerName;
     readonly TimeProvider _time;
+    readonly WorkAdmissionTracker? _workTracker;
     readonly Lock _gate = new();
-    readonly Dictionary<string, DateTime> _lastSavedActiveAt = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTimeOffset> _lastSavedActiveAt = new(StringComparer.Ordinal);
     StateData _data;
 
     sealed record StateData(
         string ComputerName,
         int? GatewayPort,
-        List<PairedDeviceRecord> Devices,
-        int? HttpGatewayPort = null);
+        List<DeviceRecord> Devices);
 
-    public NetworkStateStore(string stateDir, TimeProvider? time = null, Func<string>? defaultComputerName = null)
+    public NetworkStateStore(
+        string stateDir,
+        TimeProvider? time = null,
+        Func<string>? defaultComputerName = null,
+        WorkAdmissionTracker? workTracker = null)
     {
         _filePath = Path.Combine(stateDir, FileName);
         _time = time ?? TimeProvider.System;
         _defaultComputerName = defaultComputerName ?? ComputerNameResolver.ResolveDefault;
+        _workTracker = workTracker;
         _data = LoadOrInitialize();
         RecordSavedTimestampsLocked();
     }
@@ -169,24 +256,27 @@ public sealed class NetworkStateStore
         get { lock (_gate) return _data.GatewayPort; }
     }
 
-    public int? HttpGatewayPort
+    public string SetComputerName(string name)
     {
-        get { lock (_gate) return _data.HttpGatewayPort; }
+        var trimmed = ValidateComputerName(name);
+        lock (_gate)
+        {
+            var previous = _data;
+            _data = _data with { ComputerName = trimmed };
+            try { SaveLocked(); }
+            catch { _data = previous; throw; }
+            return _data.ComputerName;
+        }
     }
 
-    public string SetComputerName(string name)
+    public static string ValidateComputerName(string? name)
     {
         var trimmed = (name ?? "").Trim();
         if (trimmed.Length == 0 || trimmed.Length > 120)
             throw new ArgumentException("Computer name must be between 1 and 120 characters.", nameof(name));
         if (trimmed.Any(char.IsControl))
             throw new ArgumentException("Computer name must not contain control characters.", nameof(name));
-        lock (_gate)
-        {
-            _data = _data with { ComputerName = trimmed };
-            SaveLocked();
-            return _data.ComputerName;
-        }
+        return trimmed;
     }
 
     public void SetGatewayPort(int port)
@@ -195,19 +285,29 @@ public sealed class NetworkStateStore
         lock (_gate)
         {
             if (_data.GatewayPort == port) return;
+            var previous = _data;
             _data = _data with { GatewayPort = port };
-            SaveLocked();
+            try { SaveLocked(); }
+            catch { _data = previous; throw; }
         }
     }
 
-    public void SetHttpGatewayPort(int port)
+    /// <summary>Commits optional computerName and/or gatewayPort in a single atomic persistence write.</summary>
+    public void CommitGatewayState(string? computerName = null, int? gatewayPort = null)
     {
-        NetworkSettings.ValidatePort(port, "httpGatewayPort");
+        string? validatedName = computerName is not null ? ValidateComputerName(computerName) : null;
+        if (gatewayPort is { } p) NetworkSettings.ValidatePort(p, "gatewayPort");
+
         lock (_gate)
         {
-            if (_data.HttpGatewayPort == port) return;
-            _data = _data with { HttpGatewayPort = port };
-            SaveLocked();
+            var nextName = validatedName ?? _data.ComputerName;
+            var nextPort = gatewayPort ?? _data.GatewayPort;
+            if (string.Equals(nextName, _data.ComputerName, StringComparison.Ordinal) && nextPort == _data.GatewayPort)
+                return;
+            var previous = _data;
+            _data = _data with { ComputerName = nextName, GatewayPort = nextPort };
+            try { SaveLocked(); }
+            catch { _data = previous; throw; }
         }
     }
 
@@ -215,27 +315,66 @@ public sealed class NetworkStateStore
     {
         lock (_gate)
         {
-            return _data.Devices
-                .Select(d => new PairedDeviceView(d.Id, d.Label, d.Kind, d.CreatedAt, d.LastActiveAt))
-                .ToArray();
+            return _data.Devices.Select(PairedDeviceView.FromRecord).ToArray();
         }
     }
 
-    public (PairedDeviceView Device, string Token) AddDevice(string label, string kind)
+    public DeviceRecord? GetDevice(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        lock (_gate)
+        {
+            for (var i = 0; i < _data.Devices.Count; i++)
+            {
+                if (string.Equals(_data.Devices[i].Id, id, StringComparison.Ordinal))
+                    return _data.Devices[i];
+            }
+        }
+        return null;
+    }
+
+    public (PairedDeviceView Device, string Token) AddDevice(
+        string label,
+        string kind,
+        IReadOnlyList<ApprovedGrantTemplate>? approvedGrants = null,
+        string? inviteId = null)
     {
         var cleanLabel = SanitizeDeviceLabel(label, fallback: "Paired device");
-        var cleanKind = kind is "browser" or "mobile-browser" or "desktop" or "node" ? kind : "browser";
+        var cleanKind = DeviceKinds.IsValid(kind) ? kind : DeviceKinds.Browser;
         var id = "dev_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
         var token = Base64Url(RandomNumberGenerator.GetBytes(32));
         var hash = HashToken(token);
-        var now = _time.GetUtcNow().UtcDateTime;
-        var record = new PairedDeviceRecord(id, cleanLabel, cleanKind, hash, now, now);
+        var now = _time.GetUtcNow();
+        var minted = approvedGrants is { Count: > 0 }
+            ? approvedGrants.Select(t => t.Mint(now, inviteId)).ToArray()
+            : Array.Empty<DeviceGrant>();
+
+        var record = new DeviceRecord(
+            Id: id,
+            Label: cleanLabel,
+            Kind: cleanKind,
+            TokenSha256: hash,
+            Generation: 1,
+            MigrationState: MigrationStates.Explicit,
+            CreatedAt: now,
+            LastActiveAt: now,
+            Grants: minted);
+        ZeroTrustPolicy.ValidateDeviceRecord(record, requirePersistenceFields: true);
+
         lock (_gate)
         {
             _data.Devices.Add(record);
-            SaveLocked();
+            try
+            {
+                SaveLocked();
+            }
+            catch
+            {
+                _data.Devices.RemoveAt(_data.Devices.Count - 1);
+                throw;
+            }
         }
-        return (new PairedDeviceView(record.Id, record.Label, record.Kind, record.CreatedAt, record.LastActiveAt), token);
+        return (PairedDeviceView.FromRecord(record), token);
     }
 
     public PairedDeviceView? RenameDevice(string id, string label)
@@ -256,17 +395,74 @@ public sealed class NetworkStateStore
                 {
                     var updated = device with { Label = trimmed };
                     _data.Devices[i] = updated;
-                    try
-                    {
-                        SaveLocked();
-                    }
-                    catch
-                    {
-                        _data.Devices[i] = device;
-                        throw;
-                    }
-                    return new PairedDeviceView(updated.Id, updated.Label, updated.Kind, updated.CreatedAt, updated.LastActiveAt);
+                    try { SaveLocked(); }
+                    catch { _data.Devices[i] = device; throw; }
+                    return PairedDeviceView.FromRecord(updated);
                 }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Revokes one specific grant from a paired device and increments <c>device.generation</c>.</summary>
+    public (bool DeviceFound, bool GrantRemoved, PairedDeviceView? Updated) RevokeGrant(string deviceId, string grantId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(grantId))
+            return (false, false, null);
+
+        lock (_gate)
+        {
+            for (var i = 0; i < _data.Devices.Count; i++)
+            {
+                var device = _data.Devices[i];
+                if (!string.Equals(device.Id, deviceId, StringComparison.Ordinal)) continue;
+                var remaining = device.Grants.Where(g => !string.Equals(g.GrantId, grantId, StringComparison.Ordinal)).ToArray();
+                if (remaining.Length == device.Grants.Count)
+                    return (true, false, PairedDeviceView.FromRecord(device));
+
+                var updated = device with
+                {
+                    Generation = device.Generation + 1,
+                    Grants = remaining,
+                };
+                _data.Devices[i] = updated;
+                try { SaveLocked(); }
+                catch { _data.Devices[i] = device; throw; }
+                return (true, true, PairedDeviceView.FromRecord(updated));
+            }
+        }
+        return (false, false, null);
+    }
+
+    /// <summary>
+    /// Explicitly confirms a legacy (or existing) device's grants, transitioning <c>migrationState</c> to
+    /// <c>explicit</c>, replacing its grants with the owner-approved set, and incrementing <c>device.generation</c>.
+    /// </summary>
+    public PairedDeviceView? ConfirmDeviceGrants(string deviceId, IReadOnlyList<ApprovedGrantTemplate> approvedGrants)
+    {
+        ArgumentNullException.ThrowIfNull(approvedGrants);
+        if (string.IsNullOrWhiteSpace(deviceId)) return null;
+
+        var now = _time.GetUtcNow();
+        var minted = approvedGrants.Select(t => t.Mint(now)).ToArray();
+
+        lock (_gate)
+        {
+            for (var i = 0; i < _data.Devices.Count; i++)
+            {
+                var device = _data.Devices[i];
+                if (!string.Equals(device.Id, deviceId, StringComparison.Ordinal)) continue;
+                var updated = device with
+                {
+                    Generation = device.Generation + 1,
+                    MigrationState = MigrationStates.Explicit,
+                    Grants = minted,
+                };
+                ZeroTrustPolicy.ValidateDeviceRecord(updated, requirePersistenceFields: true);
+                _data.Devices[i] = updated;
+                try { SaveLocked(); }
+                catch { _data.Devices[i] = device; throw; }
+                return PairedDeviceView.FromRecord(updated);
             }
         }
         return null;
@@ -280,7 +476,8 @@ public sealed class NetworkStateStore
         return cleaned.Length > MaxDeviceLabelLength ? cleaned[..MaxDeviceLabelLength] : cleaned;
     }
 
-    public PairedDeviceView? AuthenticateToken(string? token)
+    /// <summary>Authenticates a bearer or session cookie token in constant time and returns the live <see cref="DeviceRecord"/>.</summary>
+    public DeviceRecord? AuthenticateDevice(string? token)
     {
         if (string.IsNullOrWhiteSpace(token)) return null;
         var hashBytes = Encoding.ASCII.GetBytes(HashToken(token.Trim()));
@@ -292,18 +489,21 @@ public sealed class NetworkStateStore
                 var candidate = Encoding.ASCII.GetBytes(device.TokenSha256);
                 if (candidate.Length == hashBytes.Length && CryptographicOperations.FixedTimeEquals(candidate, hashBytes))
                 {
-                    var now = _time.GetUtcNow().UtcDateTime;
+                    var now = _time.GetUtcNow();
                     var updated = device with { LastActiveAt = now };
                     _data.Devices[i] = updated;
                     var lastSaved = _lastSavedActiveAt.TryGetValue(device.Id, out var savedAt) ? savedAt : device.CreatedAt;
                     if (now - lastSaved >= LastActiveFlushInterval)
                         SaveLocked();
-                    return new PairedDeviceView(updated.Id, updated.Label, updated.Kind, updated.CreatedAt, updated.LastActiveAt);
+                    return updated;
                 }
             }
         }
         return null;
     }
+
+    public PairedDeviceView? AuthenticateToken(string? token) =>
+        AuthenticateDevice(token) is { } rec ? PairedDeviceView.FromRecord(rec) : null;
 
     public bool RevokeDevice(string id)
     {
@@ -334,8 +534,12 @@ public sealed class NetworkStateStore
         try { node = JsonNode.Parse(File.ReadAllText(_filePath)); }
         catch (JsonException e) { throw new NodeSettingsException($"{_filePath} is not valid JSON: {e.Message}"); }
 
-        if (node is not JsonObject obj || (string?)obj["format"] != FormatId)
-            throw new NodeSettingsException($"{_filePath} must have \"format\": \"{FormatId}\".");
+        if (node is not JsonObject obj)
+            throw new NodeSettingsException($"{_filePath} must be a JSON object.");
+
+        var format = (string?)obj["format"];
+        if (format is not (FormatId or LegacyFormatId))
+            throw new NodeSettingsException($"{_filePath} must have \"format\": \"{FormatId}\" (or legacy \"{LegacyFormatId}\").");
 
         var computerName = (string?)obj["computerName"];
         if (string.IsNullOrWhiteSpace(computerName)) computerName = _defaultComputerName();
@@ -354,67 +558,73 @@ public sealed class NetworkStateStore
             }
         }
 
-        int? httpPort = null;
-        if (obj["httpGatewayPort"] is { } httpPortNode && httpPortNode.GetValueKind() != JsonValueKind.Null)
+        var devices = new List<DeviceRecord>();
+        if (string.Equals(format, LegacyFormatId, StringComparison.Ordinal))
         {
-            if (httpPortNode.GetValueKind() == JsonValueKind.Number && httpPortNode.AsValue().TryGetValue<int>(out var hp))
+            if (obj["devices"] is JsonArray arr)
             {
-                NetworkSettings.ValidatePort(hp, $"{_filePath}: httpGatewayPort");
-                httpPort = hp;
+                foreach (var item in arr)
+                {
+                    if (item is not JsonObject d) continue;
+                    var id = (string?)d["id"];
+                    var label = (string?)d["label"];
+                    var kind = (string?)d["kind"] ?? DeviceKinds.Browser;
+                    var tokenSha = (string?)d["tokenSha256"];
+                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(label) || string.IsNullOrWhiteSpace(tokenSha)) continue;
+                    var created = DateTimeOffset.TryParse((string?)d["createdAt"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var c)
+                        ? c : DateTimeOffset.UtcNow;
+                    var active = DateTimeOffset.TryParse((string?)d["lastActiveAt"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var a)
+                        ? a : created;
+                    var migrated = ZeroTrustPolicy.MigrateLegacyDeviceV1(
+                        new LegacyDeviceV1(id, label, kind, tokenSha, created, active));
+                    devices.Add(migrated);
+                }
             }
-            else
-            {
-                throw new NodeSettingsException($"{_filePath}: httpGatewayPort must be an integer.");
-            }
+
+            var upgraded = new StateData(computerName.Trim(), port, devices);
+            _data = upgraded;
+            SaveLocked();
+            return upgraded;
         }
 
-        var devices = new List<PairedDeviceRecord>();
-        if (obj["devices"] is JsonArray arr)
+        // Format v2: read embedded minnex.device-grants/1 document.
+        if (obj["deviceGrants"] is JsonObject grantsObj)
         {
-            foreach (var item in arr)
+            try
+            {
+                var doc = DeviceGrantsDocument.FromJson(grantsObj);
+                devices.AddRange(doc.Devices);
+            }
+            catch (ZeroTrustPolicyException e)
+            {
+                throw new NodeSettingsException($"{_filePath}: {e.Message}");
+            }
+        }
+        else if (obj["devices"] is JsonArray devicesArr)
+        {
+            foreach (var item in devicesArr)
             {
                 if (item is not JsonObject d) continue;
-                var id = (string?)d["id"];
-                var label = (string?)d["label"];
-                var kind = (string?)d["kind"] ?? "browser";
-                var tokenSha = (string?)d["tokenSha256"];
-                if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(label) || string.IsNullOrWhiteSpace(tokenSha)) continue;
-                var created = DateTime.TryParse((string?)d["createdAt"], null, System.Globalization.DateTimeStyles.RoundtripKind, out var c)
-                    ? c : DateTime.UtcNow;
-                var active = DateTime.TryParse((string?)d["lastActiveAt"], null, System.Globalization.DateTimeStyles.RoundtripKind, out var a)
-                    ? a : created;
-                devices.Add(new PairedDeviceRecord(id, label, kind, tokenSha, created, active));
+                try { devices.Add(ZeroTrustPolicy.ParseDeviceRecord(d, requirePersistenceFields: true)); }
+                catch (ZeroTrustPolicyException e) { throw new NodeSettingsException($"{_filePath}: {e.Message}"); }
             }
         }
 
-        return new StateData(computerName.Trim(), port, devices, httpPort);
+        return new StateData(computerName.Trim(), port, devices);
     }
 
     void SaveLocked()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_filePath)!);
-        var devicesArr = new JsonArray();
-        foreach (var d in _data.Devices)
-        {
-            devicesArr.Add(new JsonObject
-            {
-                ["id"] = d.Id,
-                ["label"] = d.Label,
-                ["kind"] = d.Kind,
-                ["tokenSha256"] = d.TokenSha256,
-                ["createdAt"] = d.CreatedAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-                ["lastActiveAt"] = d.LastActiveAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-            });
-        }
+        using var writeOp = _workTracker?.Track(WorkKind.BackgroundWrite, out _);
+        AppRecordWriter.EnsurePrivateDirectory(Path.GetDirectoryName(_filePath)!);
+        var grantsDoc = new DeviceGrantsDocument(ZeroTrustFormats.DeviceGrants, _data.Devices);
         var root = new JsonObject
         {
             ["format"] = FormatId,
             ["computerName"] = _data.ComputerName,
             ["gatewayPort"] = _data.GatewayPort,
-            ["devices"] = devicesArr,
+            ["deviceGrants"] = grantsDoc.ToJson(),
         };
-        if (_data.HttpGatewayPort is { } httpPort)
-            root["httpGatewayPort"] = httpPort;
         var temp = $"{_filePath}.{Environment.ProcessId}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}.tmp";
         AppRecordWriter.WritePrivate(temp, root.ToJsonString(NodeJson.Indented) + "\n");
         try
@@ -469,7 +679,6 @@ internal static class BoundedProcess
                 return false;
             }
 
-            // Process has exited; finish draining pipes with a short bounded wait.
             if (!Task.WhenAll(stdoutTask, stderrTask).Wait(TimeSpan.FromSeconds(1))) return false;
             stdout = stdoutTask.Result;
             return process.ExitCode == 0;
@@ -555,7 +764,6 @@ public static partial class GatewayPortSelector
                 return existing;
         }
 
-        // Try randomized candidates in the unprivileged non-ephemeral range first.
         var span = PreferredRangeEnd - PreferredRangeStart + 1;
         for (var i = 0; i < 64; i++)
         {
@@ -564,7 +772,6 @@ public static partial class GatewayPortSelector
             if (probe(bindAddress, candidate)) return candidate;
         }
 
-        // Deterministic sweep fallback within the same unprivileged non-ephemeral band.
         for (var port = PreferredRangeStart; port <= PreferredRangeEnd; port++)
         {
             if (IsExcluded(port, excluded)) continue;
@@ -690,12 +897,12 @@ public static class HostAddresses
         return ips.Distinct().ToArray();
     }
 
-    /// <summary>
-    /// Returns ordered reachable host addresses suitable for pairing QR codes and links.
-    /// Physical LAN IPv4 (Ethernet ahead of Wi-Fi) is preferred first, then Tailscale, then other routable addresses.
-    /// Virtual/VM/container/VPN/NAT-only adapter addresses are excluded when any non-virtual address exists,
-    /// and IPv6 addresses are omitted whenever at least one IPv4 address exists (retained in GetLocalAddresses for TLS SANs).
-    /// </summary>
+    /// <summary>Collects all active non-loopback OS interfaces (IPv4 and IPv6) for strict <c>tailscaleOnly</c> bind resolution.</summary>
+    public static IReadOnlyList<NetworkInterfaceAddress> CollectActiveInterfaces() =>
+        CollectRankedCandidates(includeLoopback: false)
+            .Select(c => new NetworkInterfaceAddress(c.Address.ToString(), c.Kind))
+            .ToArray();
+
     public static IReadOnlyList<HostAddressCandidate> GetReachableAddresses() =>
         SelectReachableAddresses(CollectRankedCandidates(includeLoopback: false));
 
@@ -708,7 +915,6 @@ public static class HostAddresses
         return ipv4.Length > 0 ? ipv4 : pool;
     }
 
-    /// <summary>Describes the physical LAN medium for UI address labels ("Ethernet", "Wi-Fi", or "Home network").</summary>
     public static string DescribeMedium(HostAddressCandidate candidate)
     {
         var combined = $"{candidate.InterfaceName} {candidate.InterfaceDescription}".ToLowerInvariant();
@@ -745,9 +951,9 @@ public static class HostAddresses
     /// <summary>Returns the preferred active Tailscale address (IPv4 first, then IPv6), or null when Tailscale is unavailable.</summary>
     public static IPAddress? GetTailscaleAddress()
     {
-        var reachable = GetReachableAddresses();
-        return reachable.FirstOrDefault(c => c.Kind == "tailscale" && c.Address.AddressFamily == AddressFamily.InterNetwork)?.Address
-            ?? reachable.FirstOrDefault(c => c.Kind == "tailscale")?.Address;
+        var all = CollectRankedCandidates(includeLoopback: false);
+        return all.FirstOrDefault(c => c.Kind == "tailscale" && c.Address.AddressFamily == AddressFamily.InterNetwork)?.Address
+            ?? all.FirstOrDefault(c => c.Kind == "tailscale")?.Address;
     }
 
     public static string PreferredLanHost(IPAddress bindAddress, IReadOnlyList<HostAddressCandidate>? reachableAddresses = null)
@@ -760,10 +966,6 @@ public static class HostAddresses
         return preferred?.FormattedHost ?? "127.0.0.1";
     }
 
-    /// <summary>
-    /// Resolves the host's stable RFC 6762 mDNS <c>&lt;host&gt;.local</c> hostname for LAN pairing URLs
-    /// and TLS SANs, preferring macOS Bonjour <c>LocalHostName</c> when available.
-    /// </summary>
     public static string? ResolveLocalMdnsHost()
     {
         if (OperatingSystem.IsMacOS())
@@ -777,10 +979,6 @@ public static class HostAddresses
         return NormalizeLocalMdnsHost(Environment.MachineName);
     }
 
-    /// <summary>
-    /// Validates and canonicalizes a raw machine host name to a lowercase <c>&lt;label&gt;.local</c> mDNS hostname,
-    /// returning null for loopback, IP literals, or invalid DNS labels.
-    /// </summary>
     public static string? NormalizeLocalMdnsHost(string? rawHost)
     {
         if (string.IsNullOrWhiteSpace(rawHost)) return null;
@@ -880,22 +1078,13 @@ public static class HostAddresses
         return true;
     }
 
-    public static bool IsTailscaleAddress(IPAddress ip)
-    {
-        var b = ip.GetAddressBytes();
-        if (ip.AddressFamily == AddressFamily.InterNetwork && b.Length == 4)
-            return b[0] == 100 && b[1] >= 64 && b[1] <= 127;
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && b.Length == 16)
-            return b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0;
-        return false;
-    }
+    public static bool IsTailscaleAddress(IPAddress ip) => ZeroTrustPolicy.IsTailscaleIp(ip);
 
     static bool IsVirtualOrNatOnly(IPAddress ip, string name, string description, NetworkInterfaceType interfaceType)
     {
         if (ip.AddressFamily == AddressFamily.InterNetwork)
         {
             var b = ip.GetAddressBytes();
-            // QEMU / SLIRP / VirtualBox default NAT-only /24 range.
             if (b.Length == 4 && b[0] == 10 && b[1] == 0 && b[2] == 2)
                 return true;
         }
@@ -904,7 +1093,6 @@ public static class HostAddresses
             return true;
 
         var combined = $"{name} {description}".ToLowerInvariant();
-        // Never penalize Tailscale even when its interface is reported as Tunnel/tun/wintun.
         if (combined.Contains("tailscale", StringComparison.Ordinal))
             return false;
 

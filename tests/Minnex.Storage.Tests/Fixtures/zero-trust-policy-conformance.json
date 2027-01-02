@@ -1,0 +1,2265 @@
+{
+  "format": "minnex.zero-trust-conformance/1",
+  "specVersion": "1.0.0",
+  "specDocument": "shared/specs/M-zero-trust-capabilities-and-lifecycle.md",
+  "canonicalDataCategories": [
+    "media_vision",
+    "maps_places",
+    "public_corpus",
+    "personal_notes",
+    "correspondence",
+    "financial",
+    "health_medical"
+  ],
+  "defaultLocalOnlyCategories": [
+    "health_medical"
+  ],
+  "capabilities": [
+    "runLocal",
+    "sendCompute",
+    "acceptCompute",
+    "shareApps",
+    "allowRemoteAdmin"
+  ],
+  "grantTypes": [
+    "app:view",
+    "app:edit",
+    "compute:submit",
+    "admin:update"
+  ],
+  "listenerAndResidencyVectors": [
+    {
+      "id": "LR-001",
+      "description": "Default fresh host with only runLocal enabled opens zero non-loopback ports and does not stay resident.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 1,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": false,
+        "keepsNodeResidentForNetwork": false
+      }
+    },
+    {
+      "id": "LR-002",
+      "description": "Enabling sendCompute with paired outbound peer workers or external/local LLM provider (Ollama) opens zero inbound ports.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 2,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": false, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {
+          "peer_gaming_desktop": {
+            "peerId": "peer_gaming_desktop",
+            "label": "Gaming Desktop",
+            "enabled": true,
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "peerGeneration": 1
+          }
+        }
+      },
+      "expected": {
+        "shouldRunHttpsListener": false,
+        "keepsNodeResidentForNetwork": false
+      }
+    },
+    {
+      "id": "LR-003",
+      "description": "Enabling acceptCompute starts the shared HTTPS listener and keeps Node resident.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 3,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": true,
+        "keepsNodeResidentForNetwork": true
+      }
+    },
+    {
+      "id": "LR-004",
+      "description": "Enabling shareApps for one Photos library starts the shared HTTPS listener while keeping acceptCompute off.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 4,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": true,
+        "keepsNodeResidentForNetwork": true
+      }
+    },
+    {
+      "id": "LR-005",
+      "description": "Disabling Photos sharing while Study remains shared keeps listener active for Study only.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 5,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": false, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 2 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": true,
+        "keepsNodeResidentForNetwork": true
+      }
+    },
+    {
+      "id": "LR-006",
+      "description": "Enabling allowRemoteAdmin alone starts the shared HTTPS listener for remote admin only.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 6,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": true }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": true,
+        "keepsNodeResidentForNetwork": true
+      }
+    },
+    {
+      "id": "LR-007",
+      "description": "Disabling the last active inbound capability (acceptCompute off after Photos off) stops the listener and releases Node residency.",
+      "policy": {
+        "format": "minnex.security-policy/1",
+        "policyVersion": 7,
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": false, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 2 },
+            "study": { "enabled": false, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        },
+        "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+        "outboundPeers": {}
+      },
+      "expected": {
+        "shouldRunHttpsListener": false,
+        "keepsNodeResidentForNetwork": false
+      }
+    }
+  ],
+  "inboundAuthorizationVectors": [
+    {
+      "id": "IA-001",
+      "description": "Local desktop session on loopback without gateway device header succeeds when all remote sharing is off (runLocal invariant).",
+      "boundary": "app",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": false, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": true,
+        "isHttps": false,
+        "hasGatewayDeviceHeader": false,
+        "hasValidLocalLaunchCredential": true,
+        "authMethod": "local-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": null,
+      "expected": {
+        "allowed": true,
+        "scope": "runLocal"
+      }
+    },
+    {
+      "id": "IA-002",
+      "description": "Photos-only phone allowed to view shared Photos library over HTTPS.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000001",
+        "shareGeneration": 1
+      }
+    },
+    {
+      "id": "IA-003",
+      "description": "Finding 1 core regression: Photos-only phone DENIED when Photos sharing is OFF even while acceptCompute is ON and gateway proxies to loopback Host.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": false, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": true,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "library_sharing_disabled"
+      }
+    },
+    {
+      "id": "IA-004",
+      "description": "Photos phone granted lib_main is denied access to a second shared Photos library lib_work.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "photos:lib_work": { "enabled": true, "app": "photos", "libraryId": "lib_work", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_work",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-005",
+      "description": "Photos viewer with app:view only is denied mutating POST request when host allows edits.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": true, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "POST",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/albums"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "edit_grant_required"
+      }
+    },
+    {
+      "id": "IA-006",
+      "description": "Photos viewer with explicit app:edit grant is denied mutation when host allowEdits is false.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "POST",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/albums"
+      },
+      "device": {
+        "id": "dev_0000000000000002",
+        "label": "Tablet",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000002",
+            "type": "app:edit",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "app_edit_disabled"
+      }
+    },
+    {
+      "id": "IA-007",
+      "description": "Photos viewer with explicit app:edit grant is allowed non-admin mutation when host allowEdits is true.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": true, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "POST",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/albums"
+      },
+      "device": {
+        "id": "dev_0000000000000002",
+        "label": "Tablet",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000002",
+            "type": "app:edit",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000002"
+      }
+    },
+    {
+      "id": "IA-008",
+      "description": "Photos viewer even with app:edit is ALWAYS blocked from host-admin endpoints.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": true, "shareGeneration": 2 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "PUT",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/app/network/access"
+      },
+      "device": {
+        "id": "dev_0000000000000002",
+        "label": "Tablet",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000002",
+            "type": "app:edit",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "device_scope_forbidden"
+      }
+    },
+    {
+      "id": "IA-009",
+      "description": "Photos-only phone cannot open Study even when Study is actively shared.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "study",
+        "libraryId": null,
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-010",
+      "description": "Study-only browser can view Study when shared, but cannot open Photos or mutate Study host settings.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": true, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "PUT",
+        "app": "study",
+        "libraryId": null,
+        "subPath": "/api/network/settings"
+      },
+      "device": {
+        "id": "dev_0000000000000003",
+        "label": "Laptop Browser",
+        "kind": "browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000003",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "study", "libraryId": null },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "device_scope_forbidden"
+      }
+    },
+    {
+      "id": "IA-011",
+      "description": "Compute worker with compute:submit (photos, media_vision) allowed to run photos/media_vision when acceptCompute is on.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/library/analyze",
+        "sourceApp": "photos",
+        "dataCategory": "media_vision"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000004"
+      }
+    },
+    {
+      "id": "IA-012",
+      "description": "Compute worker denied submitting health_medical category when grant only covers media_vision.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": "*", "allowedDataCategories": "*" },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/library/analyze",
+        "sourceApp": "photos",
+        "dataCategory": "health_medical"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "compute_category_forbidden"
+      }
+    },
+    {
+      "id": "IA-013",
+      "description": "Compute worker denied submitting compute jobs when acceptCompute is OFF even while Photos sharing is ON.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/library/analyze",
+        "sourceApp": "photos",
+        "dataCategory": "media_vision"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "capability_disabled"
+      }
+    },
+    {
+      "id": "IA-014",
+      "description": "Finding 2 core regression: Compute worker Bearer token CANNOT browse Photos even when Photos is shared.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-015",
+      "description": "Finding 2 core regression: Compute worker Bearer token CANNOT invoke POST /node/v1/admin/update even when allowRemoteAdmin is true.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": true }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/admin/update"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-016",
+      "description": "Admin desktop device with admin:update grant is denied when host allowRemoteAdmin is false.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/admin/update"
+      },
+      "device": {
+        "id": "dev_0000000000000005",
+        "label": "Workstation",
+        "kind": "desktop",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000005",
+            "type": "admin:update",
+            "scope": "node",
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "admin_remote_disabled"
+      }
+    },
+    {
+      "id": "IA-017",
+      "description": "Admin desktop device with admin:update grant over HTTPS Bearer succeeds when host allowRemoteAdmin is true.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": true }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/admin/update"
+      },
+      "device": {
+        "id": "dev_0000000000000005",
+        "label": "Workstation",
+        "kind": "desktop",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000005",
+            "type": "admin:update",
+            "scope": "node",
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000005"
+      }
+    },
+    {
+      "id": "IA-018",
+      "description": "Browser cookie is always rejected on POST /node/v1/admin/update even if device holds admin:update.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": true }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": false,
+        "authMethod": "suite-cookie",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/admin/update"
+      },
+      "device": {
+        "id": "dev_0000000000000005",
+        "label": "Workstation",
+        "kind": "desktop",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000005",
+            "type": "admin:update",
+            "scope": "node",
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "device_scope_forbidden"
+      }
+    },
+    {
+      "id": "IA-019",
+      "description": "Suite grant with includeFutureApps=false denies newly installed finance app even when finance sharing is enabled.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 1 },
+            "finance": { "enabled": true, "app": "finance", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "suite-cookie",
+        "method": "GET",
+        "app": "finance",
+        "libraryId": null,
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000006",
+        "label": "Tablet",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000006",
+            "type": "app:view",
+            "target": { "kind": "suite", "includeFutureApps": false, "grantedAppsSnapshot": ["photos", "study"] },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-020",
+      "description": "Suite grant with includeFutureApps=true still requires the newly installed app's host shareApps toggle to be enabled.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "finance": { "enabled": false, "app": "finance", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "suite-cookie",
+        "method": "GET",
+        "app": "finance",
+        "libraryId": null,
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000007",
+        "label": "Workstation Browser",
+        "kind": "browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000007",
+            "type": "app:view",
+            "target": { "kind": "suite", "includeFutureApps": true },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "app_sharing_disabled"
+      }
+    },
+    {
+      "id": "IA-021",
+      "description": "Plaintext non-HTTPS remote request is always denied with https_required.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": false,
+        "forwardedProto": "http",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "https_required"
+      }
+    },
+    {
+      "id": "IA-022",
+      "description": "Legacy device awaiting owner scope confirmation fails closed with legacy_confirmation_required.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000008",
+        "label": "Old Phone",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "legacy-pending-confirmation",
+        "grants": []
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "legacy_confirmation_required"
+      }
+    },
+    {
+      "id": "IA-023",
+      "description": "Expired device grant is denied even while device record exists and capability is enabled.",
+      "boundary": "gateway",
+      "now": "2027-02-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000009",
+        "label": "Guest Tablet",
+        "kind": "mobile-browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000009",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z",
+            "expiresAt": "2027-01-15T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    },
+    {
+      "id": "IA-024",
+      "description": "Gateway compute request arriving during NodeDrain is refused with 503 draining.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": true, "allowedApps": ["photos"], "allowedDataCategories": ["media_vision"] },
+          "shareApps": {},
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "isDraining": true,
+        "authMethod": "bearer",
+        "method": "POST",
+        "app": "node",
+        "subPath": "/v1/library/analyze",
+        "sourceApp": "photos",
+        "dataCategory": "media_vision"
+      },
+      "device": {
+        "id": "dev_0000000000000004",
+        "label": "Laptop",
+        "kind": "node",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000004",
+            "type": "compute:submit",
+            "allowedApps": ["photos"],
+            "allowedDataCategories": ["media_vision"],
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 503,
+        "code": "draining"
+      }
+    },
+    {
+      "id": "IA-025",
+      "description": "Suite grant with includeFutureApps=true allows newly installed finance app once host enables finance sharing.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "finance": { "enabled": true, "app": "finance", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "suite-cookie",
+        "method": "GET",
+        "app": "finance",
+        "libraryId": null,
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000007",
+        "label": "Workstation Browser",
+        "kind": "browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000007",
+            "type": "app:view",
+            "target": { "kind": "suite", "includeFutureApps": true },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000007",
+        "shareGeneration": 1
+      }
+    },
+    {
+      "id": "IA-026",
+      "description": "Stale device generation after grant revocation or rotation fails closed with 401 unauthorized.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "expectedDeviceGeneration": 1,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000001",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "generation": 2,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000001",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" },
+            "generation": 2,
+            "grantedAt": "2027-01-01T11:30:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 401,
+        "code": "unauthorized"
+      }
+    },
+    {
+      "id": "IA-027",
+      "description": "Study-only browser is allowed read access to Study when Study sharing is enabled.",
+      "boundary": "both",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "study",
+        "libraryId": null,
+        "subPath": "/"
+      },
+      "device": {
+        "id": "dev_0000000000000003",
+        "label": "Laptop Browser",
+        "kind": "browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000003",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "study", "libraryId": null },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": true,
+        "grantId": "grt_0000000000000003",
+        "shareGeneration": 1
+      }
+    },
+    {
+      "id": "IA-028",
+      "description": "Study-only browser is denied access to Photos even when Photos sharing is enabled.",
+      "boundary": "gateway",
+      "now": "2027-01-01T12:00:00Z",
+      "hostPolicy": {
+        "capabilities": {
+          "runLocal": { "enabled": true },
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+          "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+          "shareApps": {
+            "photos:lib_main": { "enabled": true, "app": "photos", "libraryId": "lib_main", "allowEdits": false, "shareGeneration": 1 },
+            "study": { "enabled": true, "app": "study", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+          },
+          "allowRemoteAdmin": { "enabled": false }
+        }
+      },
+      "request": {
+        "isLoopback": false,
+        "isHttps": true,
+        "forwardedProto": "https",
+        "hasGatewayDeviceHeader": true,
+        "authMethod": "app-cookie",
+        "method": "GET",
+        "app": "photos",
+        "libraryId": "lib_main",
+        "subPath": "/api/photos"
+      },
+      "device": {
+        "id": "dev_0000000000000003",
+        "label": "Laptop Browser",
+        "kind": "browser",
+        "generation": 1,
+        "migrationState": "explicit",
+        "grants": [
+          {
+            "grantId": "grt_0000000000000003",
+            "type": "app:view",
+            "target": { "kind": "app", "app": "study", "libraryId": null },
+            "generation": 1,
+            "grantedAt": "2027-01-01T10:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "allowed": false,
+        "status": 403,
+        "code": "grant_missing"
+      }
+    }
+  ],
+  "cookieAndInviteScopingVectors": [
+    {
+      "id": "CI-001",
+      "description": "Single-use Photos viewer invite sets ONLY minnex_photos_gw (Path=/photos/; Secure; HttpOnly; SameSite=Lax), sets NO minnex_gw, and closes after 1 redemption.",
+      "invite": {
+        "usageMode": "single_use",
+        "approvedGrants": [
+          { "type": "app:view", "target": { "kind": "app", "app": "photos", "libraryId": "lib_main" } }
+        ]
+      },
+      "expected": {
+        "cookiesIssued": [
+          { "name": "minnex_photos_gw", "path": "/photos/", "secure": true, "httpOnly": true, "sameSite": "Lax" }
+        ],
+        "suiteCookieIssued": false,
+        "secondRedemptionStatus": 403,
+        "secondRedemptionCode": "pairing_closed"
+      }
+    },
+    {
+      "id": "CI-002",
+      "description": "Single-use Study viewer invite sets ONLY minnex_study_gw (Path=/study/) and never issues minnex_gw or minnex_photos_gw.",
+      "invite": {
+        "usageMode": "single_use",
+        "approvedGrants": [
+          { "type": "app:view", "target": { "kind": "app", "app": "study", "libraryId": null } }
+        ]
+      },
+      "expected": {
+        "cookiesIssued": [
+          { "name": "minnex_study_gw", "path": "/study/", "secure": true, "httpOnly": true, "sameSite": "Lax" }
+        ],
+        "suiteCookieIssued": false
+      }
+    },
+    {
+      "id": "CI-003",
+      "description": "Explicit suite invite issues minnex_gw (Path=/) plus landing app cookie, strictly Secure and HttpOnly.",
+      "invite": {
+        "usageMode": "multi_device_window",
+        "approvedGrants": [
+          { "type": "app:view", "target": { "kind": "suite", "includeFutureApps": false, "grantedAppsSnapshot": ["photos", "study"] } }
+        ]
+      },
+      "expected": {
+        "cookiesIssued": [
+          { "name": "minnex_photos_gw", "path": "/photos/", "secure": true, "httpOnly": true, "sameSite": "Lax" },
+          { "name": "minnex_gw", "path": "/", "secure": true, "httpOnly": true, "sameSite": "Lax" }
+        ],
+        "suiteCookieIssued": true,
+        "secondRedemptionAllowedUntilClosed": true
+      }
+    },
+    {
+      "id": "CI-004",
+      "description": "Browser QR URL must use https://, never carry ?code= in HTTP query string, and place any prefill code solely in URL fragment.",
+      "qrUrl": "https://workstation.local:24810/pair?app=photos&invite=inv_0011223344556677#code=ABCD-EFGH",
+      "expected": {
+        "scheme": "https",
+        "queryContainsCode": false,
+        "fragmentContainsCode": true,
+        "responseCacheControl": "no-store",
+        "responseReferrerPolicy": "no-referrer"
+      }
+    },
+    {
+      "id": "CI-005",
+      "description": "When Minnex.Node is unreachable during Photos invite request, no local fallback QR code is generated.",
+      "nodeReachable": false,
+      "expected": {
+        "ok": false,
+        "code": "node_unavailable",
+        "qrCode": null
+      }
+    }
+  ],
+  "legacyMigrationVectors": [
+    {
+      "id": "LM-001",
+      "description": "Legacy network-state/1 node device migrates strictly to compute:submit (photos, media_vision) with zero app or admin grants.",
+      "legacyDevice": {
+        "id": "dev_1111222233334444",
+        "label": "Gaming Desktop",
+        "kind": "node",
+        "tokenSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "createdAt": "2026-12-01T00:00:00Z",
+        "lastActiveAt": "2026-12-31T00:00:00Z"
+      },
+      "expected": {
+        "migrationState": "legacy-migrated",
+        "generation": 1,
+        "grantTypes": ["compute:submit"],
+        "allowedApps": ["photos"],
+        "allowedDataCategories": ["media_vision"],
+        "hasAppViewGrant": false,
+        "hasAdminUpdateGrant": false
+      }
+    },
+    {
+      "id": "LM-002",
+      "description": "Legacy network-state/1 mobile-browser device migrates fail-closed to legacy-pending-confirmation with zero grants.",
+      "legacyDevice": {
+        "id": "dev_2222333344445555",
+        "label": "Phone",
+        "kind": "mobile-browser",
+        "tokenSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "createdAt": "2026-12-01T00:00:00Z",
+        "lastActiveAt": "2026-12-31T00:00:00Z"
+      },
+      "expected": {
+        "migrationState": "legacy-pending-confirmation",
+        "generation": 1,
+        "grantTypes": [],
+        "hasAppViewGrant": false,
+        "hasAdminUpdateGrant": false
+      }
+    },
+    {
+      "id": "LM-003",
+      "description": "Legacy network-state/1 desktop device migrates fail-closed with zero automatic suite or admin:update escalation.",
+      "legacyDevice": {
+        "id": "dev_3333444455556666",
+        "label": "Laptop",
+        "kind": "desktop",
+        "tokenSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "createdAt": "2026-12-01T00:00:00Z",
+        "lastActiveAt": "2026-12-31T00:00:00Z"
+      },
+      "expected": {
+        "migrationState": "legacy-pending-confirmation",
+        "generation": 1,
+        "grantTypes": [],
+        "hasAppViewGrant": false,
+        "hasAdminUpdateGrant": false
+      }
+    },
+    {
+      "id": "LM-004",
+      "description": "Legacy settings with requireHttps=false and bindAddress=0.0.0.0 + tailscaleOnly=true upgrade fail-closed to requireHttps=true and null bindAddress.",
+      "legacyNetworkSettings": {
+        "enabled": true,
+        "remoteCompute": true,
+        "requireHttps": false,
+        "httpGatewayPort": 24811,
+        "tailscaleEnabled": true,
+        "tailscaleOnly": true,
+        "bindAddress": "0.0.0.0"
+      },
+      "expected": {
+        "requireHttps": true,
+        "httpGatewayPortRemoved": true,
+        "bindAddress": null,
+        "tailscaleOnly": true,
+        "acceptComputeEnabled": true,
+        "autoEnabledUnsharedApps": []
+      }
+    }
+  ],
+  "outboundComputePrivacyVectors": [
+    {
+      "id": "OC-001",
+      "description": "Global sendCompute disabled blocks all outbound batches before serialization.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "photos", "dataCategory": "media_vision" },
+      "expected": { "allowed": false, "code": "send_compute_disabled" }
+    },
+    {
+      "id": "OC-002",
+      "description": "Gaming Desktop trusted for photos + media_vision is allowed Photos vision batch.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_gaming_desktop",
+        "label": "Gaming Desktop",
+        "enabled": true,
+        "allowedApps": ["photos"],
+        "allowedDataCategories": ["media_vision"],
+        "peerGeneration": 1
+      },
+      "job": { "app": "photos", "dataCategory": "media_vision" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "OC-003",
+      "description": "Gaming Desktop trusted only for photos + media_vision is denied Study public_corpus batch.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_gaming_desktop",
+        "label": "Gaming Desktop",
+        "enabled": true,
+        "allowedApps": ["photos"],
+        "allowedDataCategories": ["media_vision"],
+        "peerGeneration": 1
+      },
+      "job": { "app": "study", "dataCategory": "public_corpus" },
+      "expected": { "allowed": false, "code": "peer_app_not_allowed" }
+    },
+    {
+      "id": "OC-004",
+      "description": "Gaming Desktop trusted for photos + media_vision is denied photos + personal_notes category.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_gaming_desktop",
+        "label": "Gaming Desktop",
+        "enabled": true,
+        "allowedApps": ["photos"],
+        "allowedDataCategories": ["media_vision"],
+        "peerGeneration": 1
+      },
+      "job": { "app": "photos", "dataCategory": "personal_notes" },
+      "expected": { "allowed": false, "code": "peer_category_not_allowed" }
+    },
+    {
+      "id": "OC-005",
+      "description": "Home Server granted wildcard apps and categories is allowed Study personal_notes.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "study", "dataCategory": "personal_notes" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "OC-006",
+      "description": "Home Server granted wildcard apps and categories is allowed Conversations correspondence and Finance financial.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "finance", "dataCategory": "financial" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "OC-007",
+      "description": "health_medical stays local-only on Laptop by default even when Home Server has wildcard permissions.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "health", "dataCategory": "health_medical" },
+      "expected": { "allowed": false, "code": "category_local_only" }
+    },
+    {
+      "id": "OC-008",
+      "description": "When owner explicitly removes health_medical from localOnlyCategories, Home Server with wildcard is allowed health_medical.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": [] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "health", "dataCategory": "health_medical" },
+      "expected": { "allowed": true }
+    },
+    {
+      "id": "OC-009",
+      "description": "Peer-level deniedDataCategories overrides wildcard allowedDataCategories.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "deniedDataCategories": ["financial"],
+        "peerGeneration": 1
+      },
+      "job": { "app": "finance", "dataCategory": "financial" },
+      "expected": { "allowed": false, "code": "peer_category_denied" }
+    },
+    {
+      "id": "OC-010",
+      "description": "Disabled peer is denied before serialization.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_gaming_desktop",
+        "label": "Gaming Desktop",
+        "enabled": false,
+        "allowedApps": ["photos"],
+        "allowedDataCategories": ["media_vision"],
+        "peerGeneration": 2
+      },
+      "job": { "app": "photos", "dataCategory": "media_vision" },
+      "expected": { "allowed": false, "code": "peer_disabled" }
+    },
+    {
+      "id": "OC-011",
+      "description": "Unknown or unstandardized DataCategory fails closed before serialization.",
+      "hostPolicy": {
+        "capabilities": {
+          "sendCompute": { "enabled": true, "localOnlyCategories": [] }
+        }
+      },
+      "peerPolicy": {
+        "peerId": "peer_home_server",
+        "label": "Home Server",
+        "enabled": true,
+        "allowedApps": "*",
+        "allowedDataCategories": "*",
+        "peerGeneration": 1
+      },
+      "job": { "app": "health", "dataCategory": "biometric_raw" },
+      "expected": { "allowed": false, "code": "unknown_data_category" }
+    }
+  ],
+  "transportBindingVectors": [
+    {
+      "id": "TB-001",
+      "description": "tailscaleOnly=true with explicit wildcard bindAddress 0.0.0.0 is rejected before Kestrel start.",
+      "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true, "bindAddress": "0.0.0.0" },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" },
+        { "address": "100.64.10.5", "kind": "tailscale" }
+      ],
+      "expected": { "ok": false, "status": 400, "code": "invalid_bind_conflict", "boundAddress": null }
+    },
+    {
+      "id": "TB-002",
+      "description": "tailscaleOnly=true with explicit LAN bindAddress 192.168.1.40 is rejected.",
+      "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true, "bindAddress": "192.168.1.40" },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" },
+        { "address": "100.64.10.5", "kind": "tailscale" }
+      ],
+      "expected": { "ok": false, "status": 400, "code": "invalid_bind_conflict", "boundAddress": null }
+    },
+    {
+      "id": "TB-003",
+      "description": "tailscaleOnly=true with null bindAddress resolves strictly to active Tailscale IPv4.",
+      "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true, "bindAddress": null },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" },
+        { "address": "100.64.10.5", "kind": "tailscale" },
+        { "address": "fd7a:115c:a1e0::12", "kind": "tailscale" }
+      ],
+      "expected": { "ok": true, "boundAddress": "100.64.10.5", "advertisesLan": false }
+    },
+    {
+      "id": "TB-004",
+      "description": "tailscaleOnly=true with IPv6-only Tailscale interface binds strictly to Tailscale IPv6.",
+      "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true, "bindAddress": null },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" },
+        { "address": "fd7a:115c:a1e0::12", "kind": "tailscale" }
+      ],
+      "expected": { "ok": true, "boundAddress": "fd7a:115c:a1e0::12", "advertisesLan": false }
+    },
+    {
+      "id": "TB-005",
+      "description": "tailscaleOnly=true with no active Tailscale interface fails closed and binds zero sockets.",
+      "transport": { "requireHttps": true, "tailscaleEnabled": true, "tailscaleOnly": true, "bindAddress": null },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" }
+      ],
+      "expected": { "ok": false, "status": 503, "code": "tailscale_interface_unavailable", "boundAddress": null, "listening": false }
+    },
+    {
+      "id": "TB-006",
+      "description": "Finding 11 restriction safety: narrowing 0.0.0.0 -> tailscaleOnly when Tailscale interface is missing must NOT restart the broader 0.0.0.0 listener.",
+      "previousState": { "listening": true, "boundAddress": "0.0.0.0", "tailscaleOnly": false },
+      "requestedState": { "tailscaleOnly": true, "bindAddress": null },
+      "activeInterfaces": [
+        { "address": "192.168.1.40", "kind": "lan" }
+      ],
+      "expected": {
+        "ok": false,
+        "code": "tailscale_interface_unavailable",
+        "listeningAfterError": false,
+        "restartedBroaderPreviousListener": false
+      }
+    },
+    {
+      "id": "TB-007",
+      "description": "Finding 11 persistence atomicity: settings.json write failure after binding a new port immediately stops the newly bound listener.",
+      "previousState": { "listening": false, "boundAddress": null },
+      "requestedState": { "acceptCompute": true, "port": 24820 },
+      "faultInjected": "settings_save_io_error",
+      "expected": {
+        "ok": false,
+        "listeningAfterError": false,
+        "orphanSockets": 0,
+        "persistedStateMatchesLiveSockets": true
+      }
+    }
+  ],
+  "lifecycleAndReliabilityVectors": [
+    {
+      "id": "LRV-001",
+      "finding": 4,
+      "description": "Scope 1 library pause stops Photos pool dispatch AND Photos local fallback without pausing Node inbound compute.",
+      "expected": {
+        "photosRemoteBatchesStarted": 0,
+        "photosLocalFallbackStarts": 0,
+        "nodeInboundComputeAllowed": true
+      }
+    },
+    {
+      "id": "LRV-002",
+      "finding": 4,
+      "description": "Scope 2 local worker pause/disable persists across Node restart and requires Node confirmation before UI reports success.",
+      "expected": {
+        "persistedAcrossRestart": true,
+        "uiShowsSuccessWhenNodeUnreachable": false,
+        "errorCodeWhenNodeUnreachable": "node_unavailable"
+      }
+    },
+    {
+      "id": "LRV-003",
+      "finding": 5,
+      "description": "Waiting inbound job blocked on execution semaphore when acceptCompute turns off records zero inference starts and returns 403.",
+      "expected": {
+        "waitingJobInferenceStarts": 0,
+        "waitingJobStatus": 403,
+        "waitingJobCode": "capability_disabled",
+        "inFlightItemsAfter": 0
+      }
+    },
+    {
+      "id": "LRV-004",
+      "finding": 5,
+      "description": "Quick disable followed by re-enable increments generation counter and never resurrects work admitted under the prior generation.",
+      "expected": {
+        "priorGenerationStarts": 0,
+        "generationStrictlyIncremented": true
+      }
+    },
+    {
+      "id": "LRV-005",
+      "finding": 5,
+      "description": "Removing an outbound peer from the local pool cancels in-flight sends to that peer without claiming remote access revocation.",
+      "expected": {
+        "outboundSendCanceled": true,
+        "lateCompletionDiscarded": true,
+        "claimsRemoteAccessRevoked": false
+      }
+    },
+    {
+      "id": "LRV-006",
+      "finding": 6,
+      "description": "Desktop reconnect probes over pinned TLS with Bearer token, exchanges via POST /pair/session for minnex_<app>_gw, and treats 401/403/cert_mismatch as terminal.",
+      "expected": {
+        "sendsBearerOnProbe": true,
+        "callsPairSessionExchange": true,
+        "setsLocalLaunchCookieOnRemote": false,
+        "autoRetriesOn401": false,
+        "autoRetriesOn403": false,
+        "autoRetriesOnCertMismatch": false
+      }
+    },
+    {
+      "id": "LRV-007",
+      "finding": 7,
+      "description": "Selecting local mode or remote B while probe A is pending invalidates A via monotonic selectionId across late success and late timeout.",
+      "expected": {
+        "staleProbeCallbacksInvoked": 0,
+        "staleRetryTimersCreated": 0,
+        "staleDiskWritesCommitted": 0,
+        "finalUiAndDiskAgree": true
+      }
+    },
+    {
+      "id": "LRV-008",
+      "finding": 7,
+      "description": "Both Core string v1 and Photos object v1 remote-connection.json records migrate cleanly to minnex.remote-connection/2; damaged JSON is preserved untouched.",
+      "expected": {
+        "coreV1MigratesToV2": true,
+        "photosV1MigratesToV2": true,
+        "damagedFileOverwritten": false,
+        "damagedFileSilentFallbackToLocal": false,
+        "posixFileMode": "0600"
+      }
+    },
+    {
+      "id": "LRV-009",
+      "finding": 7,
+      "description": "Linux safeStorage reporting basic_text refuses persistent remote token storage.",
+      "expected": {
+        "persistentSaveAllowed": false,
+        "errorCode": "insecure_storage_backend"
+      }
+    },
+    {
+      "id": "LRV-010",
+      "finding": 8,
+      "description": "NodeDrain tracks both private and gateway work (jobs, queue waiters, SSE streams, writers), excludes only explicit admin operation ID, and aborts on drain timeout before snapshot/swap.",
+      "expected": {
+        "gatewayHealthDuringDrain": "draining",
+        "privateHealthDuringDrain": "draining",
+        "usesHeldLessOrEqualOneHeuristic": false,
+        "singleLocalJobDuringGatewayDrainBlocked": true,
+        "snapshotOrSwapStartedOnTimeout": false,
+        "timeoutCode": "drain_timeout"
+      }
+    },
+    {
+      "id": "LRV-011",
+      "finding": 9,
+      "description": "Study stopServer() shares one shutdown promise, awaits confirmed child exit after kill(), blocks restart/install on unconfirmed exit, and ignores stale old-child exits.",
+      "expected": {
+        "concurrentCallersSharePromise": true,
+        "clearsHandleBeforeExit": false,
+        "unconfirmedExitBlocksRestartAndInstall": true,
+        "unconfirmedExitCode": "server_stop_unconfirmed",
+        "lateOldChildExitClearsReplacement": false
+      }
+    },
+    {
+      "id": "LRV-012",
+      "finding": 10,
+      "description": "LibraryAnalyzer and ComputePool reject duplicate request IDs, duplicate/missing/extra response IDs, missing stage outputs, NaN/wrong-dim embeddings, and cross-chunk model digest mismatches while reordering valid results by request ID.",
+      "expected": {
+        "duplicateRequestIdsStatus": 400,
+        "duplicateRequestIdsCode": "duplicate_item_id",
+        "duplicateResponseIdAtMatchingCountRejected": true,
+        "missingStageOutputRejected": true,
+        "nonFiniteOrWrongDimEmbeddingRejected": true,
+        "reversedValidOrderReassembled": true,
+        "crossChunkModelMismatchStatus": 409,
+        "crossChunkModelMismatchCode": "model_mismatch"
+      }
+    }
+  ],
+  "permanentMixedServiceIntegrationTest": {
+    "id": "MSI-001",
+    "title": "Permanent Mixed-Service Zero-Trust Sharing, Compute & Lifecycle Integration Matrix",
+    "isolationEnv": [
+      "MINNEX_HOME",
+      "MINNEX_LOCAL_ROOT",
+      "MINNEX_APPS_DIR",
+      "MINNEX_SERVICES_DIR"
+    ],
+    "fixtures": {
+      "host": "Workstation (disposable scratch host)",
+      "apps": ["photos:lib_test", "study"],
+      "clients": ["Phone (HTTPS viewer)", "Fresh Browser", "Tablet (Study HTTPS viewer)", "Gaming Desktop (compute worker)"]
+    },
+    "stages": [
+      {
+        "stage": 1,
+        "name": "cold-zero-port-start",
+        "actions": ["Start Minnex.Node, Photos sidecar, and Study server with all remote capabilities OFF."],
+        "assertions": [
+          "nonLoopbackListeningSockets == 0",
+          "nodeKeepsResident == false",
+          "localDesktopPhotosAccessible == true",
+          "localDesktopStudyAccessible == true"
+        ]
+      },
+      {
+        "stage": 2,
+        "name": "photos-single-use-https-viewer-and-live-stream",
+        "actions": [
+          "Enable shareApps['photos:lib_test'].",
+          "Create single_use Photos viewer invite via Node.",
+          "Pair Phone over HTTPS and open an active Photos SSE/media stream."
+        ],
+        "assertions": [
+          "qrUrlScheme == 'https'",
+          "qrUrlQueryContainsCode == false",
+          "phoneCookies == ['minnex_photos_gw']",
+          "phoneHasSuiteCookie == false",
+          "secondRedemptionStatus == 403",
+          "phoneStreamOpen == true",
+          "phoneStudyStatus == 403",
+          "phoneComputeStatus == 403",
+          "phoneAdminUpdateStatus == 403"
+        ]
+      },
+      {
+        "stage": 3,
+        "name": "enable-inbound-compute-worker",
+        "actions": [
+          "Enable acceptCompute (photos, media_vision).",
+          "Pair Gaming Desktop via minnex-pair-v2 with compute:submit (photos, media_vision)."
+        ],
+        "assertions": [
+          "workerPhotosMediaVisionStatus == 200",
+          "workerHealthMedicalStatus == 403",
+          "workerPhotosViewerStatus == 403",
+          "workerStudyViewerStatus == 403",
+          "workerAdminUpdateStatus == 403"
+        ]
+      },
+      {
+        "stage": 4,
+        "name": "disable-photos-sharing-while-compute-stays-online",
+        "actions": ["Disable shareApps['photos:lib_test']."],
+        "assertions": [
+          "phoneStreamClosedWithinMs <= 250",
+          "phoneNewPhotosRequestStatus == 403",
+          "freshBrowserPhotosRequestStatus == 403",
+          "photosRequestGuardDirectGatewayViewerStatus == 403",
+          "photosInvitesActive == 0",
+          "workerPhotosMediaVisionStatus == 200",
+          "sharedHttpsListenerActive == true"
+        ]
+      },
+      {
+        "stage": 5,
+        "name": "pause-and-revoke-through-blocked-queue",
+        "actions": [
+          "Submit Job 1 blocking fake worker and enqueue Job 2 waiting on execution slot.",
+          "Pause/revoke before releasing Job 1, then release Job 1."
+        ],
+        "assertions": [
+          "job2InferenceStarts == 0",
+          "inFlightItemsAfter == 0"
+        ]
+      },
+      {
+        "stage": 6,
+        "name": "disable-last-inbound-capability",
+        "actions": ["Disable acceptCompute."],
+        "assertions": [
+          "nonLoopbackListeningSockets == 0",
+          "nodeKeepsResident == false"
+        ]
+      },
+      {
+        "stage": 7,
+        "name": "remove-worker-and-restart-node",
+        "actions": [
+          "Remove outbound worker from local pool.",
+          "Restart Minnex.Node."
+        ],
+        "assertions": [
+          "deviceListMatchesOwnerChoices == true",
+          "boundSocketsMatchPolicy == true",
+          "activeJobs == 0",
+          "lastSelectedLibraryMatchesUserChoice == true"
+        ]
+      },
+      {
+        "stage": 8,
+        "name": "repeat-with-study-independently-shared",
+        "actions": [
+          "Enable shareApps['photos:lib_test'], shareApps['study'], and acceptCompute.",
+          "Pair Tablet with Study-only invite (minnex_study_gw only) and Phone with Photos-only invite.",
+          "Disable shareApps['photos:lib_test'] while keeping Study and acceptCompute ON."
+        ],
+        "assertions": [
+          "phonePhotosStreamClosed == true",
+          "phonePhotosRequestStatus == 403",
+          "tabletStudyRequestStatus == 200",
+          "tabletPhotosRequestStatus == 403",
+          "tabletComputeRequestStatus == 403",
+          "workerPhotosMediaVisionStatus == 200",
+          "sharedHttpsListenerActive == true"
+        ]
+      }
+    ]
+  }
+}

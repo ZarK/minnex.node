@@ -3,44 +3,35 @@ using Minnex.Node.Host.Network;
 namespace Minnex.Node.Host;
 
 /// <summary>
-/// Counts the work that keeps Node running: requests now, and jobs, leases, and sessions later.
-/// Node stops after the idle timeout with nothing held (node-api.md, Transport).
+/// Counts the work that keeps Node running across both listeners via a shared <see cref="WorkAdmissionTracker"/>.
+/// Node stops after the idle timeout with nothing held and no inbound network capability enabled.
 /// </summary>
-public sealed class IdleTracker(TimeProvider time)
+public sealed class IdleTracker
 {
-    int _held;
-    long _lastTicks = time.GetUtcNow().UtcTicks;
+    readonly WorkAdmissionTracker _work;
 
-    public int Held => Volatile.Read(ref _held);
+    public IdleTracker(TimeProvider time, WorkAdmissionTracker? work = null)
+    {
+        _work = work ?? new WorkAdmissionTracker(time);
+    }
+
+    public WorkAdmissionTracker Work => _work;
+
+    public int Held => _work.Count;
 
     /// <summary>Holds Node awake until the result is disposed. An open SSE stream or WebSocket holds it for its whole life.</summary>
-    public IDisposable Hold()
-    {
-        Interlocked.Increment(ref _held);
-        Touch();
-        return new Release(this);
-    }
+    public IDisposable Hold() => _work.Track(WorkKind.HttpRequest, out _);
 
-    public void Touch() => Interlocked.Exchange(ref _lastTicks, time.GetUtcNow().UtcTicks);
+    /// <summary>Tracks a typed work item and outputs its explicit operation identifier.</summary>
+    public IDisposable Track(WorkKind kind, out Guid operationId) => _work.Track(kind, out operationId);
+
+    public void Touch() => _work.Touch();
 
     /// <summary>How long Node has had nothing held; zero while something is held.</summary>
-    public TimeSpan IdleFor() =>
-        Held > 0 ? TimeSpan.Zero : time.GetUtcNow() - new DateTimeOffset(Interlocked.Read(ref _lastTicks), TimeSpan.Zero);
-
-    sealed class Release(IdleTracker tracker) : IDisposable
-    {
-        int _done;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _done, 1) == 1) return;
-            tracker.Touch();
-            Interlocked.Decrement(ref tracker._held);
-        }
-    }
+    public TimeSpan IdleFor() => _work.IdleFor();
 }
 
-/// <summary>Stops the host when <see cref="IdleTracker"/> reports the idle timeout and network sharing/remote compute are off.</summary>
+/// <summary>Stops the host when <see cref="IdleTracker"/> reports the idle timeout and all inbound capabilities are off.</summary>
 public sealed class IdleWatcher(
     IdleTracker tracker,
     NodeOptions options,

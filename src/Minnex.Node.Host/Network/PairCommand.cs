@@ -144,7 +144,9 @@ public static class PairCommand
             };
             if (bearerToken is not null)
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
-            var body = ttlSeconds is { } t ? JsonSerializer.Serialize(new { ttlSeconds = t }) : "{}";
+            var body = ttlSeconds is { } t
+                ? JsonSerializer.Serialize(new { ttlSeconds = t, enableRemoteCompute = allowCompute })
+                : JsonSerializer.Serialize(new { enableRemoteCompute = allowCompute });
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
             using var response = await client.SendAsync(request);
