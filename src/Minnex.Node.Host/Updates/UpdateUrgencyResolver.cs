@@ -157,7 +157,9 @@ public static class UpdateUrgencyResolver
                     migrationMeta = MergeMigration(migrationMeta, r.Migration);
             }
 
-            if (r.Category == "security" && r.Security is not null)
+            // Evaluate security metadata independently of UI category so a "manual" or "migration" release
+            // carrying security metadata still elevates security urgency and pause surfaces.
+            if (r.Security is not null)
             {
                 var scope = r.Security.Scope;
                 var active = scope == "always"

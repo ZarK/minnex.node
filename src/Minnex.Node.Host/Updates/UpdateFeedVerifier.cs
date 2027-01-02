@@ -296,7 +296,8 @@ public static partial class UpdateFeedVerifier
         try { cert = ParseSigningCert(certElement); }
         catch (Exception ex) { return VerifyResult<ReleaseSigningCert>.Fail("invalid_cert_schema", ex.Message); }
 
-        if (allowedPurposes is not null && !allowedPurposes.Contains(cert.Purpose, StringComparer.Ordinal))
+        var effectiveAllowedPurposes = allowedPurposes ?? FeedAllowedPurposes;
+        if (!effectiveAllowedPurposes.Contains(cert.Purpose, StringComparer.Ordinal))
             return VerifyResult<ReleaseSigningCert>.Fail("cert_wrong_purpose",
                 $"Signing certificate \"{cert.KeyId}\" has purpose \"{cert.Purpose}\", which is not permitted for this document.");
 

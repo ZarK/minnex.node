@@ -106,13 +106,38 @@ public sealed record PendingNodeUpgradeJournal(
         DurableFileIO.WriteJsonAtomic(PathIn(stateDir), journal.ToJson());
     }
 
+    static readonly int[] ReadRetryBackoffMs = [5, 10, 20, 35, 50];
+
     public static PendingNodeUpgradeJournal? Read(string stateDir)
     {
         var path = PathIn(stateDir);
         if (!File.Exists(path)) return null;
+
+        string text;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                text = File.ReadAllText(path);
+                break;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception ex) when (attempt < ReadRetryBackoffMs.Length && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(ReadRetryBackoffMs[attempt]);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            using var doc = JsonDocument.Parse(text);
             var r = doc.RootElement;
             if (r.ValueKind != JsonValueKind.Object) return null;
             string? Str(string name) => r.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -237,11 +262,11 @@ public sealed class ProcessNodeUpgradeSupervisorLauncher(IHostApplicationLifetim
 
         var pid = NodeUpgradeSupervisor.SpawnDetachedProcess(launchFile, args, workingDirectory: supervisorDir, extraEnv: null);
 
-        // Trigger graceful shutdown after the supervisor has started so Kestrel flushes 202 Accepted cleanly
-        // and then terminates oldPid cleanly for the supervisor's Step A exit wait.
+        // Trigger graceful shutdown after the supervisor has started so _drain.Start() completes and
+        // Kestrel flushes 202 Accepted cleanly before terminating oldPid for the supervisor's Step A wait.
         _ = Task.Run(async () =>
         {
-            try { await Task.Delay(50).ConfigureAwait(false); } catch { }
+            try { await Task.Delay(100).ConfigureAwait(false); } catch { }
             try { lifetime.StopApplication(); } catch (ObjectDisposedException) { }
         });
 
@@ -379,6 +404,26 @@ public static class NodeUpgradeSupervisor
             CacheDir = resolvedCacheDir,
             ExternalServiceManager = externalMgr,
         });
+
+        // If a prior supervisor crashed mid-rollback (PhaseRollingBack), resume rollback directly
+        // without re-entering swap/verification or re-executing the broken replacement binary!
+        if (journal.Phase == PendingNodeUpgradeJournal.PhaseRollingBack)
+        {
+            log?.Invoke($"Resuming interrupted coordinated rollback for {journal.TargetVersion} -> {journal.FromVersion}...");
+            return await ExecuteCoordinatedRollbackAsync(
+                stateDir,
+                dataDir,
+                resolvedAppsDir,
+                journal,
+                failedChild: null,
+                observedFailedPid: journal.NewPid,
+                failureReason: journal.FailureReason ?? "Resuming interrupted rollback.",
+                externalMgr,
+                contractOverride,
+                Persist,
+                log,
+                ct).ConfigureAwait(false);
+        }
 
         // Step A: Wait for oldPid to terminate cleanly BEFORE touching directories or probing health,
         // so an old process still answering /health or /v1/status can NEVER satisfy the new version check!
@@ -552,10 +597,10 @@ public static class NodeUpgradeSupervisor
             return;
         }
 
-        if (journal.Phase is PendingNodeUpgradeJournal.PhaseSwappingOldToPrev
-            or PendingNodeUpgradeJournal.PhaseSwappingStagedToInstall
-            or PendingNodeUpgradeJournal.PhaseRollingBack)
+        if (journal.Phase == PendingNodeUpgradeJournal.PhaseSwappingOldToPrev)
         {
+            // During PhaseSwappingOldToPrev, stagedDir has not been moved into installDir yet:
+            // if installDir still exists it is still fromVersion; if missing, restore prevDir -> installDir.
             RestorePrevDirectoryBestEffort(journal.InstallDir, journal.PrevDir);
             TryDeleteDirectory(journal.StagedDir);
             await RestoreMatchingDataSnapshotIfPresentAsync(
@@ -583,46 +628,181 @@ public static class NodeUpgradeSupervisor
             return;
         }
 
+        if (journal.Phase is PendingNodeUpgradeJournal.PhaseSwappingStagedToInstall
+            or PendingNodeUpgradeJournal.PhaseRollingBack)
+        {
+            // prevDir holds fromVersion while installDir (if present) may hold broken targetVersion:
+            // atomically move broken installDir -> .failed, restore prevDir -> installDir, delete .failed.
+            RestorePrevOverInstallDir(journal.InstallDir, journal.PrevDir);
+            TryDeleteDirectory(journal.StagedDir);
+            await RestoreMatchingDataSnapshotIfPresentAsync(
+                paths.State,
+                paths.Data,
+                journal,
+                "Interrupted upgrade rollback converged on boot.",
+                contractOverride,
+                log,
+                ct).ConfigureAwait(false);
+
+            NodeUpdateService.RecordRolledBackVersion(
+                paths.State,
+                journal.TargetVersion,
+                journal.FromVersion,
+                "Interrupted upgrade rollback converged on boot.",
+                DateTimeOffset.UtcNow);
+
+            Persist(journal with
+            {
+                Phase = PendingNodeUpgradeJournal.PhaseRolledBack,
+                FailureReason = "Interrupted upgrade rollback converged on boot.",
+            });
+            CleanupStaleSupervisorDirs(paths.State, keepDir: null);
+            return;
+        }
+
         if (journal.Phase is PendingNodeUpgradeJournal.PhaseSwapped or PendingNodeUpgradeJournal.PhaseVerifying)
         {
             if (string.Equals(currentVersion, journal.TargetVersion, StringComparison.Ordinal))
             {
-                TryDeleteDirectory(journal.StagedDir);
-                Persist(journal with
-                {
-                    Phase = PendingNodeUpgradeJournal.PhaseCommitted,
-                    NewPid = Environment.ProcessId,
-                    FailureReason = null,
-                });
+                // Do NOT mark PhaseCommitted here: Program.cs must run startup migrations, load settings,
+                // and verify Kestrel startup first, then call CommitPendingUpgradeAfterHealthyBoot (or
+                // RollbackInterruptedUpgradeOnBootFailureAsync if any startup step fails).
+                return;
             }
-            else
+
+            // Booted a non-target version (e.g. restored fromVersion) while journal was stuck in swapped/verifying:
+            // ensure broken targetVersion is replaced by prevDir if prevDir still exists, then restore data.
+            RestorePrevOverInstallDir(journal.InstallDir, journal.PrevDir);
+            TryDeleteDirectory(journal.StagedDir);
+            await RestoreMatchingDataSnapshotIfPresentAsync(
+                paths.State,
+                paths.Data,
+                journal,
+                "Booted previous version after interrupted upgrade verification.",
+                contractOverride,
+                log,
+                ct).ConfigureAwait(false);
+            NodeUpdateService.RecordRolledBackVersion(
+                paths.State,
+                journal.TargetVersion,
+                journal.FromVersion,
+                "Booted previous version after interrupted upgrade verification.",
+                DateTimeOffset.UtcNow);
+            Persist(journal with
             {
-                await RestoreMatchingDataSnapshotIfPresentAsync(
-                    paths.State,
-                    paths.Data,
-                    journal,
-                    "Booted previous version after interrupted upgrade verification.",
-                    contractOverride,
-                    log,
-                    ct).ConfigureAwait(false);
-                NodeUpdateService.RecordRolledBackVersion(
-                    paths.State,
-                    journal.TargetVersion,
-                    journal.FromVersion,
-                    "Booted previous version after interrupted upgrade verification.",
-                    DateTimeOffset.UtcNow);
-                Persist(journal with
-                {
-                    Phase = PendingNodeUpgradeJournal.PhaseRolledBack,
-                    FailureReason = "Booted previous version after interrupted upgrade verification.",
-                });
-            }
+                Phase = PendingNodeUpgradeJournal.PhaseRolledBack,
+                FailureReason = "Booted previous version after interrupted upgrade verification.",
+            });
             CleanupStaleSupervisorDirs(paths.State, keepDir: null);
         }
     }
 
+    /// <summary>
+    /// Commits an interrupted <c>swapped</c>/<c>verifying</c> upgrade transaction ONLY AFTER startup migration,
+    /// settings load, and Kestrel listener startup have succeeded (and no live supervisor owns the transaction).
+    /// </summary>
+    public static void CommitPendingUpgradeAfterHealthyBoot(
+        NodePaths paths,
+        string currentVersion,
+        Action<string>? log = null)
+    {
+        var journal = PendingNodeUpgradeJournal.Read(paths.State);
+        if (journal is null || journal.IsTerminal) return;
+        if (journal.Phase is not (PendingNodeUpgradeJournal.PhaseSwapped or PendingNodeUpgradeJournal.PhaseVerifying))
+            return;
+        if (!string.Equals(currentVersion, journal.TargetVersion, StringComparison.Ordinal))
+            return;
+        if (journal.SupervisorPid is { } spid
+            && spid > 0
+            && spid != Environment.ProcessId
+            && MinnexStorage.ProcessCanHaveWritten(spid, journal.UpdatedAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)))
+        {
+            return;
+        }
+
+        log?.Invoke($"Committing interrupted upgrade {journal.TransactionId} ({journal.FromVersion} -> {journal.TargetVersion}) after healthy boot.");
+        TryDeleteDirectory(journal.StagedDir);
+        PendingNodeUpgradeJournal.Write(paths.State, journal with
+        {
+            Phase = PendingNodeUpgradeJournal.PhaseCommitted,
+            NewPid = Environment.ProcessId,
+            FailureReason = null,
+            UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        CleanupStaleSupervisorDirs(paths.State, keepDir: null);
+    }
+
+    /// <summary>
+    /// Rolls back binary + matching data snapshot when a target version fails startup migration or Kestrel
+    /// startup while an interrupted <c>swapped</c>/<c>verifying</c> journal exists with no live supervisor.
+    /// </summary>
+    public static async Task RollbackInterruptedUpgradeOnBootFailureAsync(
+        NodePaths paths,
+        string currentVersion,
+        string failureReason,
+        StorageContract? contractOverride = null,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        var journal = PendingNodeUpgradeJournal.Read(paths.State);
+        if (journal is null || journal.IsTerminal) return;
+        if (journal.Phase is not (PendingNodeUpgradeJournal.PhaseSwapped or PendingNodeUpgradeJournal.PhaseVerifying))
+            return;
+        if (!string.Equals(currentVersion, journal.TargetVersion, StringComparison.Ordinal))
+            return;
+        if (journal.SupervisorPid is { } spid
+            && spid > 0
+            && spid != Environment.ProcessId
+            && MinnexStorage.ProcessCanHaveWritten(spid, journal.UpdatedAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)))
+        {
+            // Live supervisor owns the coordinated rollback once this process exits non-zero.
+            return;
+        }
+
+        log?.Invoke($"Rolling back interrupted upgrade {journal.TransactionId} after startup failure: {failureReason}");
+        void Persist(PendingNodeUpgradeJournal next)
+        {
+            journal = next with { UpdatedAt = DateTimeOffset.UtcNow };
+            PendingNodeUpgradeJournal.Write(paths.State, journal);
+        }
+
+        Persist(journal with
+        {
+            Phase = PendingNodeUpgradeJournal.PhaseRollingBack,
+            FailureReason = failureReason,
+        });
+
+        RestorePrevOverInstallDir(journal.InstallDir, journal.PrevDir);
+        TryDeleteDirectory(journal.StagedDir);
+
+        await RestoreMatchingDataSnapshotIfPresentAsync(
+            paths.State,
+            paths.Data,
+            journal,
+            failureReason,
+            contractOverride,
+            log,
+            ct).ConfigureAwait(false);
+
+        NodeUpdateService.RecordRolledBackVersion(
+            paths.State,
+            journal.TargetVersion,
+            journal.FromVersion,
+            failureReason,
+            DateTimeOffset.UtcNow);
+
+        Persist(journal with
+        {
+            Phase = PendingNodeUpgradeJournal.PhaseRolledBack,
+            FailureReason = failureReason,
+        });
+        CleanupStaleSupervisorDirs(paths.State, keepDir: null);
+    }
+
     static void ExecuteOrResumeSwap(PendingNodeUpgradeJournal journal, Action<PendingNodeUpgradeJournal> persist)
     {
+        if (journal.Phase == PendingNodeUpgradeJournal.PhaseRollingBack)
+            throw new InvalidOperationException("Cannot execute or resume directory swap while upgrade transaction is rolling back.");
         if (journal.Phase is PendingNodeUpgradeJournal.PhaseSwapped or PendingNodeUpgradeJournal.PhaseVerifying)
             return;
 
@@ -798,17 +978,8 @@ public static class NodeUpgradeSupervisor
         }
     }
 
-    static bool IsMigrationForUpgrade(MigrationJournal migJournal, PendingNodeUpgradeJournal upgrade)
-    {
-        if (string.Equals(migJournal.ToVersion, upgrade.TargetVersion, StringComparison.Ordinal))
-            return true;
-        if (DateTimeOffset.TryParse(migJournal.StartedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var started)
-            && started >= upgrade.StartedAt - TimeSpan.FromSeconds(5))
-        {
-            return true;
-        }
-        return false;
-    }
+    static bool IsMigrationForUpgrade(MigrationJournal migJournal, PendingNodeUpgradeJournal upgrade) =>
+        string.Equals(migJournal.ToVersion, upgrade.TargetVersion, StringComparison.Ordinal);
 
     static async Task<UpgradeSupervisorResult> ExecuteCoordinatedRollbackAsync(
         string stateDir,
@@ -851,15 +1022,7 @@ public static class NodeUpgradeSupervisor
         }
 
         // 2. Restore prevDir -> installDir cleanly (installDir -> installDir.failed, prevDir -> installDir, delete .failed).
-        if (Directory.Exists(journal.PrevDir))
-        {
-            var failedDir = journal.InstallDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + ".failed";
-            TryDeleteDirectory(failedDir);
-            if (Directory.Exists(journal.InstallDir))
-                MoveDirectoryWithRetry(journal.InstallDir, failedDir);
-            MoveDirectoryWithRetry(journal.PrevDir, journal.InstallDir);
-            TryDeleteDirectory(failedDir);
-        }
+        RestorePrevOverInstallDir(journal.InstallDir, journal.PrevDir);
         TryDeleteDirectory(journal.StagedDir);
 
         // 3. Coordinate matching data restore BEFORE launching restored fromVersion binary!
@@ -967,24 +1130,29 @@ public static class NodeUpgradeSupervisor
                 DataDir = dataDir,
                 SnapshotDir = snapshotDir,
                 Contract = contract,
+                StateDir = stateDir,
+                LogsDir = upgradeJournal.LogsDir,
             },
             ct).ConfigureAwait(false);
 
         // Reset storage-schema.json back to pre-upgrade schema version and fromVersion.
+        var matchingMigJournal = existingMigJournal is not null && IsMigrationForUpgrade(existingMigJournal, upgradeJournal)
+            ? existingMigJournal
+            : null;
         var restoreSchemaVersion = upgradeJournal.FromSchemaVersion
-            ?? (existingMigJournal?.FromSchemaVersions.TryGetValue("dataSchemaVersion", out var fromSv) == true ? fromSv : (int?)null)
+            ?? (matchingMigJournal?.FromSchemaVersions.TryGetValue("dataSchemaVersion", out var fromSv) == true ? fromSv : (int?)null)
             ?? contract.DataSchemaVersion;
         NodeMigrationHook.WriteSchemaState(stateDir, restoreSchemaVersion, upgradeJournal.FromVersion, DateTimeOffset.UtcNow, fsOps: null);
 
         // Mark migration-journal.json as rolled_back BEFORE starting restored fromVersion binary!
         var nowIso = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
         var snapshotName = Path.GetFileName(snapshotDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        var rolledBackMigJournal = existingMigJournal is not null
-            ? existingMigJournal with
+        var rolledBackMigJournal = matchingMigJournal is not null
+            ? matchingMigJournal with
             {
                 Phase = MigrationPhase.RolledBack,
                 UpdatedAt = nowIso,
-                BootFailureCount = Math.Max(1, existingMigJournal.BootFailureCount),
+                BootFailureCount = Math.Max(1, matchingMigJournal.BootFailureCount),
                 FailureReason = failureReason,
             }
             : new MigrationJournal
@@ -1351,6 +1519,17 @@ public static class NodeUpgradeSupervisor
                 Thread.Sleep(50 * (attempt + 1));
             }
         }
+    }
+
+    static void RestorePrevOverInstallDir(string installDir, string prevDir)
+    {
+        if (!Directory.Exists(prevDir)) return;
+        var failedDir = installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + ".failed";
+        TryDeleteDirectory(failedDir);
+        if (Directory.Exists(installDir))
+            MoveDirectoryWithRetry(installDir, failedDir);
+        MoveDirectoryWithRetry(prevDir, installDir);
+        TryDeleteDirectory(failedDir);
     }
 
     static void RestorePrevDirectoryBestEffort(string installDir, string prevDir)

@@ -512,6 +512,8 @@ public sealed class NodeUpdateService : IDisposable
 
         try
         {
+            using var updateHold = _tracker.Hold();
+
             var check = await CheckForUpdatesAsync(ct).ConfigureAwait(false);
             if (!check.Ok || check.Plan is null)
             {
@@ -584,8 +586,10 @@ public sealed class NodeUpdateService : IDisposable
 
             var payloadSourceDir = ResolveExtractedPayloadRoot(extractDir);
 
-            // 2. Drain active leases/work before snapshotting data and staging the upgrade.
-            _drain.Start();
+            // 2. Temporarily pause new work admission and drain active leases/work BEFORE snapshotting
+            //    and staging — WITHOUT releasing SingleInstanceLock or arming DrainWatcher yet, so any
+            //    preflight/snapshot/staging/launch error (507/409/500) leaves the live Node healthy!
+            using var workPause = _drain.PauseNewWork();
             await WaitForDrainAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
 
             // 2b. When category == "migration" (or migration metadata / schema increase is present),
@@ -614,20 +618,20 @@ public sealed class NodeUpdateService : IDisposable
                 {
                     TryDeleteDirectory(stagingRoot);
                     return new RemoteUpdateResult(507, "failed", ex.Code, ex.Message,
-                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: false);
                 }
                 catch (MigrationLockBusyException ex)
                 {
                     TryDeleteDirectory(stagingRoot);
                     return new RemoteUpdateResult(409, "busy", ex.Code, ex.Message,
-                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: false);
                 }
                 catch (Exception ex) when (ex is IOException or StorageContractException or MigrationSnapshotCorruptException or UnauthorizedAccessException)
                 {
                     TryDeleteDirectory(stagingRoot);
                     return new RemoteUpdateResult(500, "failed", "migration_snapshot_failed",
                         $"Could not create pre-migration snapshot of {_paths.Data}: {ex.Message}",
-                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: true);
+                        _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind, Drained: false);
                 }
             }
 
@@ -638,35 +642,48 @@ public sealed class NodeUpdateService : IDisposable
             var stagedSibling = installDir + $".staging-{txId}";
             var supervisorDir = Path.Combine(_paths.State, $"{NodeUpgradeSupervisor.SupervisorDirPrefix}{txId}");
 
-            if (Directory.Exists(stagedSibling)) TryDeleteDirectory(stagedSibling);
-            CopyDirectoryNoLinks(payloadSourceDir, stagedSibling);
-            TryDeleteDirectory(stagingRoot);
+            PendingNodeUpgradeJournal upgradeJournal;
+            try
+            {
+                if (Directory.Exists(stagedSibling)) TryDeleteDirectory(stagedSibling);
+                CopyDirectoryNoLinks(payloadSourceDir, stagedSibling);
+                TryDeleteDirectory(stagingRoot);
 
-            var now = _time.GetUtcNow();
-            var upgradeJournal = new PendingNodeUpgradeJournal(
-                Format: PendingNodeUpgradeJournal.FormatId,
-                TransactionId: txId,
-                FromVersion: _env.InstalledVersion,
-                TargetVersion: plan.TargetVersion!,
-                OldPid: Environment.ProcessId,
-                InstallDir: installDir,
-                PrevDir: prevDir,
-                StagedDir: stagedSibling,
-                MigrationSnapshotDir: migrationSnapshotDir,
-                Phase: PendingNodeUpgradeJournal.PhaseStaged,
-                BaseStartupTimeoutSeconds: (int)HealthVerifyTimeout.TotalSeconds,
-                MigrationEstimatedSeconds: plan.MigrationMeta?.EstimatedDurationSeconds ?? 0,
-                StartedAt: now,
-                UpdatedAt: now,
-                AppsDir: _paths.Apps,
-                DataDir: _paths.Data,
-                LogsDir: _paths.Logs,
-                CacheDir: _paths.Cache,
-                FromSchemaVersion: fromSchemaVersion,
-                ExternalServiceManager: _env.ExternalServiceManager,
-                LaunchArgs: _env.SupervisorLaunchArgs,
-                SupervisorDir: supervisorDir);
-            PendingNodeUpgradeJournal.Write(_paths.State, upgradeJournal);
+                var now = _time.GetUtcNow();
+                upgradeJournal = new PendingNodeUpgradeJournal(
+                    Format: PendingNodeUpgradeJournal.FormatId,
+                    TransactionId: txId,
+                    FromVersion: _env.InstalledVersion,
+                    TargetVersion: plan.TargetVersion!,
+                    OldPid: Environment.ProcessId,
+                    InstallDir: installDir,
+                    PrevDir: prevDir,
+                    StagedDir: stagedSibling,
+                    MigrationSnapshotDir: migrationSnapshotDir,
+                    Phase: PendingNodeUpgradeJournal.PhaseStaged,
+                    BaseStartupTimeoutSeconds: (int)HealthVerifyTimeout.TotalSeconds,
+                    MigrationEstimatedSeconds: plan.MigrationMeta?.EstimatedDurationSeconds ?? 0,
+                    StartedAt: now,
+                    UpdatedAt: now,
+                    AppsDir: _paths.Apps,
+                    DataDir: _paths.Data,
+                    LogsDir: _paths.Logs,
+                    CacheDir: _paths.Cache,
+                    FromSchemaVersion: fromSchemaVersion,
+                    ExternalServiceManager: _env.ExternalServiceManager,
+                    LaunchArgs: _env.SupervisorLaunchArgs,
+                    SupervisorDir: supervisorDir);
+                PendingNodeUpgradeJournal.Write(_paths.State, upgradeJournal);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                TryDeleteDirectory(stagingRoot);
+                TryDeleteDirectory(stagedSibling);
+                return new RemoteUpdateResult(500, "failed", "staging_failed",
+                    $"Could not stage verified Minnex Node update payload: {ex.Message}",
+                    _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind,
+                    Drained: false, MigrationSnapshotDir: migrationSnapshotDir, TransactionId: txId);
+            }
 
             // 4a. Production path: hand off to the independent external NodeUpgradeSupervisor process
             //     (surviving oldPid exit, owning directory swap, new PID/version verification, and
@@ -685,21 +702,15 @@ public sealed class NodeUpdateService : IDisposable
                     return new RemoteUpdateResult(500, "failed", "supervisor_unavailable",
                         "No independent upgrade supervisor launcher is registered on this Minnex Node.",
                         _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind,
-                        Drained: true, MigrationSnapshotDir: migrationSnapshotDir, TransactionId: txId);
+                        Drained: false, MigrationSnapshotDir: migrationSnapshotDir, TransactionId: txId);
                 }
 
                 try
                 {
-                    var supervisorPid = await _supervisorLauncher.LaunchSupervisorAndStopHostAsync(
+                    // Spawn supervisor; once spawned, the supervisor exclusively owns all subsequent
+                    // updates to pending-node-upgrade.json (avoiding concurrent replace/lock races).
+                    _ = await _supervisorLauncher.LaunchSupervisorAndStopHostAsync(
                         _paths, upgradeJournal, ct).ConfigureAwait(false);
-                    if (supervisorPid is { } spid)
-                    {
-                        PendingNodeUpgradeJournal.Write(_paths.State, upgradeJournal with
-                        {
-                            SupervisorPid = spid,
-                            UpdatedAt = _time.GetUtcNow(),
-                        });
-                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -714,8 +725,12 @@ public sealed class NodeUpdateService : IDisposable
                     return new RemoteUpdateResult(500, "failed", "supervisor_launch_failed",
                         $"Could not launch independent upgrade supervisor: {ex.Message}",
                         _env.InstalledVersion, plan.TargetVersion, true, _env.InstallKind,
-                        Drained: true, MigrationSnapshotDir: migrationSnapshotDir, TransactionId: txId);
+                        Drained: false, MigrationSnapshotDir: migrationSnapshotDir, TransactionId: txId);
                 }
+
+                // Commit terminal drain ONLY after supervisor spawn succeeded so SingleInstanceLock
+                // is released and DrainWatcher can cleanly stop the host once this 202 finishes.
+                _drain.Start();
 
                 return new RemoteUpdateResult(202, "updating",
                     Message: $"Verified and staged Minnex Node {plan.TargetVersion}; handed off to external upgrade supervisor ({txId}).",
@@ -732,6 +747,7 @@ public sealed class NodeUpdateService : IDisposable
 
             // 4b. Isolated unit-test stub path (explicit IUpdateRestartVerifier injected):
             //     still writes pending-node-upgrade.json before swapping and coordinates data restore on failure.
+            _drain.Start();
             var swapped = false;
             try
             {
@@ -810,6 +826,8 @@ public sealed class NodeUpdateService : IDisposable
                         DataDir = _paths.Data,
                         SnapshotDir = migrationSnapshotDir,
                         Contract = contract,
+                        StateDir = _paths.State,
+                        LogsDir = _paths.Logs,
                         FsOps = _env.MigrationFsOps,
                     }, ct).ConfigureAwait(false);
                     NodeMigrationHook.WriteSchemaState(_paths.State, fromSchemaVersion, _env.InstalledVersion, _time.GetUtcNow(), _env.MigrationFsOps);

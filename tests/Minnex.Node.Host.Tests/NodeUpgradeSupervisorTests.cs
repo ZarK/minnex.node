@@ -783,4 +783,309 @@ public sealed class NodeUpgradeSupervisorTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    // =========================================================================
+    // REGRESSION: Finding 3a — PhaseRollingBack boot convergence with broken installDir present
+    // =========================================================================
+    [Fact]
+    public async Task Boot_convergence_in_PhaseRollingBack_replaces_broken_installDir_with_prevDir_and_restores_data()
+    {
+        await using var scratch = new MultiProcScratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+        var origSettings = File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName));
+
+        var snap = await NodeMigrationHook.CreatePreUpdateSnapshotAsync(scratch.Paths, "0.9.7", "0.9.8");
+        File.WriteAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName), "{\"broken\":true}\n");
+        File.WriteAllText(Path.Combine(scratch.Paths.Data, "leaked-by-098.dat"), "junk");
+
+        // Supervisor crashed in PhaseRollingBack BEFORE moving broken 0.9.8 out of installDir!
+        File.WriteAllText(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.8-BROKEN");
+        Directory.CreateDirectory(scratch.PrevDir);
+        File.WriteAllText(Path.Combine(scratch.PrevDir, "version.txt"), "0.9.7");
+
+        var now = DateTimeOffset.UtcNow;
+        PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+            Format: PendingNodeUpgradeJournal.FormatId,
+            TransactionId: "tx-rb-crash",
+            FromVersion: "0.9.7",
+            TargetVersion: "0.9.8",
+            OldPid: 999998,
+            InstallDir: scratch.InstallDir,
+            PrevDir: scratch.PrevDir,
+            StagedDir: scratch.StagedDir,
+            MigrationSnapshotDir: snap.SnapshotDir,
+            Phase: PendingNodeUpgradeJournal.PhaseRollingBack,
+            BaseStartupTimeoutSeconds: 15,
+            MigrationEstimatedSeconds: 0,
+            StartedAt: now.AddMinutes(-1),
+            UpdatedAt: now.AddMinutes(-1),
+            SupervisorPid: 999999,
+            FromSchemaVersion: 1));
+
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(scratch.Paths, "0.9.7");
+
+        Assert.Equal("0.9.7", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+        Assert.False(Directory.Exists(scratch.PrevDir));
+        Assert.False(Directory.Exists(scratch.InstallDir + ".failed"));
+        Assert.Equal(origSettings, File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName)));
+        Assert.False(File.Exists(Path.Combine(scratch.Paths.Data, "leaked-by-098.dat")));
+
+        var converged = PendingNodeUpgradeJournal.Read(scratch.Paths.State);
+        Assert.NotNull(converged);
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseRolledBack, converged!.Phase);
+    }
+
+    // =========================================================================
+    // REGRESSION: Finding 3b — Re-running supervisor in PhaseRollingBack never re-executes broken binary
+    // =========================================================================
+    [Fact]
+    public async Task Supervisor_RunAsync_from_PhaseRollingBack_resumes_rollback_without_reexecuting_broken_binary()
+    {
+        await using var scratch = new MultiProcScratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+
+        var sentinelPath = Path.Combine(scratch.Root, "broken-098-executed.txt");
+        var sentinelLit = JsonSerializer.Serialize(sentinelPath);
+        var broken098Js = $$"""
+            const fs = require('fs');
+            fs.writeFileSync({{sentinelLit}}, 'RE-EXECUTED!', 'utf8');
+            process.exit(42);
+            """;
+
+        // Broken 0.9.8 still occupies installDir; healthy 0.9.7 is in prevDir.
+        InstallMockNodeBinary(scratch.InstallDir, broken098Js);
+        File.WriteAllText(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.8-BROKEN");
+        Directory.CreateDirectory(scratch.PrevDir);
+        InstallMockNodeBinary(scratch.PrevDir, BuildHealthyServerWorkerJs("0.9.7", scratch.Paths.State));
+        File.WriteAllText(Path.Combine(scratch.PrevDir, "version.txt"), "0.9.7");
+
+        var now = DateTimeOffset.UtcNow;
+        PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+            Format: PendingNodeUpgradeJournal.FormatId,
+            TransactionId: "tx-rb-resume",
+            FromVersion: "0.9.7",
+            TargetVersion: "0.9.8",
+            OldPid: 0,
+            InstallDir: scratch.InstallDir,
+            PrevDir: scratch.PrevDir,
+            StagedDir: scratch.StagedDir,
+            MigrationSnapshotDir: null,
+            Phase: PendingNodeUpgradeJournal.PhaseRollingBack,
+            BaseStartupTimeoutSeconds: 10,
+            MigrationEstimatedSeconds: 0,
+            StartedAt: now,
+            UpdatedAt: now,
+            AppsDir: scratch.Paths.Apps,
+            DataDir: scratch.Paths.Data,
+            LogsDir: scratch.Paths.Logs,
+            CacheDir: scratch.Paths.Cache,
+            FailureReason: "Prior supervisor crashed mid-rollback."));
+
+        var result = await NodeUpgradeSupervisor.RunAsync(
+            scratch.Paths.State,
+            scratch.Paths.Data,
+            "tx-rb-resume",
+            appsDir: scratch.Paths.Apps,
+            logsDir: scratch.Paths.Logs,
+            cacheDir: scratch.Paths.Cache);
+
+        Assert.False(File.Exists(sentinelPath), "Resuming PhaseRollingBack must NEVER re-execute broken 0.9.8!");
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseRolledBack, result.Outcome);
+        Assert.Equal("0.9.7", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+        Assert.Equal("0.9.7", result.VerifiedVersion);
+        Assert.NotNull(result.VerifiedPid);
+    }
+
+    // =========================================================================
+    // REGRESSION: Finding 3c — Deferred commit in PhaseVerifying until migration & Kestrel succeed
+    // =========================================================================
+    [Fact]
+    public async Task Boot_convergence_in_PhaseVerifying_defers_commit_and_rolls_back_binary_and_data_on_failure()
+    {
+        await using var scratch = new MultiProcScratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+        var origSettings = File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName));
+        var snap = await NodeMigrationHook.CreatePreUpdateSnapshotAsync(scratch.Paths, "0.9.7", "0.9.8");
+
+        void SeedInterruptedVerifying()
+        {
+            if (Directory.Exists(scratch.InstallDir)) Directory.Delete(scratch.InstallDir, recursive: true);
+            if (Directory.Exists(scratch.PrevDir)) Directory.Delete(scratch.PrevDir, recursive: true);
+            Directory.CreateDirectory(scratch.InstallDir);
+            Directory.CreateDirectory(scratch.PrevDir);
+            File.WriteAllText(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.8");
+            File.WriteAllText(Path.Combine(scratch.PrevDir, "version.txt"), "0.9.7");
+            File.WriteAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName), "{\"mutated\":true}\n");
+            var now = DateTimeOffset.UtcNow;
+            PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+                Format: PendingNodeUpgradeJournal.FormatId,
+                TransactionId: "tx-verify-crash",
+                FromVersion: "0.9.7",
+                TargetVersion: "0.9.8",
+                OldPid: 999998,
+                InstallDir: scratch.InstallDir,
+                PrevDir: scratch.PrevDir,
+                StagedDir: scratch.StagedDir,
+                MigrationSnapshotDir: snap.SnapshotDir,
+                Phase: PendingNodeUpgradeJournal.PhaseVerifying,
+                BaseStartupTimeoutSeconds: 15,
+                MigrationEstimatedSeconds: 0,
+                StartedAt: now.AddMinutes(-1),
+                UpdatedAt: now.AddMinutes(-1),
+                SupervisorPid: 999999,
+                FromSchemaVersion: 1));
+        }
+
+        // Branch 1: Target version boots with dead supervisor -> Converge does NOT commit prematurely;
+        // startup failure rolls back BOTH binary AND data!
+        SeedInterruptedVerifying();
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(scratch.Paths, "0.9.8");
+        var beforeMigration = PendingNodeUpgradeJournal.Read(scratch.Paths.State);
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseVerifying, beforeMigration!.Phase);
+
+        await NodeUpgradeSupervisor.RollbackInterruptedUpgradeOnBootFailureAsync(
+            scratch.Paths, "0.9.8", "Startup migration failed.");
+        Assert.Equal("0.9.7", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+        Assert.Equal(origSettings, File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName)));
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseRolledBack, PendingNodeUpgradeJournal.Read(scratch.Paths.State)!.Phase);
+
+        // Branch 2: Target version boots and completes migration + Kestrel -> CommitPendingUpgradeAfterHealthyBoot commits!
+        SeedInterruptedVerifying();
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(scratch.Paths, "0.9.8");
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseVerifying, PendingNodeUpgradeJournal.Read(scratch.Paths.State)!.Phase);
+        NodeUpgradeSupervisor.CommitPendingUpgradeAfterHealthyBoot(scratch.Paths, "0.9.8");
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseCommitted, PendingNodeUpgradeJournal.Read(scratch.Paths.State)!.Phase);
+
+        // Branch 3: Non-target version (0.9.7) boots while PhaseVerifying still has 0.9.8 in installDir ->
+        // replaces installDir with prevDir AND restores data!
+        SeedInterruptedVerifying();
+        await NodeUpgradeSupervisor.ConvergeInterruptedUpgradeOnBootAsync(scratch.Paths, "0.9.7");
+        Assert.Equal("0.9.7", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+        Assert.Equal(origSettings, File.ReadAllText(Path.Combine(scratch.Paths.Data, NodeSettings.FileName)));
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseRolledBack, PendingNodeUpgradeJournal.Read(scratch.Paths.State)!.Phase);
+    }
+
+    // =========================================================================
+    // REGRESSION: Finding 2 — Full 0.9.7 -> 0.9.8 rollback -> immediate 0.9.9 upgrade succeeds
+    // =========================================================================
+    [Fact]
+    public async Task Full_lifecycle_0_9_7_to_0_9_8_rollback_then_immediate_0_9_9_upgrade_commits_cleanly()
+    {
+        await using var scratch = new MultiProcScratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+        var snap098 = await NodeMigrationHook.CreatePreUpdateSnapshotAsync(scratch.Paths, "0.9.7", "0.9.8");
+
+        InstallMockNodeBinary(scratch.InstallDir, BuildHealthyServerWorkerJs("0.9.7", scratch.Paths.State));
+        File.WriteAllText(Path.Combine(scratch.InstallDir, "version.txt"), "0.9.7");
+        InstallMockNodeBinary(scratch.StagedDir, "process.exit(1);\n");
+        File.WriteAllText(Path.Combine(scratch.StagedDir, "version.txt"), "0.9.8");
+
+        var now = DateTimeOffset.UtcNow;
+        PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+            Format: PendingNodeUpgradeJournal.FormatId,
+            TransactionId: "tx-098",
+            FromVersion: "0.9.7",
+            TargetVersion: "0.9.8",
+            OldPid: 0,
+            InstallDir: scratch.InstallDir,
+            PrevDir: scratch.PrevDir,
+            StagedDir: scratch.StagedDir,
+            MigrationSnapshotDir: snap098.SnapshotDir,
+            Phase: PendingNodeUpgradeJournal.PhaseStaged,
+            BaseStartupTimeoutSeconds: 8,
+            MigrationEstimatedSeconds: 0,
+            StartedAt: now,
+            UpdatedAt: now,
+            AppsDir: scratch.Paths.Apps,
+            DataDir: scratch.Paths.Data,
+            LogsDir: scratch.Paths.Logs,
+            CacheDir: scratch.Paths.Cache,
+            FromSchemaVersion: 1));
+
+        var rbResult = await NodeUpgradeSupervisor.RunAsync(
+            scratch.Paths.State, scratch.Paths.Data, "tx-098",
+            appsDir: scratch.Paths.Apps, logsDir: scratch.Paths.Logs, cacheDir: scratch.Paths.Cache);
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseRolledBack, rbResult.Outcome);
+        Assert.Equal("0.9.7", rbResult.VerifiedVersion);
+        Assert.NotNull(rbResult.VerifiedPid);
+
+        // migration-journal.json now has Phase=RolledBack, ToVersion="0.9.8", StartedAt within <2s!
+        var migAfter098 = MigrationJournal.Read(MigrationSnapshot.JournalPath(scratch.Paths.State));
+        Assert.NotNull(migAfter098);
+        Assert.Equal(MigrationPhase.RolledBack, migAfter098!.Phase);
+        Assert.Equal("0.9.8", migAfter098.ToVersion);
+
+        // Stop restored 0.9.7 cleanly, then immediately upgrade 0.9.7 -> 0.9.9 WITHOUT manually deleting migration-journal.json!
+        try { Process.GetProcessById(rbResult.VerifiedPid!.Value).Kill(entireProcessTree: true); } catch { }
+        var staged099 = scratch.InstallDir + ".staging-tx099";
+        InstallMockNodeBinary(staged099, BuildHealthyServerWorkerJs("0.9.9", scratch.Paths.State));
+        File.WriteAllText(Path.Combine(staged099, "version.txt"), "0.9.9");
+
+        var now2 = DateTimeOffset.UtcNow;
+        PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+            Format: PendingNodeUpgradeJournal.FormatId,
+            TransactionId: "tx-099",
+            FromVersion: "0.9.7",
+            TargetVersion: "0.9.9",
+            OldPid: rbResult.VerifiedPid!.Value,
+            InstallDir: scratch.InstallDir,
+            PrevDir: scratch.PrevDir,
+            StagedDir: staged099,
+            MigrationSnapshotDir: null,
+            Phase: PendingNodeUpgradeJournal.PhaseStaged,
+            BaseStartupTimeoutSeconds: 10,
+            MigrationEstimatedSeconds: 0,
+            StartedAt: now2,
+            UpdatedAt: now2,
+            AppsDir: scratch.Paths.Apps,
+            DataDir: scratch.Paths.Data,
+            LogsDir: scratch.Paths.Logs,
+            CacheDir: scratch.Paths.Cache));
+
+        var ok099 = await NodeUpgradeSupervisor.RunAsync(
+            scratch.Paths.State, scratch.Paths.Data, "tx-099",
+            appsDir: scratch.Paths.Apps, logsDir: scratch.Paths.Logs, cacheDir: scratch.Paths.Cache);
+        Assert.Equal(PendingNodeUpgradeJournal.PhaseCommitted, ok099.Outcome);
+        Assert.Equal("0.9.9", ok099.VerifiedVersion);
+        Assert.Equal("0.9.9", File.ReadAllText(Path.Combine(scratch.InstallDir, "version.txt")));
+    }
+
+    // =========================================================================
+    // REGRESSION: Finding 5 — PendingNodeUpgradeJournal.Read retries transient lock/sharing violations
+    // =========================================================================
+    [Fact]
+    public async Task PendingNodeUpgradeJournal_Read_retries_transient_exclusive_lock_cleanly()
+    {
+        await using var scratch = new MultiProcScratch();
+        var now = DateTimeOffset.UtcNow;
+        PendingNodeUpgradeJournal.Write(scratch.Paths.State, new PendingNodeUpgradeJournal(
+            Format: PendingNodeUpgradeJournal.FormatId,
+            TransactionId: "tx-retry",
+            FromVersion: "0.9.7",
+            TargetVersion: "0.9.8",
+            OldPid: 1,
+            InstallDir: scratch.InstallDir,
+            PrevDir: scratch.PrevDir,
+            StagedDir: scratch.StagedDir,
+            MigrationSnapshotDir: null,
+            Phase: PendingNodeUpgradeJournal.PhaseStaged,
+            BaseStartupTimeoutSeconds: 15,
+            MigrationEstimatedSeconds: 0,
+            StartedAt: now,
+            UpdatedAt: now));
+
+        var path = PendingNodeUpgradeJournal.PathIn(scratch.Paths.State);
+        using var exclusive = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var releaseTask = Task.Run(async () =>
+        {
+            await Task.Delay(30);
+            exclusive.Dispose();
+        });
+
+        var read = PendingNodeUpgradeJournal.Read(scratch.Paths.State);
+        await releaseTask;
+
+        Assert.NotNull(read);
+        Assert.Equal("tx-retry", read!.TransactionId);
+    }
 }

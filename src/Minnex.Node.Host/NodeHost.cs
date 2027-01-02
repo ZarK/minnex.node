@@ -208,7 +208,7 @@ public static class NodeHost
         transport.UseChecks(app);
         app.Use(async (context, next) =>
         {
-            if (drain.Draining && !NodeDrain.AllowedWhileDraining(context.Request.Method, context.Request.Path.Value ?? ""))
+            if (drain.RefusingNewWork && !NodeDrain.AllowedWhileDraining(context.Request.Method, context.Request.Path.Value ?? ""))
             {
                 await NodeErrors.Write(context, 503, "draining", "This Minnex Node drains: a newer copy takes over.",
                     "Read the app record node.json again and send the request to the Node that it names.");

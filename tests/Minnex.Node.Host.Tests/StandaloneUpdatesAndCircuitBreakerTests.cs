@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Formats.Tar;
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
@@ -14,6 +15,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Minnex.Node.Client;
 using Minnex.Node.Host.Crypto;
@@ -138,6 +140,9 @@ public class StandaloneUpdatesAndCircuitBreakerTests
         int timestampSequence = 1,
         string timestampPublishedAt = "2027-02-01T12:00:00Z",
         string timestampExpiresAt = "2027-02-08T12:00:00Z",
+        string revPublishedAt = "2027-01-10T00:00:00Z",
+        string rootNotBefore = "2027-01-01T00:00:00Z",
+        string rootNotAfter = "2037-01-01T00:00:00Z",
         string? revExpiresAt = null,
         string? existingRootEdPrivatePem = null,
         string? existingRootDsaPrivatePem = null,
@@ -157,6 +162,7 @@ public class StandaloneUpdatesAndCircuitBreakerTests
             timestampSequence,
             timestampPublishedAt,
             timestampExpiresAt,
+            revPublishedAt,
             revExpiresAt,
             existingRootEdPrivatePem,
             existingRootDsaPrivatePem,
@@ -233,7 +239,7 @@ public class StandaloneUpdatesAndCircuitBreakerTests
                 format: 'minnex.key-revocation/1',
                 issuerRootKeyId: 'root-2027-v1',
                 sequence: input.revSequence,
-                publishedAt: '2027-01-10T00:00:00Z',
+                publishedAt: input.revPublishedAt,
                 ...(input.revExpiresAt ? { expiresAt: input.revExpiresAt } : {}),
                 revokedKeys: input.revokedEntries,
               };
@@ -294,8 +300,8 @@ public class StandaloneUpdatesAndCircuitBreakerTests
             KeyId: "root-2027-v1",
             Ed25519SpkiBase64: root.GetProperty("rootEdSpkiB64").GetString()!,
             MlDsa65SpkiBase64: root.GetProperty("rootDsaSpkiB64").GetString()!,
-            NotBefore: DateTimeOffset.Parse("2027-01-01T00:00:00Z"),
-            NotAfter: DateTimeOffset.Parse("2037-01-01T00:00:00Z"),
+            NotBefore: DateTimeOffset.Parse(rootNotBefore),
+            NotAfter: DateTimeOffset.Parse(rootNotAfter),
             Provisioned: true);
         return new SignedTestBundle(
             anchor,
@@ -2018,10 +2024,429 @@ public class StandaloneUpdatesAndCircuitBreakerTests
         Assert.NotNull(onDisk);
         Assert.Equal(res.TransactionId, onDisk!.TransactionId);
         Assert.Equal(PendingNodeUpgradeJournal.PhaseStaged, onDisk.Phase);
-        Assert.Equal(424242, onDisk.SupervisorPid);
+        // Old process must NOT overwrite pending-node-upgrade.json after spawn (the spawned supervisor owns it).
+        Assert.Null(onDisk.SupervisorPid);
         Assert.Equal("0.9.1", onDisk.FromVersion);
         Assert.Equal("0.9.4", onDisk.TargetVersion);
 
         await edgeApp.StopAsync();
+    }
+
+    sealed class InspectingSupervisorLauncher(
+        IHostApplicationLifetime lifetime,
+        NodeDrain drain,
+        Func<int> getReleasedCount) : INodeUpgradeSupervisorLauncher
+    {
+        public bool Launched { get; private set; }
+        public bool StoppingBeforeLauncher { get; private set; }
+        public bool DrainingBeforeLauncher { get; private set; }
+        public int ReleasedBeforeLauncher { get; private set; }
+
+        public Task<int?> LaunchSupervisorAndStopHostAsync(NodePaths paths, PendingNodeUpgradeJournal journal, CancellationToken ct)
+        {
+            Launched = true;
+            StoppingBeforeLauncher = lifetime.ApplicationStopping.IsCancellationRequested;
+            DrainingBeforeLauncher = drain.Draining;
+            ReleasedBeforeLauncher = getReleasedCount();
+            return Task.FromResult<int?>(515151);
+        }
+    }
+
+    [Fact]
+    public async Task Real_system_clock_DrainWatcher_keeps_live_host_alive_on_507_and_never_stops_before_supervisor_launch()
+    {
+        await using var scratch = new Scratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+        var rid = NodeUpdateEnvironment.DetectRid();
+        var archive = BuildTarGz($"minnex-node-0.9.8-{rid}", new Dictionary<string, string>
+        {
+            ["version.txt"] = "0.9.8",
+        });
+        var archiveSha256 = Convert.ToHexStringLower(SHA256.HashData(archive));
+        string feedJson = "";
+        string revJson = "";
+        string tsJson = "";
+
+        var edgeBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        edgeBuilder.Configuration.Sources.Clear();
+        edgeBuilder.Logging.ClearProviders();
+        edgeBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var edgeApp = edgeBuilder.Build();
+        edgeApp.MapGet("/updates/node/minnex-update.json", () => Results.Text(feedJson, "application/json"));
+        edgeApp.MapGet("/updates/node/timestamp.json", () => Results.Text(tsJson, "application/json"));
+        edgeApp.MapGet("/updates/revocations.json", () => Results.Text(revJson, "application/json"));
+        edgeApp.MapGet("/updates/node/download/0.9.8/archive.tar.gz", () => Results.Bytes(archive, "application/gzip"));
+        await edgeApp.StartAsync();
+        var edgeBase = NodeTransports.ListenAddress(edgeApp).TrimEnd('/');
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var pubIso = nowUtc.AddMinutes(-5).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var bundle = SignFeedWithNode24(new
+        {
+            format = "minnex.update-feed/1",
+            app = "node",
+            feedSequence = 1,
+            publishedAt = pubIso,
+            revocationsUrl = $"{edgeBase}/updates/revocations.json",
+            channels = new
+            {
+                latest = new
+                {
+                    version = "0.9.8",
+                    artifacts = new Dictionary<string, object>
+                    {
+                        [$"{rid}:standalone-tarball"] = new
+                        {
+                            filename = "archive.tar.gz",
+                            url = $"{edgeBase}/updates/node/download/0.9.8/archive.tar.gz",
+                            sizeBytes = archive.Length,
+                            sha256 = archiveSha256,
+                        },
+                    },
+                },
+            },
+            releases = new object[]
+            {
+                new
+                {
+                    format = "minnex.release-manifest/1",
+                    app = "node",
+                    version = "0.9.8",
+                    channel = "latest",
+                    releasedAt = pubIso,
+                    category = "migration",
+                    platforms = new[] { "all" },
+                    summary = "Migration requiring pre-update snapshot.",
+                    migration = new
+                    {
+                        fromSchemaVersions = new Dictionary<string, int> { ["dataSchemaVersion"] = 1 },
+                        toSchemaVersions = new Dictionary<string, int> { ["dataSchemaVersion"] = 2 },
+                        estimatedDurationSeconds = 5,
+                        description = "Upgrade node schema to v2.",
+                        downgradeSupported = false,
+                    },
+                    wireProtocolVersion = 1,
+                },
+            },
+        },
+        certNotBefore: nowUtc.AddDays(-30).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+        certNotAfter: nowUtc.AddDays(300).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+        timestampPublishedAt: pubIso,
+        timestampExpiresAt: nowUtc.AddDays(7).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+        revPublishedAt: nowUtc.AddDays(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+        rootNotBefore: nowUtc.AddYears(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+        rootNotAfter: nowUtc.AddYears(5).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture));
+        feedJson = bundle.FeedJson;
+        revJson = bundle.RevocationsJson;
+        tsJson = bundle.TimestampJson;
+
+        // Part A: 507 migration_insufficient_disk_space under real TimeProvider.System + DrainWatcher MUST keep host alive!
+        var releasedA = 0;
+        var transportA = new LoopbackTokenTransport(scratch.Paths.State);
+        var hostA = NodeHost.Build(
+            new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+            scratch.Paths,
+            transportA,
+            NodeSettings.Load(scratch.Paths.Data),
+            time: TimeProvider.System,
+            releaseInstance: () => Interlocked.Increment(ref releasedA),
+            tailscale: NoTailscale.Instance,
+            mdnsPacketSink: _ => { },
+            defaultComputerName: () => "RealClockNodeA",
+            updateEnvironment: new NodeUpdateEnvironment(
+                "0.9.7", rid, "standalone-tarball", true, scratch.InstallDir,
+                FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                TrustAnchors: [bundle.RootAnchor],
+                AllowLoopbackHttpFeed: true,
+                MigrationFsOps: new MigrationFsOps
+                {
+                    ProbeCow = _ => new CowProbeResult(false, CowReflinkStrategy.None),
+                    GetAvailableFreeBytes = _ =>
+                    {
+                        // Simulate >250ms preflight (>2x DrainWatcher's 100ms tick) before failing ENOSPC!
+                        Thread.Sleep(250);
+                        return 1024;
+                    },
+                }),
+            upgradeSupervisorLauncher: new RecordingSupervisorLauncher());
+        await hostA.StartAsync();
+        try
+        {
+            var lifetimeA = hostA.Services.GetRequiredService<IHostApplicationLifetime>();
+            var drainA = hostA.Services.GetRequiredService<NodeDrain>();
+            var updaterA = hostA.Services.GetRequiredService<NodeUpdateService>();
+
+            var res507 = await updaterA.ApplyRemoteUpdateAsync("0.9.8");
+            Assert.Equal(507, res507.HttpStatus);
+            Assert.Equal("migration_insufficient_disk_space", res507.Code);
+            Assert.False(res507.Drained);
+
+            // Wait >300ms under real TimeProvider.System: DrainWatcher must NEVER stop the host!
+            await Task.Delay(300);
+            Assert.False(lifetimeA.ApplicationStopping.IsCancellationRequested, "Host must stay alive after 507 preflight failure!");
+            Assert.False(drainA.Draining);
+            Assert.False(drainA.RefusingNewWork);
+            Assert.Equal(0, releasedA);
+
+            // Live host still serves HTTP 200 /health ("ok") cleanly!
+            using var localClient = new HttpClient { BaseAddress = new Uri(NodeTransports.ListenAddress(hostA)) };
+            var healthResp = await localClient.GetFromJsonAsync<JsonElement>("/health");
+            Assert.Equal("ok", healthResp.GetProperty("status").GetString());
+        }
+        finally
+        {
+            await hostA.StopAsync();
+            await hostA.DisposeAsync();
+        }
+
+        // Part B: Successful upgrade with >300ms snapshot under real TimeProvider.System MUST NOT fire
+        // StopApplication or release SingleInstanceLock before LaunchSupervisorAndStopHostAsync runs!
+        await using var scratchB = new Scratch();
+        NodeSettings.Load(scratchB.Paths.Data).Save(scratchB.Paths.Data);
+        var releasedB = 0;
+        InspectingSupervisorLauncher? inspectingLauncher = null;
+        var hostB = NodeHost.Build(
+            new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+            scratchB.Paths,
+            new LoopbackTokenTransport(scratchB.Paths.State),
+            NodeSettings.Load(scratchB.Paths.Data),
+            time: TimeProvider.System,
+            releaseInstance: () => Interlocked.Increment(ref releasedB),
+            tailscale: NoTailscale.Instance,
+            mdnsPacketSink: _ => { },
+            defaultComputerName: () => "RealClockNodeB",
+            updateEnvironment: new NodeUpdateEnvironment(
+                "0.9.7", rid, "standalone-tarball", true, scratchB.InstallDir,
+                FeedUrl: $"{edgeBase}/updates/node/minnex-update.json",
+                TrustAnchors: [bundle.RootAnchor],
+                AllowLoopbackHttpFeed: true,
+                MigrationFsOps: new MigrationFsOps
+                {
+                    ProbeCow = _ => new CowProbeResult(false, CowReflinkStrategy.None),
+                    GetAvailableFreeBytes = _ =>
+                    {
+                        Thread.Sleep(350);
+                        return 10L * 1024 * 1024 * 1024;
+                    },
+                }),
+            upgradeSupervisorLauncher: new DeferredLauncher(() => inspectingLauncher!));
+        var lifetimeB = hostB.Services.GetRequiredService<IHostApplicationLifetime>();
+        var drainB = hostB.Services.GetRequiredService<NodeDrain>();
+        inspectingLauncher = new InspectingSupervisorLauncher(lifetimeB, drainB, () => Volatile.Read(ref releasedB));
+        var stoppedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lifetimeB.ApplicationStopping.Register(() => stoppedB.TrySetResult());
+
+        await hostB.StartAsync();
+        try
+        {
+            var updaterB = hostB.Services.GetRequiredService<NodeUpdateService>();
+            var res202 = await updaterB.ApplyRemoteUpdateAsync("0.9.8");
+            Assert.Equal(202, res202.HttpStatus);
+            Assert.True(res202.Drained);
+            Assert.True(inspectingLauncher.Launched);
+            Assert.False(inspectingLauncher.StoppingBeforeLauncher, "DrainWatcher must NEVER stop host before supervisor launch!");
+            Assert.False(inspectingLauncher.DrainingBeforeLauncher, "Terminal drain must NOT arm before supervisor launch!");
+            Assert.Equal(0, inspectingLauncher.ReleasedBeforeLauncher);
+
+            // After successful handoff, SingleInstanceLock is released and DrainWatcher stops the host cleanly!
+            Assert.Equal(1, Volatile.Read(ref releasedB));
+            Assert.True(drainB.Draining);
+            await stoppedB.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await hostB.StopAsync();
+            await hostB.DisposeAsync();
+        }
+
+        await edgeApp.StopAsync();
+    }
+
+    sealed class DeferredLauncher(Func<INodeUpgradeSupervisorLauncher> factory) : INodeUpgradeSupervisorLauncher
+    {
+        public Task<int?> LaunchSupervisorAndStopHostAsync(NodePaths paths, PendingNodeUpgradeJournal journal, CancellationToken ct) =>
+            factory().LaunchSupervisorAndStopHostAsync(paths, journal, ct);
+    }
+
+    [Fact]
+    public async Task NodeMigrationHook_allows_0_9_9_after_0_9_8_rollback_while_escalating_repeat_0_9_8()
+    {
+        await using var scratch = new Scratch();
+        NodeSettings.Load(scratch.Paths.Data).Save(scratch.Paths.Data);
+
+        var v1 = new StorageContract
+        {
+            App = "node",
+            DataSchemaVersion = 1,
+            SqliteDatabases = [],
+            NoteFormatVersion = 0,
+            BackupGlobs = ["settings.json"],
+            ExcludeGlobs = [".backups/**"],
+        };
+        var v2 = v1 with { DataSchemaVersion = 2 };
+
+        // 1. 0.9.7 baseline at schema v1.
+        var boot097 = await NodeMigrationHook.RunStartupMigrationHookAsync(scratch.Paths, "0.9.7", v1);
+        Assert.False(boot097.MigrationRan);
+
+        // 2. Broken 0.9.8 fails schema v1 -> v2 migration and rolls back (BootFailureCount = 1).
+        var fail098 = await NodeMigrationHook.RunStartupMigrationHookAsync(
+            scratch.Paths,
+            "0.9.8",
+            v2,
+            migrateAsync: (_, _) => throw new InvalidOperationException("broken 0.9.8 migration"));
+        Assert.True(fail098.MigrationRan);
+        Assert.Equal(GuardedMigrationOutcome.RolledBack, fail098.MigrationOutcome);
+
+        // 3. Restored 0.9.7 boots cleanly without escalating BootFailureCount.
+        var restored097 = await NodeMigrationHook.RunStartupMigrationHookAsync(scratch.Paths, "0.9.7", v1);
+        Assert.Equal(MigrationRecoveryOutcome.RolledBack, restored097.RecoveryOutcome);
+        Assert.True(restored097.IsRestoredPreviousVersion);
+        Assert.False(restored097.MigrationRan);
+
+        // 4. Repeated boot of the SAME broken 0.9.8 still escalates to AutoFallbackPrev!
+        var repeat098 = await NodeMigrationHook.RunStartupMigrationHookAsync(scratch.Paths, "0.9.8", v2);
+        Assert.Equal(MigrationRecoveryOutcome.AutoFallbackPrev, repeat098.RecoveryOutcome);
+        Assert.False(repeat098.MigrationRan);
+
+        // 5. Fixed 0.9.9 supersedes 0.9.8's rolled_back journal and migrates cleanly!
+        var ran099 = false;
+        var fix099 = await NodeMigrationHook.RunStartupMigrationHookAsync(
+            scratch.Paths,
+            "0.9.9",
+            v2,
+            migrateAsync: (_, _) =>
+            {
+                ran099 = true;
+                return Task.CompletedTask;
+            });
+        Assert.True(ran099);
+        Assert.True(fix099.MigrationRan);
+        Assert.Equal(GuardedMigrationOutcome.Committed, fix099.MigrationOutcome);
+
+        var recorded = NodeMigrationHook.ReadRecordedSchemaState(scratch.Paths.State, scratch.Paths.Data, v2);
+        Assert.Equal(2, recorded.SchemaVersion);
+        Assert.Equal("0.9.9", recorded.AppVersion);
+    }
+
+    [Fact]
+    public void Resolver_evaluates_security_metadata_on_manual_and_migration_releases_and_VerifyReleaseCertificate_defaults_to_feed_purpose()
+    {
+        var feedManualSec = new UpdateFeedDocument(
+            Format: UpdateFeedVerifier.UpdateFeedFormat,
+            App: "node",
+            FeedSequence: 10,
+            PublishedAt: DefaultTestNow,
+            RevocationsUrl: UpdateTrustAnchors.DefaultRevocationsUrl,
+            Latest: new FeedChannelHead("0.9.8", new Dictionary<string, FeedArtifactEntry>(StringComparer.Ordinal)
+            {
+                ["linux-x64:standalone-tarball"] = new("minnex-node.tar.gz", "https://minnex.app/a.tar.gz", 10, new string('a', 64), null, null, null, null),
+            }),
+            Beta: null,
+            Releases:
+            [
+                new ReleaseManifest(
+                    Format: UpdateFeedVerifier.ReleaseManifestFormat,
+                    App: "node",
+                    Version: "0.9.8",
+                    Channel: "latest",
+                    ReleasedAt: DefaultTestNow,
+                    Category: "manual",
+                    Platforms: ["all"],
+                    Summary: "Manual installer + critical node security fix.",
+                    Security: new ReleaseSecurityMeta("node", "MINNEX-SA-2027-005", PauseSurfaceUntilUpdated: true),
+                    Migration: null,
+                    ManualInstallBelowVersion: "0.9.8",
+                    ManualReason: "New installer layout required.",
+                    WireProtocolVersion: 2,
+                    MinCompatibleHostVersion: null,
+                    MaxCompatibleHostVersion: null),
+            ],
+            SigningCert: null!,
+            Signatures: null!);
+
+        var manualSecPlan = UpdateUrgencyResolver.Resolve(feedManualSec, new UpdateResolutionContext(
+            InstalledVersion: "0.9.7",
+            Channel: "latest",
+            TargetRid: "linux-x64",
+            InstallKind: "standalone-tarball",
+            Capabilities: new NodeUpdateCapabilities(NodePairedOrListening: true)));
+
+        Assert.Equal("update_available", manualSecPlan.Action);
+        Assert.Equal("manual", manualSecPlan.EffectiveCategory);
+        Assert.True(manualSecPlan.PausePeerListenerUntilUpdated);
+        Assert.Equal("MINNEX-SA-2027-005", manualSecPlan.AdvisoryId);
+        Assert.Equal("0.9.8", manualSecPlan.SecurityRequiredVersion);
+        Assert.Equal(["node"], manualSecPlan.PauseSurfaces);
+
+        var feedMigrationSec = feedManualSec with
+        {
+            Releases =
+            [
+                new ReleaseManifest(
+                    Format: UpdateFeedVerifier.ReleaseManifestFormat,
+                    App: "node",
+                    Version: "0.9.8",
+                    Channel: "latest",
+                    ReleasedAt: DefaultTestNow,
+                    Category: "migration",
+                    Platforms: ["all"],
+                    Summary: "Migration + critical node security fix.",
+                    Security: new ReleaseSecurityMeta("node", "MINNEX-SA-2027-006", PauseSurfaceUntilUpdated: true),
+                    Migration: new ReleaseMigrationMeta(
+                        new Dictionary<string, int> { ["dataSchemaVersion"] = 1 },
+                        new Dictionary<string, int> { ["dataSchemaVersion"] = 2 },
+                        15,
+                        "Schema v2",
+                        false),
+                    ManualInstallBelowVersion: null,
+                    ManualReason: null,
+                    WireProtocolVersion: 2,
+                    MinCompatibleHostVersion: null,
+                    MaxCompatibleHostVersion: null),
+            ],
+        };
+
+        var migSecPlan = UpdateUrgencyResolver.Resolve(feedMigrationSec, new UpdateResolutionContext(
+            InstalledVersion: "0.9.7",
+            Channel: "latest",
+            TargetRid: "linux-x64",
+            InstallKind: "standalone-tarball",
+            Capabilities: new NodeUpdateCapabilities(NodePairedOrListening: true)));
+
+        Assert.Equal("security", migSecPlan.EffectiveCategory);
+        Assert.True(migSecPlan.RequiresMigrationSnapshot);
+        Assert.False(migSecPlan.AutoInstallAllowed);
+        Assert.True(migSecPlan.PausePeerListenerUntilUpdated);
+        Assert.Equal("MINNEX-SA-2027-006", migSecPlan.AdvisoryId);
+        Assert.Equal(["node"], migSecPlan.PauseSurfaces);
+
+        // VerifyReleaseCertificate with omitted allowedPurposes MUST default to ["update-feed-signing"]!
+        var bundle = SignFeedWithNode24(new
+        {
+            format = "minnex.update-feed/1",
+            app = "node",
+            feedSequence = 1,
+            publishedAt = "2027-02-01T12:00:00Z",
+            revocationsUrl = "https://minnex.app/updates/revocations.json",
+            channels = new { latest = new { version = "0.9.8", artifacts = new { } } },
+            releases = Array.Empty<object>(),
+        });
+        using var tsDoc = JsonDocument.Parse(bundle.TimestampJson);
+        using var feedDoc = JsonDocument.Parse(bundle.FeedJson);
+        var tsCertRes = UpdateFeedVerifier.VerifyReleaseCertificate(
+            tsDoc.RootElement.GetProperty("signingCert"),
+            [bundle.RootAnchor],
+            referenceTime: DefaultTestNow,
+            now: DefaultTestNow);
+        Assert.False(tsCertRes.Ok);
+        Assert.Equal("cert_wrong_purpose", tsCertRes.Code);
+
+        var feedCertRes = UpdateFeedVerifier.VerifyReleaseCertificate(
+            feedDoc.RootElement.GetProperty("signingCert"),
+            [bundle.RootAnchor],
+            referenceTime: DefaultTestNow,
+            now: DefaultTestNow);
+        Assert.True(feedCertRes.Ok, feedCertRes.Reason);
     }
 }
