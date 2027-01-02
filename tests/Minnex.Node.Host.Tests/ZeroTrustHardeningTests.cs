@@ -1164,6 +1164,642 @@ public sealed class ZeroTrustHardeningTests
         Assert.True(peerTokBefore.Token.IsCancellationRequested);
     }
 
+    // ----------------------------------------------------------------------------------------------------
+    // 10. Cross-app PUT optimistic concurrency (409 policy_version_conflict) & atomic PATCH /v1/network/policy
+    // ----------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Stale_put_network_policy_is_rejected_with_409_policy_version_conflict_and_keeps_photos_disabled()
+    {
+        await using var scratch = new ScratchHost();
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+            bindAddress: "127.0.0.1",
+            sharedApps: ["photos"]);
+        settings.Save(scratch.Paths.Data);
+
+        var transport = new LoopbackTokenTransport(scratch.Paths.State);
+        await using var host = NodeHost.Build(
+            new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+            scratch.Paths,
+            transport,
+            settings,
+            devices: () => TestNode.Devices,
+            credentials: new MemoryCredentialStore(),
+            mdnsPacketSink: _ => { },
+            tailscale: NoTailscaleProvider.Instance,
+            libraryEngine: new SimpleValidEngine());
+        await host.StartAsync();
+
+        try
+        {
+            var gateway = host.Services.GetRequiredService<NetworkGatewayService>();
+            Assert.True(gateway.IsListening);
+            var activePort = gateway.ListeningPort!.Value;
+            Assert.Equal(1, gateway.CurrentPolicy.PolicyVersion);
+
+            var localUrl = NodeTransports.ListenAddress(host);
+            using var studyClient = new NodeApi(ClientEndpoint.ForUrl(new Uri(localUrl), transport.Token));
+            using var photosClient = new NodeApi(ClientEndpoint.ForUrl(new Uri(localUrl), transport.Token));
+            using var rawHttp = new HttpClient { BaseAddress = new Uri(localUrl) };
+            rawHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", transport.Token);
+
+            // 1. Open an active Photos pairing invite while listener is running, and verify BOTH a future/higher
+            //    policyVersion (99) and a lower policyVersion (1 after v2 commit) return 409 policy_version_conflict
+            //    WITHOUT tearing down the active listener or closing the open pairing invite!
+            var openInvite = await photosClient.OpenScopedPairingAsync(
+                new ScopedPairRequest([ApprovedGrantTemplate.AppView("photos")], App: "photos"));
+            var openInviteId = (string)openInvite["inviteId"]!;
+            Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openInviteId);
+
+            var v1Policy = await studyClient.GetNetworkPolicyAsync();
+            var futureVersionPut = v1Policy with
+            {
+                PolicyVersion = 99,
+                Capabilities = v1Policy.Capabilities with
+                {
+                    ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal),
+                },
+            };
+            var futureEx = await Assert.ThrowsAsync<NodeApiException>(() => studyClient.PutNetworkPolicyAsync(futureVersionPut));
+            Assert.Equal(409, futureEx.Status);
+            Assert.Equal("policy_version_conflict", futureEx.Code);
+            Assert.True(gateway.IsListening);
+            Assert.Equal(activePort, gateway.ListeningPort);
+            Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openInviteId);
+
+            // Advance v1 -> v2 while keeping photos shared so listener & openInvite stay active, then test lower version (1 < 2).
+            var v2Policy = await photosClient.PutNetworkPolicyAsync(v1Policy with
+            {
+                Capabilities = v1Policy.Capabilities with
+                {
+                    AllowRemoteAdmin = new AllowRemoteAdminCapability(true),
+                },
+            });
+            Assert.Equal(2, v2Policy.PolicyVersion);
+            Assert.True(gateway.IsListening);
+            Assert.Equal(activePort, gateway.ListeningPort);
+            Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openInviteId);
+
+            var lowerWhileActivePut = v1Policy with
+            {
+                PolicyVersion = 1,
+                Capabilities = v1Policy.Capabilities with
+                {
+                    ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal),
+                },
+            };
+            var lowerActiveEx = await Assert.ThrowsAsync<NodeApiException>(() => studyClient.PutNetworkPolicyAsync(lowerWhileActivePut));
+            Assert.Equal(409, lowerActiveEx.Status);
+            Assert.Equal("policy_version_conflict", lowerActiveEx.Code);
+            Assert.True(gateway.IsListening);
+            Assert.Equal(activePort, gateway.ListeningPort);
+            Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openInviteId);
+
+            // 2. Cross-app stale PUT scenario: App A (Study) holds snapshot at policyVersion: 2 (photos.enabled == true);
+            //    App B (Photos) disables photos & admin -> policyVersion becomes 3, photos.enabled == false, listener turns OFF!
+            var studySnapshot = v2Policy;
+            var photosDisableShares = new Dictionary<string, ShareAppEntry>(studySnapshot.Capabilities.ShareApps, StringComparer.Ordinal)
+            {
+                ["photos"] = studySnapshot.Capabilities.ShareApps["photos"] with { Enabled = false },
+            };
+            var afterPhotosOff = await photosClient.PutNetworkPolicyAsync(
+                studySnapshot with
+                {
+                    Capabilities = studySnapshot.Capabilities with
+                    {
+                        ShareApps = photosDisableShares,
+                        AllowRemoteAdmin = new AllowRemoteAdminCapability(false),
+                    },
+                });
+            Assert.Equal(3, afterPhotosOff.PolicyVersion);
+            Assert.False(afterPhotosOff.Capabilities.ShareApps["photos"].Enabled);
+            Assert.False(gateway.IsListening);
+            Assert.Empty(gateway.GetStatus().BoundEndpoints ?? []);
+
+            // 3. App A (Study) later attempts PUT /v1/network/policy using its stale policyVersion: 2 snapshot
+            //    (which still had photos.enabled == true!) -> Node rejects with 409 policy_version_conflict!
+            var staleStudyShares = new Dictionary<string, ShareAppEntry>(studySnapshot.Capabilities.ShareApps, StringComparer.Ordinal)
+            {
+                ["study"] = new(Enabled: true, App: "study", LibraryId: null, AllowEdits: false, ShareGeneration: 1),
+            };
+            var staleStudyPut = studySnapshot with
+            {
+                Capabilities = studySnapshot.Capabilities with { ShareApps = staleStudyShares },
+            };
+            Assert.Equal(2, staleStudyPut.PolicyVersion);
+
+            var apiEx = await Assert.ThrowsAsync<NodeApiException>(() => studyClient.PutNetworkPolicyAsync(staleStudyPut));
+            Assert.Equal(409, apiEx.Status);
+            Assert.Equal("policy_version_conflict", apiEx.Code);
+
+            using (var rawResp = await rawHttp.PutAsJsonAsync("/v1/network/policy", staleStudyPut.ToJson(), NodeJson.Options))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, rawResp.StatusCode);
+                var errJson = await rawResp.Content.ReadFromJsonAsync<JsonObject>();
+                Assert.Equal("policy_version_conflict", (string?)errJson?["error"]?["code"]);
+            }
+
+            // 4. Live policy, persisted settings.json, and derived HTTPS listener stay 100% untouched (photos OFF, listener OFF)!
+            var liveAfterConflict = await photosClient.GetNetworkPolicyAsync();
+            Assert.Equal(3, liveAfterConflict.PolicyVersion);
+            Assert.False(liveAfterConflict.Capabilities.ShareApps["photos"].Enabled);
+            Assert.False(liveAfterConflict.Capabilities.ShareApps.ContainsKey("study"));
+            Assert.False(gateway.IsListening);
+            Assert.Empty(gateway.GetStatus().BoundEndpoints ?? []);
+
+            var reloadedFromDisk = NodeSettings.Load(scratch.Paths.Data);
+            Assert.Equal(3, reloadedFromDisk.SecurityPolicy.PolicyVersion);
+            Assert.False(reloadedFromDisk.SecurityPolicy.Capabilities.ShareApps["photos"].Enabled);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_scoped_patch_network_policy_preserves_both_apps_advances_version_and_cancels_disabled_share()
+    {
+        await using var scratch = new ScratchHost();
+        var photosToken = "photos-tok-" + Guid.NewGuid().ToString("N");
+        var studyToken = "study-tok-" + Guid.NewGuid().ToString("N");
+        var photosTokenFile = Path.Combine(scratch.Paths.State, "photos.token");
+        var studyTokenFile = Path.Combine(scratch.Paths.State, "study.token");
+        await File.WriteAllTextAsync(photosTokenFile, photosToken);
+        await File.WriteAllTextAsync(studyTokenFile, studyToken);
+
+        var photosConnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var photosAborted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var studyAborted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var photosBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        photosBuilder.Configuration.Sources.Clear();
+        photosBuilder.Logging.ClearProviders();
+        photosBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var photosUpstream = photosBuilder.Build();
+        photosUpstream.MapGet("/events", async (HttpContext ctx) =>
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            await ctx.Response.WriteAsync("data: connected app=photos\n\n");
+            await ctx.Response.Body.FlushAsync();
+            photosConnected.TrySetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ctx.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                photosAborted.TrySetResult();
+            }
+        });
+        photosUpstream.MapGet("/api/photos", () => Results.Ok(new { ok = true }));
+        await photosUpstream.StartAsync();
+
+        var studyBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        studyBuilder.Configuration.Sources.Clear();
+        studyBuilder.Logging.ClearProviders();
+        studyBuilder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+        await using var studyUpstream = studyBuilder.Build();
+        studyUpstream.MapGet("/events", async (HttpContext ctx) =>
+        {
+            ctx.Response.ContentType = "text/event-stream";
+            await ctx.Response.WriteAsync("data: connected app=study\n\n");
+            await ctx.Response.Body.FlushAsync();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ctx.RequestAborted);
+            }
+            catch (OperationCanceledException)
+            {
+                studyAborted.TrySetResult();
+            }
+        });
+        studyUpstream.MapGet("/api/books", () => Results.Ok(new { app = "study", ok = true }));
+        await studyUpstream.StartAsync();
+
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(scratch.Paths.Apps, "photos.json"), new JsonObject
+            {
+                ["format"] = "minnex.app/1",
+                ["app"] = "photos",
+                ["name"] = "Minnex Photos",
+                ["kind"] = "app",
+                ["version"] = "0.9.1",
+                ["executable"] = Path.Combine(scratch.Paths.State, "minnex-photos"),
+                ["running"] = new JsonObject
+                {
+                    ["pid"] = Environment.ProcessId,
+                    ["startedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    ["url"] = NodeTransports.ListenAddress(photosUpstream),
+                    ["tokenFile"] = photosTokenFile,
+                },
+            }.ToJsonString());
+
+            await File.WriteAllTextAsync(Path.Combine(scratch.Paths.Apps, "study.json"), new JsonObject
+            {
+                ["format"] = "minnex.app/1",
+                ["app"] = "study",
+                ["name"] = "Minnex Study",
+                ["kind"] = "app",
+                ["version"] = "0.9.1",
+                ["executable"] = Path.Combine(scratch.Paths.State, "minnex-study"),
+                ["running"] = new JsonObject
+                {
+                    ["pid"] = Environment.ProcessId,
+                    ["startedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    ["url"] = NodeTransports.ListenAddress(studyUpstream),
+                    ["tokenFile"] = studyTokenFile,
+                },
+            }.ToJsonString());
+
+            var settings = NodeSettings.Load(scratch.Paths.Data);
+            settings.SecurityPolicy = TestStageOutputs.PolicyWith(
+                bindAddress: "127.0.0.1",
+                sharedApps: ["photos"]);
+            settings.Save(scratch.Paths.Data);
+
+            var transport = new LoopbackTokenTransport(scratch.Paths.State);
+            await using var host = NodeHost.Build(
+                new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+                scratch.Paths,
+                transport,
+                settings,
+                devices: () => TestNode.Devices,
+                credentials: new MemoryCredentialStore(),
+                mdnsPacketSink: _ => { },
+                tailscale: NoTailscaleProvider.Instance,
+                libraryEngine: new SimpleValidEngine());
+            await host.StartAsync();
+
+            try
+            {
+                var gateway = host.Services.GetRequiredService<NetworkGatewayService>();
+                Assert.Equal(1, gateway.CurrentPolicy.PolicyVersion);
+                var gwBase = $"https://127.0.0.1:{gateway.ListeningPort!.Value}";
+                var localUrl = NodeTransports.ListenAddress(host);
+                using var photosNodeApi = new NodeApi(ClientEndpoint.ForUrl(new Uri(localUrl), transport.Token));
+                using var studyNodeApi = new NodeApi(ClientEndpoint.ForUrl(new Uri(localUrl), transport.Token));
+
+                var (_, photosViewerToken) = gateway.StateStore.AddDevice(
+                    "Photos Phone",
+                    DeviceKinds.MobileBrowser,
+                    [ApprovedGrantTemplate.AppView("photos")]);
+                var (_, studyViewerToken) = gateway.StateStore.AddDevice(
+                    "Study Tablet",
+                    DeviceKinds.MobileBrowser,
+                    [ApprovedGrantTemplate.AppView("study")]);
+
+                // Part A: Concurrent PATCH merge — Photos disables shareApps["photos"] while Study concurrently enables
+                // shareApps["study"]; neither overwrites the other and policyVersion advances 1 -> 2 -> 3!
+                var studyEnablePatch = JsonNode.Parse("""
+                {
+                  "capabilities": {
+                    "shareApps": {
+                      "study": {
+                        "enabled": true,
+                        "app": "study",
+                        "allowEdits": true
+                      }
+                    }
+                  }
+                }
+                """)!.AsObject();
+
+                var concurrentResults = await Task.WhenAll(
+                    photosNodeApi.PatchAppShareAsync(
+                        "photos",
+                        new ShareAppEntry(Enabled: false, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1)),
+                    studyNodeApi.PatchPolicyAsync(studyEnablePatch));
+
+                Assert.Equal([2, 3], concurrentResults.Select(r => r.PolicyVersion).OrderBy(v => v).ToArray());
+
+                var mergedPolicy = await studyNodeApi.GetNetworkPolicyAsync();
+                Assert.Equal(3, mergedPolicy.PolicyVersion);
+                Assert.False(mergedPolicy.Capabilities.ShareApps["photos"].Enabled);
+                Assert.Equal(2, mergedPolicy.Capabilities.ShareApps["photos"].ShareGeneration);
+                Assert.True(mergedPolicy.Capabilities.ShareApps["study"].Enabled);
+                Assert.True(mergedPolicy.Capabilities.ShareApps["study"].AllowEdits);
+                Assert.Equal(1, mergedPolicy.Capabilities.ShareApps["study"].ShareGeneration);
+
+                // Part B: Deterministic per-share cancellation & survivor proof while Study is ALREADY shared (listener
+                // never stops!): re-enable Photos (v4), open BOTH a Photos invite + SSE stream AND a Study invite + SSE
+                // stream, then disable ONLY Photos (v5) and measure request-to-abort latency (< 250 ms) while proving
+                // Study's SSE stream and invite survive uninterrupted!
+                var reenabled = await photosNodeApi.PatchAppShareAsync(
+                    "photos",
+                    new ShareAppEntry(Enabled: true, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1));
+                Assert.Equal(4, reenabled.PolicyVersion);
+                Assert.Equal(3, reenabled.Capabilities.ShareApps["photos"].ShareGeneration);
+
+                var openPhotosInvite = await photosNodeApi.OpenScopedPairingAsync(
+                    new ScopedPairRequest([ApprovedGrantTemplate.AppView("photos")], App: "photos"));
+                var openPhotosInviteId = (string)openPhotosInvite["inviteId"]!;
+                var openStudyInvite = await studyNodeApi.OpenScopedPairingAsync(
+                    new ScopedPairRequest([ApprovedGrantTemplate.AppView("study")], App: "study"));
+                var openStudyInviteId = (string)openStudyInvite["inviteId"]!;
+                Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openPhotosInviteId);
+                Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openStudyInviteId);
+
+                using var gwClient = CreateGatewayHttpsClient();
+                using var photosSseReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/events");
+                photosSseReq.Headers.Add("Cookie", $"minnex_photos_gw={photosViewerToken}");
+                using var photosSseResp = await gwClient.SendAsync(photosSseReq, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.OK, photosSseResp.StatusCode);
+                await using var photosSseStream = await photosSseResp.Content.ReadAsStreamAsync();
+                using var photosSseReader = new StreamReader(photosSseStream, Encoding.UTF8);
+                Assert.Equal("data: connected app=photos", await photosSseReader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+                await photosConnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                using var studySseReq = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/study/events");
+                studySseReq.Headers.Add("Cookie", $"minnex_study_gw={studyViewerToken}");
+                using var studySseResp = await gwClient.SendAsync(studySseReq, HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.OK, studySseResp.StatusCode);
+                await using var studySseStream = await studySseResp.Content.ReadAsStreamAsync();
+                using var studySseReader = new StreamReader(studySseStream, Encoding.UTF8);
+                Assert.Equal("data: connected app=study", await studySseReader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+
+                var photosSseClosedTask = Task.Run(async () =>
+                {
+                    try { while (await photosSseReader.ReadLineAsync() is not null) { } }
+                    catch (Exception) { }
+                });
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var afterIsolatedDisable = await photosNodeApi.PatchAppShareAsync(
+                    "photos",
+                    new ShareAppEntry(Enabled: false, App: "photos", LibraryId: null, AllowEdits: false, ShareGeneration: 1));
+                await photosSseClosedTask.WaitAsync(TimeSpan.FromSeconds(2));
+                await photosAborted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                sw.Stop();
+
+                Assert.True(sw.ElapsedMilliseconds < 250, $"Expected Photos SSE abort in < 250 ms, actual {sw.ElapsedMilliseconds} ms.");
+                Assert.Equal(5, afterIsolatedDisable.PolicyVersion);
+                Assert.Equal(4, afterIsolatedDisable.Capabilities.ShareApps["photos"].ShareGeneration);
+                Assert.DoesNotContain(gateway.GetActivePairingSessions(), s => s.InviteId == openPhotosInviteId);
+
+                // Study invite, Study SSE stream, and Study HTTPS requests ALL survive untouched!
+                Assert.True(gateway.IsListening);
+                Assert.Contains(gateway.GetActivePairingSessions(), s => s.InviteId == openStudyInviteId);
+                Assert.False(studyAborted.Task.IsCompleted);
+
+                using (var photosCheck = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/photos/api/photos"))
+                {
+                    photosCheck.Headers.Add("Cookie", $"minnex_photos_gw={photosViewerToken}");
+                    using var resp = await gwClient.SendAsync(photosCheck);
+                    Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+                    Assert.Equal("app_sharing_disabled", (string?)(await resp.Content.ReadFromJsonAsync<JsonObject>())?["error"]?["code"]);
+                }
+                using (var studyCheck = new HttpRequestMessage(HttpMethod.Get, $"{gwBase}/study/api/books"))
+                {
+                    studyCheck.Headers.Add("Cookie", $"minnex_study_gw={studyViewerToken}");
+                    using var resp = await gwClient.SendAsync(studyCheck);
+                    Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+                }
+            }
+            finally
+            {
+                await host.StopAsync();
+            }
+        }
+        finally
+        {
+            await photosUpstream.StopAsync();
+            await studyUpstream.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Scoped_acceptCompute_patch_and_invalid_patch_rejection_leave_untargeted_policy_untouched()
+    {
+        await using var scratch = new ScratchHost();
+        var certPath = Path.Combine(scratch.Paths.State, "custom-cert.pem");
+        var keyPath = Path.Combine(scratch.Paths.State, "custom-key.pem");
+        using (var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        {
+            var certReq = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=127.0.0.1", ecdsa, HashAlgorithmName.SHA256);
+            var san = new System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder();
+            san.AddIpAddress(IPAddress.Loopback);
+            certReq.CertificateExtensions.Add(san.Build());
+            using var cert = certReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(30));
+            await File.WriteAllTextAsync(certPath, cert.ExportCertificatePem() + "\n");
+            await File.WriteAllTextAsync(keyPath, ecdsa.ExportPkcs8PrivateKeyPem() + "\n");
+        }
+
+        var settings = NodeSettings.Load(scratch.Paths.Data);
+        settings.SecurityPolicy = new SecurityPolicy(
+            Format: ZeroTrustFormats.SecurityPolicy,
+            PolicyVersion: 1,
+            Capabilities: new SecurityCapabilities(
+                RunLocal: new RunLocalCapability(true),
+                SendCompute: new SendComputeCapability(true, [DataCategories.HealthMedical]),
+                AcceptCompute: new AcceptComputeCapability(
+                    false,
+                    ScopeAllowList.Of(["photos"]),
+                    ScopeAllowList.Of([DataCategories.MediaVision])),
+                ShareApps: new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal)
+                {
+                    ["photos"] = new(Enabled: true, App: "photos", LibraryId: null, AllowEdits: true, ShareGeneration: 4),
+                },
+                AllowRemoteAdmin: new AllowRemoteAdminCapability(true)),
+            Transport: new SecurityTransportPolicy(
+                RequireHttps: true,
+                BindAddress: "127.0.0.1",
+                TlsCertPath: certPath,
+                TlsKeyPath: keyPath),
+            OutboundPeers: new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal)
+            {
+                ["peer_gpu"] = new(
+                    "peer_gpu",
+                    "Studio GPU",
+                    Enabled: true,
+                    ScopeAllowList.Of(["photos"]),
+                    ScopeAllowList.Of([DataCategories.MediaVision]),
+                    DeniedDataCategories: null,
+                    PeerGeneration: 5),
+            });
+        settings.Save(scratch.Paths.Data);
+
+        var transport = new LoopbackTokenTransport(scratch.Paths.State);
+        await using var host = NodeHost.Build(
+            new NodeOptions { DevLoopback = true, IdleTimeout = TimeSpan.Zero },
+            scratch.Paths,
+            transport,
+            settings,
+            devices: () => TestNode.Devices,
+            credentials: new MemoryCredentialStore(),
+            mdnsPacketSink: _ => { },
+            tailscale: NoTailscaleProvider.Instance,
+            libraryEngine: new SimpleValidEngine());
+        await host.StartAsync();
+
+        try
+        {
+            var gateway = host.Services.GetRequiredService<NetworkGatewayService>();
+            var localUrl = NodeTransports.ListenAddress(host);
+            using var nodeApi = new NodeApi(ClientEndpoint.ForUrl(new Uri(localUrl), transport.Token));
+            using var rawHttp = new HttpClient { BaseAddress = new Uri(localUrl) };
+            rawHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", transport.Token);
+
+            // 1. Scoped acceptCompute.enabled PATCH leaves shareApps, sendCompute, allowRemoteAdmin, and outboundPeers untouched.
+            var afterAccept = await nodeApi.PatchPolicyAsync(JsonNode.Parse("""
+            {
+              "expectedPolicyVersion": 1,
+              "capabilities": {
+                "acceptCompute": {
+                  "enabled": true
+                }
+              }
+            }
+            """)!.AsObject());
+
+            Assert.Equal(2, afterAccept.PolicyVersion);
+            Assert.True(afterAccept.Capabilities.AcceptCompute.Enabled);
+            Assert.Equal(ScopeAllowList.Of(["photos"]), afterAccept.Capabilities.AcceptCompute.AllowedApps);
+            Assert.Equal(ScopeAllowList.Of([DataCategories.MediaVision]), afterAccept.Capabilities.AcceptCompute.AllowedDataCategories);
+            Assert.True(afterAccept.Capabilities.SendCompute.Enabled);
+            Assert.Equal([DataCategories.HealthMedical], afterAccept.Capabilities.SendCompute.LocalOnlyCategories);
+            Assert.True(afterAccept.Capabilities.AllowRemoteAdmin.Enabled);
+            Assert.True(afterAccept.Capabilities.ShareApps["photos"].Enabled);
+            Assert.True(afterAccept.Capabilities.ShareApps["photos"].AllowEdits);
+            Assert.Equal(4, afterAccept.Capabilities.ShareApps["photos"].ShareGeneration);
+            Assert.Equal(5, afterAccept.OutboundPeers["peer_gpu"].PeerGeneration);
+
+            // 2. Stale expectedPolicyVersion on PATCH returns 409 policy_version_conflict and mutates nothing.
+            var conflictEx = await Assert.ThrowsAsync<NodeApiException>(() => nodeApi.PatchPolicyAsync(JsonNode.Parse("""
+            {
+              "expectedPolicyVersion": 1,
+              "capabilities": {
+                "acceptCompute": { "enabled": false }
+              }
+            }
+            """)!.AsObject()));
+            Assert.Equal(409, conflictEx.Status);
+            Assert.Equal("policy_version_conflict", conflictEx.Code);
+            Assert.Equal(2, gateway.CurrentPolicy.PolicyVersion);
+            Assert.True(gateway.CurrentPolicy.Capabilities.AcceptCompute.Enabled);
+
+            // 3. Unknown fields and requireHttps: false fail closed with 400 and mutate nothing.
+            foreach (var (badJson, expectedCode) in new[]
+            {
+                ("""{"unknownKey":true}""", "invalid_policy"),
+                ("""{"capabilities":{"unknownCap":true}}""", "invalid_policy"),
+                ("""{"capabilities":{"shareApps":{"photos":{"enabled":false,"app":"photos","allowEdits":false,"bogus":1}}}}""", "invalid_policy"),
+                ("""{"transport":{"requireHttps":false}}""", "https_required"),
+            })
+            {
+                using var patchReq = new HttpRequestMessage(HttpMethod.Patch, "/v1/network/policy")
+                {
+                    Content = new StringContent(badJson, Encoding.UTF8, "application/json"),
+                };
+                using var resp = await rawHttp.SendAsync(patchReq);
+                Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+                var body = await resp.Content.ReadFromJsonAsync<JsonObject>();
+                Assert.Equal(expectedCode, (string?)body?["error"]?["code"]);
+            }
+
+            // PolicyVersion and live capabilities remain completely unchanged after all rejected 400/409 PATCH attempts!
+            var unchanged = await nodeApi.GetNetworkPolicyAsync();
+            Assert.Equal(2, unchanged.PolicyVersion);
+            Assert.True(unchanged.Capabilities.AcceptCompute.Enabled);
+            Assert.True(unchanged.Capabilities.ShareApps["photos"].Enabled);
+
+            // 4. Current-version PUT submitting regressed ShareGeneration: 1 and PeerGeneration: 1 with unchanged
+            //    permissions clamps generations to existing 4 and 5 instead of dropping backwards.
+            var regressedPut = unchanged with
+            {
+                Capabilities = unchanged.Capabilities with
+                {
+                    ShareApps = new Dictionary<string, ShareAppEntry>(StringComparer.Ordinal)
+                    {
+                        ["photos"] = unchanged.Capabilities.ShareApps["photos"] with { ShareGeneration = 1 },
+                    },
+                },
+                OutboundPeers = new Dictionary<string, OutboundPeerPolicy>(StringComparer.Ordinal)
+                {
+                    ["peer_gpu"] = unchanged.OutboundPeers["peer_gpu"] with { PeerGeneration = 1 },
+                },
+            };
+            var clampedAfterPut = await nodeApi.PutNetworkPolicyAsync(regressedPut);
+            Assert.Equal(3, clampedAfterPut.PolicyVersion);
+            Assert.Equal(4, clampedAfterPut.Capabilities.ShareApps["photos"].ShareGeneration);
+            Assert.Equal(5, clampedAfterPut.OutboundPeers["peer_gpu"].PeerGeneration);
+
+            // 5. PatchAppShareAsync updates computerName and transport atomically, supports null share removal +
+            //    ClearTls / ClearBindAddress / ClearPort flags, and retains per-key generation floor across re-add!
+            var afterAddStudy = await nodeApi.PatchAppShareAsync(
+                "study",
+                new ShareAppEntry(Enabled: true, App: "study", LibraryId: null, AllowEdits: false, ShareGeneration: 3),
+                transport: new SecurityTransportPatch(TailscaleEnabled: true),
+                computerName: "Desk Mac Studio");
+            Assert.Equal(4, afterAddStudy.PolicyVersion);
+            Assert.Equal(3, afterAddStudy.Capabilities.ShareApps["study"].ShareGeneration);
+            Assert.True(afterAddStudy.Transport.TailscaleEnabled);
+            Assert.Equal("Desk Mac Studio", gateway.StateStore.ComputerName);
+
+            // Disable all inbound capabilities first so we can verify ClearPort keeps Transport.Port == null while stopped,
+            // while removing "study" via entry: null and clearing custom TLS + BindAddress via SecurityTransportPatch!
+            await nodeApi.PatchPolicyAsync(JsonNode.Parse("""
+            {
+              "capabilities": {
+                "acceptCompute": { "enabled": false },
+                "allowRemoteAdmin": { "enabled": false },
+                "shareApps": {
+                  "photos": { "enabled": false, "app": "photos", "allowEdits": true }
+                }
+              }
+            }
+            """)!.AsObject());
+
+            var afterRemoveAndClear = await nodeApi.PatchAppShareAsync(
+                "study",
+                entry: null,
+                transport: new SecurityTransportPatch(ClearBindAddress: true, ClearPort: true, ClearTls: true));
+            Assert.False(afterRemoveAndClear.Capabilities.ShareApps.ContainsKey("study"));
+            Assert.Null(afterRemoveAndClear.Transport.BindAddress);
+            Assert.Null(afterRemoveAndClear.Transport.Port);
+            Assert.Null(afterRemoveAndClear.Transport.TlsCertPath);
+            Assert.Null(afterRemoveAndClear.Transport.TlsKeyPath);
+
+            // Re-adding "study" after null removal advances ShareGeneration strictly past its prior floor (3 -> 4)!
+            var afterReaddStudy = await nodeApi.PatchAppShareAsync(
+                "study",
+                new ShareAppEntry(Enabled: true, App: "study", LibraryId: null, AllowEdits: false, ShareGeneration: 1),
+                transport: new SecurityTransportPatch(BindAddress: "127.0.0.1"));
+            Assert.Equal(4, afterReaddStudy.Capabilities.ShareApps["study"].ShareGeneration);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", true, null, false, null, null, false)]
+    [InlineData(null, false, 28443, true, null, null, false)]
+    [InlineData(null, false, null, false, "/tmp/cert.pem", null, true)]
+    [InlineData(null, false, null, false, null, "/tmp/key.pem", true)]
+    public void SecurityTransportPatch_rejects_conflicting_value_and_clear_flags(
+        string? bindAddress,
+        bool clearBindAddress,
+        int? port,
+        bool clearPort,
+        string? tlsCertPath,
+        string? tlsKeyPath,
+        bool clearTls)
+    {
+        var patch = new SecurityTransportPatch(
+            BindAddress: bindAddress,
+            ClearBindAddress: clearBindAddress,
+            Port: port,
+            ClearPort: clearPort,
+            TlsCertPath: tlsCertPath,
+            TlsKeyPath: tlsKeyPath,
+            ClearTls: clearTls);
+        Assert.Throws<ArgumentException>(() => patch.ToJson());
+    }
+
     sealed class FakeTailscaleCertProvider(string dnsName) : ITailscaleCertProvider
     {
         public (string DnsName, string CertPemPath, string KeyPemPath)? TryAcquireCertificate(string tlsDir)

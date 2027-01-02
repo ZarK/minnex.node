@@ -42,6 +42,27 @@ public static class NetworkEndpoints
             }
         });
 
+        app.MapPatch("/v1/network/policy", async (HttpContext ctx) =>
+        {
+            JsonObject? body;
+            try { body = await ctx.Request.ReadFromJsonAsync<JsonObject>(NodeJson.Options, ctx.RequestAborted); }
+            catch (JsonException) { return NodeErrors.Result(400, "invalid_json", "Request body must be valid JSON."); }
+            catch (InvalidOperationException) { return NodeErrors.Result(400, "invalid_json", "Request body must be JSON (Content-Type: application/json)."); }
+            if (body is null) return NodeErrors.Result(400, "invalid_input", "Security policy patch payload is required.");
+
+            try
+            {
+                var updated = await gateway.PatchPolicyAsync(body, ct: ctx.RequestAborted);
+                return Results.Json(updated.ToJson(), NodeJson.Options);
+            }
+            catch (GatewayPolicyException e) { return NodeErrors.Result(e.Status, e.Code, e.Message); }
+            catch (ZeroTrustPolicyException e) { return NodeErrors.Result(e.Status, e.Code, e.Message, e.Field); }
+            catch (Exception e) when (e is NodeSettingsException or ArgumentException)
+            {
+                return NodeErrors.Result(400, "invalid_input", e.Message);
+            }
+        });
+
         app.MapPut("/v1/network/settings", async (HttpContext ctx) =>
         {
             NetworkSettingsUpdate? update;
