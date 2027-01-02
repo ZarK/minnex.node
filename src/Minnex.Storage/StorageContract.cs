@@ -84,6 +84,12 @@ public sealed partial record StorageContract
     [GeneratedRegex("^[A-Za-z]:")]
     private static partial Regex DrivePrefixPattern();
 
+    [GeneratedRegex(@"^migration-rollback-[0-9]{8}T[0-9]{6}Z(?:-[0-9a-f]{4})?\.log$")]
+    private static partial Regex RollbackLogFilePattern();
+
+    [GeneratedRegex(@"^locks/[0-9a-f]{16}\.lock$")]
+    private static partial Regex AppLockRelFilePattern();
+
     /// <summary>
     /// Validates a relative POSIX path inside <c>paths.data</c> (no leading/trailing slash, no backslashes,
     /// no drive prefix, no <c>.</c> or <c>..</c> segments, no NUL bytes).
@@ -454,15 +460,8 @@ public sealed partial record StorageContract
         return CompileGlob(pattern).IsMatch(normalized);
     }
 
-    static bool IsTransientOrSidecar(string relativePath, HashSet<string> sqlitePaths)
+    internal static bool IsTransientOrSidecar(string relativePath, HashSet<string> sqlitePaths)
     {
-        if (relativePath.EndsWith(".restoring", StringComparison.Ordinal)
-            || relativePath.EndsWith(".tmp", StringComparison.Ordinal)
-            || relativePath.EndsWith(".partial", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
         foreach (var dbPath in sqlitePaths)
         {
             if (relativePath == $"{dbPath}-wal"
@@ -479,18 +478,207 @@ public sealed partial record StorageContract
     static bool IsSymbolicLinkOrReparse(FileSystemInfo info) =>
         info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
 
+    internal static Regex CompileRelativeGlob(string pattern) => CompileGlob(pattern);
+
+    /// <summary>
+    /// Identifies storage/migration control files and directories that must NEVER be snapshotted or deleted
+    /// during rollback (even when <c>stateDir == dataDir</c> or <c>stateDir</c>/<c>logsDir</c> sit inside
+    /// <c>dataDir</c> with <c>backupGlobs: ["**"]</c>).
+    /// </summary>
+    internal sealed class ProtectedPathFilter
+    {
+        readonly List<string> _protectedDirPrefixes = [];
+        readonly HashSet<string> _protectedExactFiles = new(StringComparer.Ordinal)
+        {
+            MigrationJournal.FileName,
+            "migration.lock",
+        };
+        readonly HashSet<string> _protectedAncestors = new(StringComparer.Ordinal);
+        readonly bool _protectRootLocks;
+        readonly bool _protectRootRollbackLogs;
+
+        public ProtectedPathFilter(string dataDir, string? stateDir = null, string? logsDir = null, string? app = null)
+        {
+            var dataFull = NormalizeFullDir(dataDir);
+            var comp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+            // Always protect app lock paths at <dataDir>/locks/<16hex>.lock when stateDir is absent or equals dataDir.
+            var stateSameAsData = stateDir is null || string.Equals(dataFull, NormalizeFullDir(stateDir), comp);
+            if (stateSameAsData)
+            {
+                _protectRootLocks = true;
+                _protectedAncestors.Add("locks");
+                if (!string.IsNullOrEmpty(app))
+                {
+                    AddExactFile(ToRelativePosixIfInside(dataFull, MinnexStorage.AppLockPath(app, dataFull, dataFull), comp));
+                }
+            }
+            else if (stateDir is not null)
+            {
+                var relState = TryGetStrictSubdirPosix(dataFull, stateDir, comp);
+                if (relState is not null)
+                {
+                    AddProtectedSubtree(relState);
+                }
+            }
+
+            if (logsDir is null || string.Equals(dataFull, NormalizeFullDir(logsDir), comp))
+            {
+                _protectRootRollbackLogs = true;
+            }
+            else
+            {
+                var relLogs = TryGetStrictSubdirPosix(dataFull, logsDir, comp);
+                if (relLogs is not null)
+                {
+                    AddProtectedSubtree(relLogs);
+                }
+            }
+        }
+
+        void AddExactFile(string? relFile)
+        {
+            if (string.IsNullOrEmpty(relFile)) return;
+            _protectedExactFiles.Add(relFile);
+            AddAncestors(relFile);
+        }
+
+        void AddProtectedSubtree(string relDir)
+        {
+            if (string.IsNullOrEmpty(relDir)) return;
+            _protectedDirPrefixes.Add(relDir);
+            AddAncestors(relDir);
+        }
+
+        void AddAncestors(string relPath)
+        {
+            var slash = relPath.LastIndexOf('/');
+            while (slash > 0)
+            {
+                var parent = relPath[..slash];
+                _protectedAncestors.Add(parent);
+                slash = parent.LastIndexOf('/');
+            }
+        }
+
+        static string NormalizeFullDir(string dir)
+        {
+            var full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(full)) return Path.GetFullPath(dir);
+
+            var tail = new List<string>();
+            var cursor = full;
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                if (Directory.Exists(cursor) || File.Exists(cursor))
+                {
+                    try
+                    {
+                        var resolved = RealPaths.Resolve(cursor).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        for (var i = tail.Count - 1; i >= 0; i--)
+                        {
+                            resolved = Path.Combine(resolved, tail[i]);
+                        }
+                        return resolved.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        return full;
+                    }
+                }
+
+                var parent = Path.GetDirectoryName(cursor);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cursor, StringComparison.Ordinal))
+                    break;
+                tail.Add(Path.GetFileName(cursor));
+                cursor = parent;
+            }
+
+            return full;
+        }
+
+        static string? TryGetStrictSubdirPosix(string dataFull, string candidateDir, StringComparison comp)
+        {
+            var candFull = NormalizeFullDir(candidateDir);
+            if (string.Equals(dataFull, candFull, comp)) return null;
+            var rel = Path.GetRelativePath(dataFull, candFull).Replace('\\', '/').TrimEnd('/');
+            if (string.IsNullOrEmpty(rel) || rel == "." || rel == ".." || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+                return null;
+            return rel;
+        }
+
+        static string? ToRelativePosixIfInside(string dataFull, string candidateFile, StringComparison comp)
+        {
+            var fileFull = Path.GetFullPath(candidateFile);
+            var parentFull = Path.GetDirectoryName(fileFull);
+            if (string.IsNullOrEmpty(parentFull)) return null;
+            var rel = Path.GetRelativePath(dataFull, fileFull).Replace('\\', '/');
+            if (string.IsNullOrEmpty(rel) || rel == "." || rel == ".." || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel))
+                return null;
+            _ = comp;
+            return rel;
+        }
+
+        public bool IsProtectedDir(string relDir)
+        {
+            if (relDir == MigrationSnapshot.BackupsDirName || relDir.StartsWith($"{MigrationSnapshot.BackupsDirName}/", StringComparison.Ordinal))
+                return true;
+            foreach (var prefix in _protectedDirPrefixes)
+            {
+                if (string.Equals(relDir, prefix, StringComparison.Ordinal)
+                    || relDir.StartsWith($"{prefix}/", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        public bool ContainsProtectedDescendant(string relDir) =>
+            _protectedAncestors.Contains(relDir);
+
+        public bool IsProtectedFile(string relFile)
+        {
+            if (relFile == MigrationSnapshot.BackupsDirName || relFile.StartsWith($"{MigrationSnapshot.BackupsDirName}/", StringComparison.Ordinal))
+                return true;
+            if (_protectedExactFiles.Contains(relFile))
+                return true;
+            if (relFile.StartsWith($"{MigrationJournal.FileName}.", StringComparison.Ordinal)
+                && !relFile.Contains('/'))
+                return true;
+            if (_protectRootLocks && AppLockRelFilePattern().IsMatch(relFile))
+                return true;
+            if (_protectRootRollbackLogs && !relFile.Contains('/') && RollbackLogFilePattern().IsMatch(relFile))
+                return true;
+            foreach (var prefix in _protectedDirPrefixes)
+            {
+                if (relFile.StartsWith($"{prefix}/", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+    }
+
     /// <summary>
     /// Resolves every regular file inside <paramref name="dataDir"/> that belongs in a pre-migration snapshot
     /// according to <paramref name="contract"/>. Strictly excludes <c>.backups/**</c>, symlinks/junctions,
-    /// SQLite WAL/SHM/journal sidecars, and transient <c>.restoring</c>/<c>.tmp</c>/<c>.partial</c> files.
+    /// internal migration journal/lock state files, and declared SQLite WAL/SHM/journal sidecars while preserving
+    /// all regular user files regardless of suffix.
     /// </summary>
-    public static IReadOnlyList<ResolvedBackupTarget> ResolveBackupTargets(string dataDir, StorageContract contract)
+    public static IReadOnlyList<ResolvedBackupTarget> ResolveBackupTargets(string dataDir, StorageContract contract) =>
+        ResolveBackupTargets(dataDir, contract, stateDir: null, logsDir: null, app: null);
+
+    internal static IReadOnlyList<ResolvedBackupTarget> ResolveBackupTargets(
+        string dataDir,
+        StorageContract contract,
+        string? stateDir,
+        string? logsDir,
+        string? app)
     {
         ArgumentNullException.ThrowIfNull(contract);
         var validated = contract.Validate();
         var sqliteSet = new HashSet<string>(validated.SqliteDatabases.Select(db => db.Path), StringComparer.Ordinal);
         var includeMatchers = validated.BackupGlobs.Select(CompileGlob).ToArray();
         var excludeMatchers = validated.ExcludeGlobs.Select(CompileGlob).ToArray();
+        var protectedFilter = new ProtectedPathFilter(dataDir, stateDir, logsDir, app ?? validated.App);
 
         var results = new List<ResolvedBackupTarget>();
         var rootFull = Path.GetFullPath(dataDir);
@@ -514,21 +702,18 @@ public sealed partial record StorageContract
             foreach (var entry in entries)
             {
                 var rel = relPrefix.Length == 0 ? entry.Name : $"{relPrefix}/{entry.Name}";
-                if (rel == MigrationSnapshot.BackupsDirName || rel.StartsWith($"{MigrationSnapshot.BackupsDirName}/", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
                 if (IsSymbolicLinkOrReparse(entry)) continue;
 
                 if (entry is DirectoryInfo subDir)
                 {
+                    if (protectedFilter.IsProtectedDir(rel)) continue;
                     if (excludeMatchers.Any(m => m.IsMatch(rel) || m.IsMatch($"{rel}/"))) continue;
                     Walk(subDir.FullName, rel);
                     continue;
                 }
 
                 if (entry is not FileInfo fileInfo) continue;
+                if (protectedFilter.IsProtectedFile(rel)) continue;
                 if (IsTransientOrSidecar(rel, sqliteSet)) continue;
                 if (excludeMatchers.Any(m => m.IsMatch(rel))) continue;
 
@@ -550,5 +735,71 @@ public sealed partial record StorageContract
         Walk(rootFull, "");
         results.Sort((a, b) => string.CompareOrdinal(a.RelativePath, b.RelativePath));
         return results;
+    }
+
+    /// <summary>
+    /// Captures the complete non-excluded regular-file and directory inventory inside <paramref name="dataDir"/>
+    /// at snapshot creation time (excluding <c>.backups/**</c>, symlinks/junctions, protected migration state/log
+    /// paths, <c>contract.ExcludeGlobs</c>, and declared SQLite sidecars). Matches <c>@tjalve/minnex-storage</c>.
+    /// </summary>
+    internal static SnapshotPreMigrationInventory CapturePreMigrationInventory(
+        string dataDir,
+        StorageContract contract,
+        string? stateDir = null,
+        string? logsDir = null,
+        string? app = null)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        var validated = contract.Validate();
+        var sqliteSet = new HashSet<string>(validated.SqliteDatabases.Select(db => db.Path), StringComparer.Ordinal);
+        var excludeMatchers = validated.ExcludeGlobs.Select(CompileGlob).ToArray();
+        var protectedFilter = new ProtectedPathFilter(dataDir, stateDir, logsDir, app ?? validated.App);
+
+        var files = new List<string>();
+        var dirs = new List<string>();
+        var rootFull = Path.GetFullPath(dataDir);
+
+        void Walk(string absDir, string relPrefix)
+        {
+            DirectoryInfo dirInfo;
+            FileSystemInfo[] entries;
+            try
+            {
+                dirInfo = new DirectoryInfo(absDir);
+                if (!dirInfo.Exists) return;
+                entries = dirInfo.GetFileSystemInfos();
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+
+            Array.Sort(entries, (a, b) => string.CompareOrdinal(a.Name, b.Name));
+            foreach (var entry in entries)
+            {
+                var rel = relPrefix.Length == 0 ? entry.Name : $"{relPrefix}/{entry.Name}";
+                if (IsSymbolicLinkOrReparse(entry)) continue;
+
+                if (entry is DirectoryInfo subDir)
+                {
+                    if (protectedFilter.IsProtectedDir(rel)) continue;
+                    if (excludeMatchers.Any(m => m.IsMatch(rel) || m.IsMatch($"{rel}/"))) continue;
+                    dirs.Add(rel);
+                    Walk(subDir.FullName, rel);
+                    continue;
+                }
+
+                if (entry is not FileInfo) continue;
+                if (protectedFilter.IsProtectedFile(rel)) continue;
+                if (IsTransientOrSidecar(rel, sqliteSet)) continue;
+                if (excludeMatchers.Any(m => m.IsMatch(rel))) continue;
+                files.Add(rel);
+            }
+        }
+
+        Walk(rootFull, "");
+        files.Sort(StringComparer.Ordinal);
+        dirs.Sort(StringComparer.Ordinal);
+        return new SnapshotPreMigrationInventory(files, dirs);
     }
 }

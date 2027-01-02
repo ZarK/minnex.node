@@ -10,15 +10,51 @@ public sealed class NodeDrain(TimeProvider time, IdleTracker tracker, Action rel
 {
     readonly object _gate = new();
     DateTimeOffset? _since;
+    int _workPauseCount;
 
     public bool Draining
     {
         get { lock (_gate) return _since is not null; }
     }
 
+    /// <summary>True when either terminal drain has started or new work admission is temporarily paused during update staging.</summary>
+    public bool RefusingNewWork
+    {
+        get { lock (_gate) return _since is not null || _workPauseCount > 0; }
+    }
+
     public DateTimeOffset? Since
     {
         get { lock (_gate) return _since; }
+    }
+
+    /// <summary>
+    /// Temporarily pauses new work admission (503 <c>draining</c>) without releasing the single-instance lock
+    /// or arming <see cref="DrainWatcher"/> shutdown, so pre-update snapshotting/staging can fail cleanly
+    /// (e.g. 507 insufficient disk space) while leaving the live Node healthy and serving.
+    /// </summary>
+    public IDisposable PauseNewWork()
+    {
+        lock (_gate) _workPauseCount++;
+        return new PauseRelease(this);
+    }
+
+    void ResumePausedWork()
+    {
+        lock (_gate)
+        {
+            if (_workPauseCount > 0) _workPauseCount--;
+        }
+    }
+
+    sealed class PauseRelease(NodeDrain owner) : IDisposable
+    {
+        int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                owner.ResumePausedWork();
+        }
     }
 
     /// <summary>Starts the drain. A second call changes nothing. Returns the work that Node still holds, without the caller.</summary>

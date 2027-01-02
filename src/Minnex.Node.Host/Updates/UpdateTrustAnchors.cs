@@ -18,6 +18,7 @@ public static class UpdateTrustAnchors
     public const string DefaultUpdatesBaseUrl = "https://minnex.app/updates";
     public const string DefaultNodeFeedUrl = $"{DefaultUpdatesBaseUrl}/node/minnex-update.json";
     public const string DefaultRevocationsUrl = $"{DefaultUpdatesBaseUrl}/revocations.json";
+    public const string DefaultNodeTimestampUrl = $"{DefaultUpdatesBaseUrl}/node/timestamp.json";
 
     /// <summary>
     /// Compiled Tier-1 Cold Root trust anchors.

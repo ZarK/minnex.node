@@ -13,7 +13,8 @@ public sealed record StartupMigrationResult(
     string? SnapshotDir,
     string? RollbackLogPath,
     int PreviousSchemaVersion,
-    int TargetSchemaVersion);
+    int TargetSchemaVersion,
+    bool IsRestoredPreviousVersion = false);
 
 /// <summary>
 /// Wires <see cref="MigrationSnapshot"/> and <c>storage-contract.json</c> (<c>minnex.storage-contract/1</c>,
@@ -77,6 +78,8 @@ public static class NodeMigrationHook
         {
             App = NodePaths.AppId,
             DataDir = paths.Data,
+            StateDir = paths.State,
+            LogsDir = paths.Logs,
             Contract = resolvedContract,
             FromVersion = fromVersion,
             ToVersion = toVersion,
@@ -109,12 +112,44 @@ public static class NodeMigrationHook
         var migrationPaths = new MigrationPaths(paths.Data, paths.State, paths.Logs);
         var nowFn = now ?? (() => DateTimeOffset.UtcNow);
 
+        // 0. Inspect any pre-existing rolled_back migration journal:
+        //    - If this process IS the restored previous version (FromVersion), let it boot cleanly without
+        //      escalating BootFailureCount.
+        //    - If this process IS a newer/different release than the rolled-back ToVersion (e.g. fixed 0.9.9
+        //      after broken 0.9.8 rolled back), acknowledge and clear the superseded rolled_back journal so
+        //      the new release runs a fresh guarded migration cleanly instead of bricking all future upgrades.
+        //    - Only repeated boots of the SAME broken ToVersion escalate to AutoFallbackPrev.
+        var preExistingJournal = await MigrationJournal.ReadAsync(MigrationSnapshot.JournalPath(paths.State), ct).ConfigureAwait(false);
+        if (preExistingJournal is not null && preExistingJournal.Phase == MigrationPhase.RolledBack)
+        {
+            if (string.Equals(currentAppVersion, preExistingJournal.FromVersion, StringComparison.Ordinal))
+            {
+                var currentSchema = ReadRecordedSchemaState(paths.State, paths.Data, resolvedContract).SchemaVersion;
+                return new StartupMigrationResult(
+                    MigrationRecoveryOutcome.RolledBack,
+                    MigrationRan: false,
+                    MigrationOutcome: null,
+                    SnapshotDir: preExistingJournal.SnapshotDir,
+                    RollbackLogPath: preExistingJournal.RollbackLogPath,
+                    PreviousSchemaVersion: currentSchema,
+                    TargetSchemaVersion: resolvedContract.DataSchemaVersion,
+                    IsRestoredPreviousVersion: true);
+            }
+
+            if (!string.Equals(currentAppVersion, preExistingJournal.ToVersion, StringComparison.Ordinal))
+            {
+                log?.Invoke($"Superseding prior rolled-back migration journal for {preExistingJournal.ToVersion} before starting {currentAppVersion}.");
+                MigrationSnapshot.AcknowledgeRolledBackMigration(paths.State, fsOps);
+            }
+        }
+
         // 1. Recover any pending interrupted migration or rollback from a prior crash.
         var recovery = await MigrationSnapshot.RecoverPendingMigrationOnBootAsync(
             new RecoverPendingMigrationOptions
             {
                 App = NodePaths.AppId,
                 Paths = migrationPaths,
+                Contract = resolvedContract,
                 SkipAppLock = true,
                 FsOps = fsOps,
                 Now = nowFn,
@@ -214,7 +249,7 @@ public static class NodeMigrationHook
         return Task.CompletedTask;
     }
 
-    static (int SchemaVersion, string? AppVersion, bool HasExistingData) ReadRecordedSchemaState(
+    internal static (int SchemaVersion, string? AppVersion, bool HasExistingData) ReadRecordedSchemaState(
         string stateDir,
         string dataDir,
         StorageContract contract)
@@ -277,7 +312,7 @@ public static class NodeMigrationHook
         return null;
     }
 
-    static void WriteSchemaState(
+    internal static void WriteSchemaState(
         string stateDir,
         int dataSchemaVersion,
         string appVersion,
