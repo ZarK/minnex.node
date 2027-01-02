@@ -561,8 +561,41 @@ public sealed partial record StorageContract
             }
         }
 
-        static string NormalizeFullDir(string dir) =>
-            Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        static string NormalizeFullDir(string dir)
+        {
+            var full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(full)) return Path.GetFullPath(dir);
+
+            var tail = new List<string>();
+            var cursor = full;
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                if (Directory.Exists(cursor) || File.Exists(cursor))
+                {
+                    try
+                    {
+                        var resolved = RealPaths.Resolve(cursor).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        for (var i = tail.Count - 1; i >= 0; i--)
+                        {
+                            resolved = Path.Combine(resolved, tail[i]);
+                        }
+                        return resolved.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        return full;
+                    }
+                }
+
+                var parent = Path.GetDirectoryName(cursor);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cursor, StringComparison.Ordinal))
+                    break;
+                tail.Add(Path.GetFileName(cursor));
+                cursor = parent;
+            }
+
+            return full;
+        }
 
         static string? TryGetStrictSubdirPosix(string dataFull, string candidateDir, StringComparison comp)
         {

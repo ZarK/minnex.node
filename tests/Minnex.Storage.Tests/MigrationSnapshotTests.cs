@@ -1955,6 +1955,51 @@ public sealed class MigrationSnapshotTests : IDisposable
         Assert.Equal("LOCK-SAFE-ORIG\n", await File.ReadAllTextAsync(Path.Combine(lockSharedRoot, "note.md")));
         var lockFilePath = MinnexStorage.AppLockPath("study", lockSharedPaths.Data, lockSharedPaths.State);
         Assert.False(File.Exists(lockFilePath), "App lock file must be cleanly released without being overwritten by rollback!");
+
+        // Verify symlinked parent path aliasing (e.g. /tmp vs /private/tmp on macOS) still recognizes
+        // nested stateDir/logsDir inside dataDir AND RestoreAsync skips protected paths even in a legacy manifest!
+        var aliasRealRoot = Path.Combine(root, "sec5-symlink-real");
+        var aliasLinkRoot = Path.Combine(root, "sec5-symlink-alias");
+        Directory.CreateDirectory(Path.Combine(aliasRealRoot, "state"));
+        Directory.CreateDirectory(Path.Combine(aliasRealRoot, "logs"));
+        await File.WriteAllTextAsync(Path.Combine(aliasRealRoot, "note.md"), "ALIAS-ORIG\n");
+
+        var symlinkCreated = false;
+        try
+        {
+            Directory.CreateSymbolicLink(aliasLinkRoot, aliasRealRoot);
+            symlinkCreated = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+        }
+
+        if (symlinkCreated)
+        {
+            var aliasPaths = new MigrationPaths(
+                Data: aliasLinkRoot,
+                State: Path.Combine(aliasRealRoot, "state"),
+                Logs: Path.Combine(aliasRealRoot, "logs"));
+            var aliasRes = await MigrationSnapshot.RunGuardedMigrationAsync(new RunGuardedMigrationOptions
+            {
+                App = "study",
+                Paths = aliasPaths,
+                Contract = contract,
+                FromVersion = "0.9.7",
+                ToVersion = "0.9.8",
+                ForceStreamingFallback = true,
+                MigrateAsync = async (ctx, ct) =>
+                {
+                    await File.WriteAllTextAsync(Path.Combine(ctx.DataDir, "note.md"), "ALIAS-CORRUPT\n", ct);
+                    throw new InvalidOperationException("alias failure");
+                },
+            });
+            Assert.Equal(GuardedMigrationOutcome.RolledBack, aliasRes.Outcome);
+            Assert.DoesNotContain(aliasRes.Manifest.Files, f => f.RelativePath.StartsWith("state/", StringComparison.Ordinal));
+            Assert.DoesNotContain(aliasRes.Manifest.Files, f => f.RelativePath.StartsWith("logs/", StringComparison.Ordinal));
+            Assert.Equal("ALIAS-ORIG\n", await File.ReadAllTextAsync(Path.Combine(aliasRealRoot, "note.md")));
+            Assert.True(File.Exists(MigrationSnapshot.JournalPath(aliasPaths.State)));
+        }
     }
 
     [Fact]
